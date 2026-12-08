@@ -1,5 +1,7 @@
 """Clusters as regions: Find clusters' cluster_id (DBSCAN, Voronoi, HDBSCAN)
 and ROIs, and what was measured per region written back onto the table."""
+import dataclasses
+
 import numpy as np
 import pytest
 
@@ -23,7 +25,7 @@ def blobs(sizes=SIZES, noise=30, seed=0, spread=15.0):
     parts.append(rng.uniform(0, 12000, (noise, 2)) + [0, 20000])   # well away
     xy = np.vstack(parts)
     truth = np.concatenate([np.full(n, k + 1) for k, n in enumerate(sizes)]
-                           + [np.zeros(noise, int)])
+                           + [np.full(noise, -1)])
     return xy, truth
 
 
@@ -52,8 +54,8 @@ def test_dbscan_finds_the_clusters_numbered_by_size_and_leaves_the_noise():
     labels = dbscan(xy, eps=40, k=5)
     for k in (1, 2, 3):
         assert set(labels[truth == k]) == {k}           # each blob one cluster
-    assert (labels[truth == 0] == 0).all()
-    assert sizes_of(labels)[truth == 1][0] == 60 and sizes_of(labels)[truth == 0][0] == 0
+    assert (labels[truth == -1] == -1).all()
+    assert sizes_of(labels)[truth == 1][0] == 60 and sizes_of(labels)[truth == -1][0] == 0
 
 
 def test_a_border_point_joins_its_nearest_core_point_and_a_lone_one_is_noise():
@@ -64,7 +66,7 @@ def test_a_border_point_joins_its_nearest_core_point_and_a_lone_one_is_noise():
     lone = [[100, 100]]
     labels = dbscan(np.vstack([left, right, border, lone]), eps=4, k=3)
     assert labels[12] == labels[6] != labels[0]          # nearer the right group
-    assert labels[13] == 0
+    assert labels[13] == -1
 
 
 def test_the_automatic_radius_is_smaps():
@@ -98,8 +100,68 @@ def test_only_the_selected_localizations_are_clustered_and_each_file_alone():
     session.run(FindClusters(), by_dbscan(radius_nm=40, neighbours=3))
     ids = np.asarray(session.locs["cluster_id"])
     dim = np.asarray(session.locs["photons"]) < 1500
-    assert (ids[dim] == 0).all()                        # filtered out: in none
+    assert (ids[dim] == -1).all()                       # filtered out: in none
     assert set(ids[(files == 1) & (ids > 0)]).isdisjoint(set(ids[(files == 0) & (ids > 0)]))
+
+
+def two_parts(column):
+    """The blobs twice, the copy 50 um away and in part 1 of ``column``."""
+    xy, truth = blobs()
+    xy = np.vstack([xy, xy + 50000])
+    part = np.repeat([0, 1], len(truth))
+    return table(xy, **{column: part}), np.concatenate([truth, truth]), part
+
+
+def test_a_second_file_on_another_layer_keeps_the_first_files_clusters():
+    locs, truth, files = two_parts("filenumber")
+    session = Session(locs)
+    session.show_grouped(0, False)
+    session.layers[0].set_files([0])
+    second = session.add_layer(like=0)
+    second.set_files([1])
+    session.run(FindClusters(), by_dbscan(radius_nm=40, neighbours=5), layer=0)
+    first = np.asarray(session.locs["cluster_id"])[files == 0].copy()
+    result = session.run(FindClusters(), by_dbscan(radius_nm=40, neighbours=5), layer=1)
+    ids = np.asarray(session.locs["cluster_id"])
+    assert np.array_equal(ids[files == 0], first)          # kept, numbers and all
+    assert np.array_equal(first, truth[files == 0])
+    assert set(ids[(files == 1) & (ids > 0)]) == {4, 5, 6}  # numbered above them
+    assert np.asarray(session.locs["n_in_cluster"])[(files == 1) & (truth == 1)][0] == 60
+    assert "3 clusters of other files or channels kept" in result.text
+    # again on the second file: its own clusters replaced, the first's kept
+    session.run(FindClusters(), by_dbscan(radius_nm=40, neighbours=5), layer=1)
+    again = np.asarray(session.locs["cluster_id"])
+    assert np.array_equal(again[files == 0], first)
+    assert len(np.unique(again[again > 0])) == 6
+
+
+def test_a_second_channel_of_one_file_keeps_the_first_channels_clusters():
+    locs, truth, channel = two_parts("channel")
+    session = Session(locs)
+    session.show_grouped(0, False)
+    session.layers[0].set_bound("channel", None, 0.5)
+    second = session.add_layer(like=0)
+    second.set_bound("channel", 0.5, None)
+    # layer 1 named: with both visible, *layer* on its default joins them
+    first = dataclasses.replace(by_dbscan(radius_nm=40, neighbours=5), use_layer="1")
+    session.run(FindClusters(), first)
+    session.run(FindClusters(), by_dbscan(radius_nm=40, neighbours=5), layer=1)
+    ids = np.asarray(session.locs["cluster_id"])
+    assert np.array_equal(ids[channel == 0], truth[channel == 0])
+    assert set(ids[(channel == 1) & (ids > 0)]) == {4, 5, 6}
+
+
+def test_a_filtered_run_again_leaves_no_old_ids_in_the_file_it_reads():
+    xy, _ = blobs()
+    session = Session(table(xy))
+    session.show_grouped(0, False)
+    session.run(FindClusters(), by_dbscan(radius_nm=40, neighbours=3))
+    session.layers[0].set_bound("photons", 1500.0, None)
+    session.run(FindClusters(), by_dbscan(radius_nm=40, neighbours=3))
+    ids = np.asarray(session.locs["cluster_id"])
+    dim = np.asarray(session.locs["photons"]) < 1500
+    assert (ids[dim] == -1).all()                       # not the first run's
+    assert ids.max() <= 3
 
 
 def test_on_a_grouped_layer_the_blinks_are_clustered():
@@ -148,7 +210,7 @@ def test_any_id_column_makes_rois_and_without_outline_only_the_centre():
 
 def test_column_regions_refuses_a_column_that_is_not_an_id():
     xy, truth = blobs()
-    with pytest.raises(ValueError, match="not an id column"):
+    with pytest.raises(ValueError, match="not an id attribute"):
         column_regions(table(xy), "photons")
     with pytest.raises(ValueError, match="has no 'cluster_id'"):
         column_regions(table(xy), "cluster_id")
@@ -175,7 +237,7 @@ def test_a_block_repeats_over_the_clusters_dbscan_wrote():
             Step(plugin="Analysis/Measure/Localization Statistics")])]))
     session.run(cls(), cls.Settings())
     stats = session.id_regions["cluster_id"]["Localization Statistics"]
-    assert stats.columns()["n_localizations"].tolist() == list(SIZES)
+    assert stats.columns()["n_locs"].tolist() == list(SIZES)
 
 
 def test_hull_needs_three_points_off_a_line():
@@ -196,7 +258,7 @@ def test_region_values_go_onto_their_rows_by_the_overlap_rule():
 
 def test_regions_to_column_writes_the_later_roi_number_where_two_overlap():
     assert roi_numbers(6, [("a", np.array([0, 1, 2, 3])), ("b", np.array([2, 3, 4]))],
-                       {"a": 1, "b": 2}).tolist() == [1, 1, 2, 2, 2, 0]
+                       {"a": 1, "b": 2}).tolist() == [1, 1, 2, 2, 2, -1]
     xy, truth = blobs()
     session = Session(table(xy))
     session.show_grouped(0, False)
@@ -215,7 +277,7 @@ def test_regions_to_column_writes_the_later_roi_number_where_two_overlap():
     in_second = project.region(second).mask(xy[:, 0], xy[:, 1])
     assert (ids[in_second] == numbers[second.id]).all()
     assert (ids[(truth == 1) & ~in_second] == numbers[first.id]).all()
-    assert (ids[truth == 2] == 0).all()                 # its ROI is excluded
+    assert (ids[truth == 2] == -1).all()                # its ROI is excluded
     assert {r["field"]: r["grouped"] for r in recipes(session.locs)}["roi_id"] == "max"
 
 
@@ -228,13 +290,14 @@ def test_histograms_summarise_the_clusters_too():
     cls = chain_class(ChainSpec(steps=[Block(regions="cluster_id", steps=[
         Step(plugin="Analysis/Measure/Localization Statistics")])]))
     session.run(cls(), cls.Settings())
-    histograms = plugins.get("Analysis/Regions/Summarize/Histograms")
-    offered = histograms().describe(session.context(), histograms.Settings()).choices["evaluation"]
+    histograms = plugins.get("Analysis/Measure/Histogram")
+    offered = histograms().describe(session.context(), histograms.Settings(
+        source="regions")).choices["evaluation"]
     name = "per cluster_id: Localization Statistics"
     assert (name, name) in offered
-    result = histograms()(ctx=session.context(), evaluation=name)
+    result = histograms()(ctx=session.context(), source="regions", evaluation=name)
     assert result.text.startswith("3 regions")
-    assert sorted(result.data["histograms"]["n_localizations"]["values"]) == sorted(SIZES)
+    assert sorted(result.data["histograms"]["n_locs"]["values"]) == sorted(SIZES)
 
 
 def clustered_session():
@@ -255,40 +318,40 @@ def test_a_cluster_statistic_goes_onto_its_localizations_and_filters_them():
                                          RegionsToColumn.Settings()).choices
     assert (name, name) in offered["source"]
     session.run(RegionsToColumn(), RegionsToColumn.Settings(
-        source=name, values="n_localizations", prefix="cluster_"))
-    column = np.asarray(session.locs["cluster_n_localizations"])
+        source=name, values="n_locs", prefix="cluster_"))
+    column = np.asarray(session.locs["cluster_n_locs"])
     for k, n in enumerate(SIZES, start=1):
         assert (column[truth == k] == n).all()
     assert np.isnan(column[truth == 0]).all()
     assert {r["field"]: r["grouped"] for r in recipes(session.locs)}[
-        "cluster_n_localizations"] == "mean"
+        "cluster_n_locs"] == "mean"
 
 
 def test_a_value_is_never_written_over_a_column_of_the_localizations_own():
     from smappy.chain import Block, ChainSpec, Step, chain_class
     session, truth = clustered_session()
-    session.locs.columns["n_localizations"] = np.zeros(len(session.locs))
+    session.locs.columns["n_locs"] = np.zeros(len(session.locs))
     cls = chain_class(ChainSpec(steps=[Block(regions="cluster_id", steps=[
         Step(plugin="Analysis/Measure/Localization Statistics")])]))
     session.run(cls(), cls.Settings())
     with pytest.raises(ValueError, match="not written from regions"):
         RegionsToColumn()(ctx=session.context(),
                           source="per cluster_id: Localization Statistics",
-                          values="n_localizations")
+                          values="n_locs")
 
 
 def test_a_block_writes_the_values_it_measured_and_again_over_them():
     from smappy.chain import Block, ChainSpec, Step, chain_class
     session, truth = clustered_session()
     cls = chain_class(ChainSpec(steps=[Block(
-        regions="cluster_id", write_values=["n_localizations"],
+        regions="cluster_id", write_values=["n_locs"],
         steps=[Step(plugin="Analysis/Measure/Localization Statistics")])]))
     for _ in range(2):                      # the second run writes over the first
         session.run(cls(), cls.Settings())
-    column = np.asarray(session.locs["n_localizations"])
+    column = np.asarray(session.locs["n_locs"])
     assert (column[truth == 2] == SIZES[1]).all() and np.isnan(column[truth == 0]).all()
     block = cls.spec.steps[0]
-    assert Block.from_dict(block.to_dict()).write_values == ["n_localizations"]
+    assert Block.from_dict(block.to_dict()).write_values == ["n_locs"]
 
 
 def test_a_block_refuses_to_write_a_value_no_step_measured():
@@ -315,11 +378,11 @@ def test_an_roi_evaluation_goes_onto_the_localizations_in_each_roi():
         Step(plugin="Analysis/Measure/Localization Statistics")])]))
     session.run(cls(), cls.Settings())
     settings = RegionsToColumn.Settings(source="Localization Statistics",
-                                        values="n_localizations, roi_id")
+                                        values="n_locs, roi_id")
     assert ("Localization Statistics",) * 2 in RegionsToColumn().describe(
         session.context(), settings).choices["source"]
     session.run(RegionsToColumn(), settings)
-    column = np.asarray(session.locs["n_localizations"])
+    column = np.asarray(session.locs["n_locs"])
     assert (column[truth == 1] == SIZES[0]).all() and (column[truth == 2] == SIZES[1]).all()
     assert np.isnan(column[truth == 3]).all()
     assert set(np.asarray(session.locs["roi_id"])[truth == 2]) == {2}
@@ -400,7 +463,7 @@ def test_voronoi_drops_small_clusters_and_keeps_one_position_together():
     from smappy.plugins.clusters import voronoi_clusters
     xy, truth = clusters_in_background(per=12)
     few, _ = voronoi_clusters(xy, factor=2.0, min_size=20)
-    assert few.max() == 0                                  # all below 20
+    assert few.max() == -1                                 # all below 20
     twice = np.vstack([xy, xy[:5]])                        # five at one position
     labels, _ = voronoi_clusters(twice, factor=2.0, min_size=5)
     assert (labels[:5] == labels[-5:]).all()
@@ -413,17 +476,17 @@ def test_the_plugin_runs_voronoi_and_names_the_clusters():
     result = session.run(FindClusters(), FindClusters.Settings(algorithm="voronoi"))
     ids = np.asarray(session.locs["cluster_id"])
     assert ids.max() == 25 and "Voronoi" in result.text
-    sizes = np.bincount(ids)[1:]
+    sizes = np.bincount(ids[ids >= 0])[1:]
     assert (np.diff(sizes) <= 0).all()                     # numbered by size
     assert {r["field"]: r["grouped"] for r in recipes(session.locs)}["cluster_id"] == "max"
 
 
 def test_the_form_shows_only_the_chosen_algorithm():
     plugin = FindClusters()
-    for algorithm in ("dbscan", "voronoi", "hdbscan"):
+    names = ("dbscan", "voronoi", "hdbscan", "local_maxima")
+    for algorithm in names:
         shown = plugin.describe(None, FindClusters.Settings(algorithm=algorithm)).shown
-        assert shown == {"dbscan": algorithm == "dbscan", "voronoi": algorithm == "voronoi",
-                         "hdbscan": algorithm == "hdbscan"}
+        assert shown == {name: algorithm == name for name in names}
 
 
 def test_without_the_package_hdbscan_says_how_to_install_it(monkeypatch):

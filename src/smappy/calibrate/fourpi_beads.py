@@ -25,6 +25,7 @@ from typing import Optional, Sequence
 import numpy as np
 
 from ..plugins import param
+from ..channels import FourPiChannelsSettings
 from .pupil import PSFModelSettings
 
 
@@ -116,7 +117,7 @@ def learn(beads: FourPiBeads, NA: float, wavelength_nm: float, n_imm: float, pix
           steps_rad=(2.0, 0.0, -2.0), spec=None, read_noise_var: float = 1.0, bead_radius_nm: float = 0.0,
           photons_per_observation: bool = True, device=None, progress=None, cancel=None,
           kind: str = "vector", plates: str = "aligned", warm: Optional[dict] = None, magnitude_modes=None,
-          same_magnitude: bool = True, n_med: Optional[float] = None):
+          same_magnitude: bool = True, n_med: Optional[float] = None, maps=None):
     """uiPSF's 4Pi model learnt from ``beads`` (`uipsf.workflows.fourpi.learn_fourpi`): a `FourPiFit`.
     ``steps_rad`` the deformable mirrors' steps as set; which way round they act is found from the data.
     ``spec`` the PSF model's choices (`PSFModelSettings`, default the 4Pi form's: `FourPiBeadSettings.psf`,
@@ -139,30 +140,91 @@ def learn(beads: FourPiBeads, NA: float, wavelength_nm: float, n_imm: float, pix
     (`learn_fourpi`'s ``values``).  ``magnitude_modes`` a Zernike magnitude's modes (Noll), the spec's if
     None; ``same_magnitude`` one magnitude for both objectives (`FourPiModel`): one γ for minimal pupils.
     The blur is the spec's: one σ for x and y by default (*round*), an x and a y σ apart being astigmatism,
-    which the pupils should hold, over the pixel's own blur."""
-    from dataclasses import replace
+    which the pupils should hold, over the pixel's own blur.  ``maps``: each channel's map onto channel 0
+    (`channels.ChannelLayout.maps`), held as given instead of learnt -- for beads that all sit in one place,
+    which fix where the channels are there and nothing of their turn or scale (one-bead scans, docs/4pi.md
+    §26); None learns them, started from the beads' centroids."""
+    from uipsf.workflows.fourpi import learn_fourpi
+    spec = spec if spec is not None else FourPiBeadSettings().psf
+    batch = beads.batch(read_noise_var)
+    C, M = beads.data.shape[1], beads.data.shape[3]
+    recipe = {"NA": NA, "wavelength_nm": wavelength_nm, "n_imm": n_imm, "n_med": n_med,
+              "pixel_size_nm": pixel_size_nm, "roi_shape": tuple(batch.data.shape[-2:]), "n_channels": C,
+              "n_phases": M, "steps_rad": list(steps_rad), "spec": spec, "bead_radius_nm": bead_radius_nm,
+              "photons_per_observation": photons_per_observation, "kind": kind, "plates": plates,
+              "magnitude_modes": magnitude_modes, "same_magnitude": same_magnitude,
+              "maps": None if maps is None else [np.asarray(m, float).tolist() for m in maps]}
+    model = build_model(recipe, device=device)
+    start = None
+    if maps is not None:
+        from uipsf.model.fourpi_start import rough_start
+        start = rough_start(batch, model)
+        start["transforms"] = None                   # the model's own, the maps given, not the centroids'
+    fit = learn_fourpi(model, batch, progress=progress, cancel=cancel, values=warm, start=start)
+    if fit is not None:                              # what `save` keeps, to start from it again (in situ)
+        fit.recipe = recipe
+    return fit
+
+
+def build_model(recipe: dict, device=None, roi_shape=None):
+    """The `FourPiModel` ``recipe`` describes (`learn`'s arguments, as `save` keeps them with the model):
+    the optics, the PSF model's spec, the channels and steps, the bead and the form, and the maps where they
+    were held.  ``roi_shape`` replaces the recipe's boxes."""
+    from dataclasses import asdict, replace
 
     import uipsf
     from uipsf.model import PerObservation, make_pupil, pupil_grid
     from uipsf.model.fourpi import FourPiModel
-    from uipsf.workflows.fourpi import learn_fourpi
-    spec = spec if spec is not None else FourPiBeadSettings().psf
-    if kind == "scalar" and magnitude_modes is None and spec.magnitude == "symmetric":
-        spec = replace(spec, magnitude="free")       # the scalar model needs every mode (above)
-    px = (pixel_size_nm, pixel_size_nm) if np.isscalar(pixel_size_nm) else tuple(pixel_size_nm)
-    optics = uipsf.Optics(NA=NA, wavelength_nm=wavelength_nm, n_imm=n_imm, n_med=n_imm if n_med is None else n_med,
-                          pixel_size_nm=px)
+    r = dict(recipe)
+    spec = r["spec"]
+    if isinstance(spec, dict):
+        spec = PSFModelSettings(**{k: v for k, v in spec.items() if k in PSFModelSettings.__dataclass_fields__})
+    if r["kind"] == "scalar" and r.get("magnitude_modes") is None and spec.magnitude == "symmetric":
+        spec = replace(spec, magnitude="free")       # the scalar model needs every mode (`learn`)
+    px = r["pixel_size_nm"]
+    px = (px, px) if np.isscalar(px) else tuple(px)
+    n_imm, n_med = r["n_imm"], r.get("n_med")
+    optics = uipsf.Optics(NA=r["NA"], wavelength_nm=r["wavelength_nm"], n_imm=n_imm,
+                          n_med=n_imm if n_med is None else n_med, pixel_size_nm=px)
     grid = pupil_grid(optics, spec, size=64, device=device)
-    pupils = [make_pupil(optics, spec, grid=grid, magnitude_override=magnitude_modes) for _ in range(2)]
-    batch = beads.batch(read_noise_var)
-    C, M = beads.data.shape[1], beads.data.shape[3]
-    model = FourPiModel(grid, batch.data.shape[-2:], n_channels=C, n_phases=M, n_max=spec.order,
-                        steps_rad=steps_rad, bead_radius_nm=bead_radius_nm, pupils=pupils,
-                        sigma_nm=(spec.blur_nm, spec.blur_nm), fit_sigma=spec.blur != "fixed",
-                        intensity=PerObservation() if photons_per_observation else None, kind=kind, plates=plates,
-                        round_sigma=spec.blur == "round", same_magnitude=same_magnitude,
-                        pixel_blur=spec.pixel_blur, learn_n_med=bool(getattr(spec, "learn_n_med", False)))
-    return learn_fourpi(model, batch, progress=progress, cancel=cancel, values=warm)
+    modes, maps = r.get("magnitude_modes"), r.get("maps")
+    pupils = [make_pupil(optics, spec, grid=grid, magnitude_override=modes) for _ in range(2)]
+    model = FourPiModel(grid, tuple(roi_shape or r["roi_shape"]), n_channels=r["n_channels"], n_phases=r["n_phases"],
+                        n_max=spec.order, steps_rad=r["steps_rad"], bead_radius_nm=r["bead_radius_nm"],
+                        pupils=pupils, sigma_nm=(spec.blur_nm, spec.blur_nm), fit_sigma=spec.blur != "fixed",
+                        intensity=PerObservation() if r["photons_per_observation"] else None, kind=r["kind"],
+                        plates=r["plates"], round_sigma=spec.blur == "round", same_magnitude=r["same_magnitude"],
+                        pixel_blur=spec.pixel_blur, learn_n_med=bool(getattr(spec, "learn_n_med", False)),
+                        transforms=None if maps is None else [np.asarray(m, float) for m in maps[1:]],
+                        fit_transform=maps is None)
+    model.recipe = dict(r, spec=asdict(spec))
+    return model
+
+
+def recipe_record(recipe: dict) -> dict:
+    """``recipe`` as a file keeps it: the spec a plain dict."""
+    from dataclasses import asdict, is_dataclass
+    spec = recipe["spec"]
+    return dict(recipe, spec=asdict(spec) if is_dataclass(spec) else dict(spec),
+                roi_shape=list(recipe["roi_shape"]))
+
+
+def shared_record(shared: dict) -> dict:
+    """A model's learnt shared values as plain lists, by name, to keep in a file."""
+    return {k: np.asarray(v.detach().cpu() if hasattr(v, "detach") else v, float).tolist() for k, v in shared.items()}
+
+
+def model_from_calibration(cal, device=None, roi_shape=None):
+    """(`FourPiModel`, shared values) of a 4Pi calibration a pupil model was saved to with its recipe and
+    values (`save`), to start from again -- in situ (`calibrate/fourpi_insitu.py`).  None for one without
+    them: a bead average, uiPSF v1's, or one saved before they were kept."""
+    import torch
+    record = (cal.parameters or {}).get("model")
+    values = (cal.parameters or {}).get("shared")
+    if not record or not values:
+        return None
+    model = build_model(record, device=device, roi_shape=roi_shape)
+    return model, {k: torch.as_tensor(np.asarray(v, np.float32)) for k, v in values.items()}
 
 
 def save(fit, path, z_range_nm: float = 600.0, dz_nm: float = 25.0, roi_px: Optional[int] = None,
@@ -172,7 +234,12 @@ def save(fit, path, z_range_nm: float = 600.0, dz_nm: float = 25.0, roi_px: Opti
     from uipsf.workflows.fourpi import calibration
 
     from ..fourpi import save_fourpi_calibration
-    cal = calibration(fit, z_range_nm=z_range_nm, dz_nm=dz_nm, roi_px=roi_px)
+    extra = {}
+    recipe = getattr(fit, "recipe", None)
+    if recipe is not None:
+        # what `model_from_calibration` rebuilds the model from, to start from it again (in situ)
+        extra = {"parameters": {"model": recipe_record(recipe), "shared": shared_record(fit.shared())}}
+    cal = calibration(fit, z_range_nm=z_range_nm, dz_nm=dz_nm, roi_px=roi_px, **extra)
     if layout is not None:
         cal.layout = layout.to_dict()
     save_fourpi_calibration(path, cal, overwrite=overwrite)
@@ -189,25 +256,64 @@ def save(fit, path, z_range_nm: float = 600.0, dz_nm: float = 25.0, roi_px: Opti
 # refines the maps itself.
 
 
-LAYOUTS = (("file", "as the file lays them out"), ("microscope", "the microscope's"),
-           ("typed", "typed corners"), ("yale", "4Pi-SMS (Bewersdorf lab)"))
+SCAN_REGISTRATIONS = (("scans", "from the scans"), ("beads", "from beads"),
+                      ("file", "from a registration file"))
+
+
+@dataclass
+class ScanRegistrationSettings:
+    """Where the maps between the channels come from, by which each bead's box is cut in every channel:
+    the scans' own beads, or -- for scans of one bead, or of a few in one place, which fix a shift and
+    nothing else -- other beads in the same layout (a field of many), or a saved registration.  Spline
+    4Pi's *registration* part without *the model's*, which is what is being made here."""
+    source: str = param("scans", label="from", choices=SCAN_REGISTRATIONS,
+                        help="the scans' own beads, other bead images in the same layout, or a saved "
+                             "registration")
+    beads: str = param("", label="beads", kind="open_file",
+                       help="bead images in this layout (a field of many beads), or a folder of them; "
+                            "measured once, kept beside them")
+    path: str = param("", label="registration file", kind="open_file",
+                      file_filter="Channel registrations (*.json)",
+                      help="a channel registration (.json), as beads leave beside them")
+
+    def title(self) -> str:
+        return "registration: " + dict(SCAN_REGISTRATIONS).get(self.source, self.source)
+
+    def shown(self) -> dict:
+        return {"beads": self.source == "beads", "path": self.source == "file"}
+
+
+def given_maps(part: ScanRegistrationSettings, layout):
+    """The maps ``part`` gives for ``layout``, or None for the scans' own (`scan_beads`)."""
+    if part.source == "scans":
+        return None
+    if part.source == "beads":
+        from ..plugins.fit_4pi import registration_from_beads
+        return registration_from_beads(part.beads, layout)
+    if part.source == "file":
+        from ..channels import load_registration
+        if not part.path:
+            raise ValueError("registration from a file: choose a channel registration (.json)")
+        saved = load_registration(part.path)
+        if saved.size != layout.size or saved.n_channels != layout.n_channels:
+            raise ValueError(f"the registration was measured on {saved.n_channels} channels of {saved.size}, "
+                             f"the scans' layout has {layout.n_channels} of {layout.size}")
+        return saved.maps
+    raise ValueError(f"registration from {part.source!r}: scans, beads or file")
 
 
 @dataclass
 class FourPiBeadSettings:
     """The *4Pi beads* section of the PSF calibration window: the PSF model a section of its own
     (`PSFModelSettings`), as in every other workflow, and 4Pi's own fields."""
-    layout: str = param("file", label="channels", choices=LAYOUTS,
-                        help="where the phase channels are: the quadrant files' own layout, the microscope "
-                             "database's, typed, or the 4Pi-SMS design")
-    x_corners: str = param("0, 200, 400, 600", label="x corners", unit="px",
-                           help="each channel's left edge on the chip, comma-separated")
-    y_corners: str = param("0, 0, 0, 0", label="y corners", unit="px",
-                           help="each channel's top edge on the chip")
-    width: int = param(200, label="width", unit="px", min=8, help="one channel's width")
-    height: int = param(200, label="height", unit="px", min=8, beside=True, help="one channel's height")
-    mirrored: str = param("", label="mirrored in x",
-                          help="the channels mirrored left-right, by number from 1; empty: none")
+    # where the channels are: Spline 4Pi's own *channels* part, so a scan and the fit read the chip alike
+    channels: FourPiChannelsSettings = param(default_factory=FourPiChannelsSettings, label="channels")
+    registration: ScanRegistrationSettings = param(default_factory=ScanRegistrationSettings,
+                                                   label="registration", collapsed=True)
+    # the window's drawn region (`drawn_region`), set by `psf_run.inputs`: on the scan's frame, copied onto
+    # every channel through the maps
+    region: Optional[object] = param(None, label="region", hidden=True,
+                                     help="shapes in the scans' frame pixels: only beads found inside are used")
     z_step_nm: float = param(0.0, label="z step", unit="nm", min=0.0,
                              help="the stage's step between slices; 0: from the scan's own record")
     mirror_steps: str = param("2, 0, -2", label="mirror steps", unit="rad",
@@ -253,8 +359,8 @@ def fourpi_shown(settings: FourPiBeadSettings, ring: bool = False) -> dict:
     only with ``ring``, a buffer's index typed below the NA (on *auto* the sample is index-matched, `learn`);
     *learn sample index* always; the *magnitude modes* only for a Zernike magnitude, whose modes they are."""
     from .pupil import model_shown
-    typed = settings.layout == "typed"
-    shown = {n: typed for n in ("x_corners", "y_corners", "width", "height", "mirrored")}
+    shown = {f"channels.{n}": flag for n, flag in settings.channels.shown().items()}
+    shown.update({f"registration.{n}": flag for n, flag in settings.registration.shown().items()})
     beads = model_shown("beads", settings.psf.magnitude, ring=ring)
     for name in ("psf.saf_damping", "psf.learn_na", "psf.learn_n_med"):
         shown[name] = beads[name]
@@ -263,34 +369,20 @@ def fourpi_shown(settings: FourPiBeadSettings, ring: bool = False) -> dict:
 
 
 def scan_layout(settings: FourPiBeadSettings, source, camera=None):
-    """The layout of a scan's frames: the source's own, the microscope's for ``camera``, typed or 4Pi-SMS,
-    the last three on the chip and put on the camera's ROI."""
-    from ..channels import YALE_4PI, from_corners
+    """The layout of a scan's frames (`channels.fourpi_layout`, as Spline 4Pi reads a movie's): the source's
+    own, the microscope's for ``camera``, typed or 4Pi-SMS, the last three on the chip and put on the camera's
+    ROI."""
+    from ..channels import fourpi_layout
+    part = settings.channels
     roi = camera.roi_offset if camera is not None else (0, 0)
-    if settings.layout == "file":
-        layout = getattr(source, "layout", None)
-        if layout is None:
-            raise ValueError("this file does not lay out its channels itself (only the quadrant .mat files "
-                             "do): use the microscope's channels, or type them")
-        return layout
-    if settings.layout == "yale":
-        return YALE_4PI.on_camera(roi)
-    if settings.layout == "microscope":
+    own = getattr(source, "layout", None)
+    entry = None
+    if part.choice(own) == "microscope":
         from ..microscope_db import database
         scope = (getattr(camera, "microscope", None) or {}).get("name") if camera is not None else None
-        entry = database().get(scope) if scope else None
-        layout = entry.channel_layout(getattr(camera, "camera_name", "") or "") if entry else None
-        if layout is None:
-            raise ValueError("the microscope database gives no channel rectangles for these stacks' "
-                             "microscope: choose one that has them, or type the corners")
-        return layout.on_camera(roi)
-    numbers = lambda text: [int(round(float(w))) for w in str(text).replace(";", ",").split(",") if w.strip()]
-    x, y = numbers(settings.x_corners), numbers(settings.y_corners)
-    if len(x) != len(y) or not 1 <= len(x) <= 4:
-        raise ValueError("give one x and one y corner per channel, one to four of them")
-    mirrored = set(numbers(settings.mirrored))
-    return from_corners(x, y, settings.width, settings.height,
-                        flip_x=[c + 1 in mirrored for c in range(len(x))]).on_camera(roi)
+        found = database().get(scope) if scope else None
+        entry = found.channel_layout(getattr(camera, "camera_name", "") or "") if found else None
+    return fourpi_layout(part, own, roi, entry)
 
 
 def scan_step_nm(path, given: float = 0.0) -> float:
@@ -319,7 +411,7 @@ def read_scan(path, settings: FourPiBeadSettings, camera):
     from ..channels import ChannelSource
     from ..io.quadrants import is_quadrant_mat, read_quadrant_mat
     from ..io.tiff import open_stack
-    if is_quadrant_mat(path) and settings.layout == "file":
+    if is_quadrant_mat(path) and settings.channels.layout in ("auto", "file"):
         from ..channels import side_by_side
         raw = read_quadrant_mat(path)                                          # (C, J, M, y, x)
         C, J, M, H, W = raw.shape
@@ -339,7 +431,7 @@ def scan_beads(paths, settings: FourPiBeadSettings, camera, progress=None):
     from ..channels import bead_positions, register_channels
     from .input import discover_acquisitions
     tell = progress or (lambda text: None)
-    scans, seen = [], set()
+    scans, seen, skipped = [], set(), []
     # folders as the window's list holds them: each scan in them, one per series, in the order the Stacks
     # page lists them (`input.discover_acquisitions`, sorted by path) -- a bead's "stack" is its file there,
     # and in the order the files were added the rings of bead12_ fell on bead13_
@@ -352,14 +444,33 @@ def scan_beads(paths, settings: FourPiBeadSettings, camera, progress=None):
             continue
         seen.add(key)
         tell(f"reading {Path(path).name} ({len(scans) + 1})")
-        stack, layout = read_scan(path, settings, camera)
+        try:
+            stack, layout = read_scan(path, settings, camera)
+        except ValueError as error:
+            # a file the channels do not fit, beside the scans in their folder: the 2017 tubulin data's Cell03
+            # holds a 168 x 168 crop of one channel saved next to its DCIMG series.  Left out, and said so;
+            # refused only when no file fits
+            if "do not fit" not in str(error):
+                raise
+            skipped.append(f"{Path(path).name}: {error}")
+            tell(f"left out {skipped[-1]}")
+            continue
         scans.append((path, stack, layout))
+    if not scans:
+        raise ValueError("the channels fit none of the scans -- " + "; ".join(skipped))
     layout = scans[0][2]
     if any(s[2].size != layout.size or s[2].n_channels != layout.n_channels for s in scans):
         raise ValueError("the scans' channels differ in size or number")
     projections = [s[1].sum(axis=(1, 2)) for s in scans]                      # (C, h, w) each
-    tell("registering the channels")
-    registration = register_channels(projections)
+    maps = given_maps(settings.registration, layout)
+    if maps is None:
+        tell("registering the channels")
+        registration = register_channels(projections)
+    else:
+        from ..channels import Registration
+        C = layout.n_channels
+        registration = Registration([np.asarray(m, float) for m in maps], [0] * C, [float("nan")] * C,
+                                    ["identity"] + [settings.registration.source] * (C - 1))
     layout = layout.with_maps(registration.maps)
     half = int(settings.roi_size) // 2
     data, roi_xy, records = [], [], []
@@ -368,8 +479,12 @@ def scan_beads(paths, settings: FourPiBeadSettings, camera, progress=None):
         C, J, M, H, W = stack.shape
         if M != steps:
             raise ValueError("the scans' mirror steps differ")
-        for p0 in isolated(bead_positions(projections[k][0], threshold=settings.threshold),
-                           settings.min_distance_px or settings.roi_size):
+        found = bead_positions(projections[k][0], threshold=settings.threshold)
+        if settings.region is not None and len(found):
+            from ..drawn_region import keep
+            found = np.asarray(found)[keep(np.asarray(found)[:, 0], np.asarray(found)[:, 1], settings.region,
+                                           layout, 0)]
+        for p0 in isolated(found, settings.min_distance_px or settings.roi_size):
             exact = [np.asarray(p0, float) if c == 0 else layout.to_channel(c, [p0])[0] for c in range(C)]
             centres = [np.rint(e).astype(int) for e in exact]
             if any(not (half <= cx < W - half and half <= cy < H - half) for cx, cy in centres):
@@ -609,11 +724,16 @@ def average_model(found: dict, excluded=(), settings: Optional[FourPiBeadSetting
             border = np.concatenate([part[..., 0, :], part[..., -1, :], part[..., 0], part[..., -1]], axis=-1)
             part = part - np.median(border, axis=-1)[..., None, None]
             (ex, ey), (cx, cy) = beads.records[i]["exact_xy"][c], beads.roi_xy[i, c]
-            per.append(shift(part, (0, 0, cy - ey, cx - ex), order=3, mode="nearest"))
+            # frame by frame: a 4D shift pads and spline-filters the two axes it does not move too, 80
+            # times the data of a 13-pixel box; the same numbers (to 1e-15), 20 times faster
+            frames = part.reshape(-1, *part.shape[-2:])
+            per.append(np.stack([shift(f, (cy - ey, cx - ex), order=3, mode="nearest") for f in frames])
+                       .reshape(part.shape))
         stacks.append(per)
     step = float(abs(beads.z_nm[1] - beads.z_nm[0]))
     return iab_from_beads(np.asarray(stacks), dz=step, steps=steps_of(settings, M), layout=layout.to_dict(),
-                          transforms=np.asarray(layout.maps))
+                          transforms=np.asarray(layout.maps),
+                          scan_of=[beads.records[i].get("stack", 0) for i in keep])
 
 
 # ---------------------------------------------------------------- what the window shows of a learnt model

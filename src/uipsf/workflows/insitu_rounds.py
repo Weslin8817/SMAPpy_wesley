@@ -32,7 +32,9 @@ the coverslip pins the common offset the fit alone cannot.  The factor, n_imm/n_
 off at high NA, so it is measured: the lowest molecules localised again with the focus moved
 (`_measured_ratio`), and from the second correction on a secant step on the rounds' (focus, edge)
 pairs (`_focus_per_height`).  This automates v1's ``backgroundROI``, a region the user marked as
-lying on the coverslip.
+lying on the coverslip.  Once the edge has set the focus, a molecule localised below the coverslip by more
+than ``below_coverslip_sd`` (3) of its errors is not chosen (`below_coverslip`): none is there, and those the
+model put there are the ones it fits worst.
 """
 from __future__ import annotations
 
@@ -45,7 +47,9 @@ import torch
 from ..noise import ShiftedPoisson
 from .insitu import (
     INSITU_CHUNK,
+    TWIN_DECISIVE_NATS,
     InSituCalibration,
+    field_twin,
     in_focus_height,
     learn_insitu,
     localise_from_heights,
@@ -78,6 +82,10 @@ class RoundSettings:
     # only units whose height above the coverslip lies in (low, high) nm are chosen from round 2 (None: all): to
     # learn from molecules near the coverslip or deep in the sample apart (M2, October 2026)
     height_range_nm: tuple | None = None
+    # a unit localised below the coverslip by more than this many of its errors is not chosen (None: all are),
+    # once the edge sets the focus: no molecule is there, and the z bins below 0 filled with molecules the model
+    # placed badly -- the October scripts' known flaw (architecture.md, "In situ on matched M2 pairs")
+    below_coverslip_sd: float | None = 3.0
     # off when nothing of the pupil is learnt (every aberration held from beads): the sign is the beads'
     twin_test: bool = True
 
@@ -88,6 +96,7 @@ class Edge:
     sd_nm: float
     spike: float                       # the fraction of the window's molecules on the coverslip
     n: int                             # heights in the window
+    kappa: float = 1.0                 # how many times its CRLB a height scatters, as the edge fitted it
 
 
 def coverslip_edge(h, sd, window: float = 0.3, max_blur: float | None = None) -> Edge | None:
@@ -142,8 +151,75 @@ def coverslip_edge(h, sd, window: float = 0.3, max_blur: float | None = None) ->
                key=lambda r: r.fun)
     spiked = flat.fun - both.fun > SPIKE_NATS
     best, f = (both, nll) if spiked else (flat, lambda p: nll(p, False))
-    w = unpack(best.x, spiked)[3]
-    return Edge(float(best.x[0]), _sd_of_first(f, best.x, float(np.median(s0_i))), float(w), len(x))
+    _, kappa, _, w = unpack(best.x, spiked)
+    return Edge(float(best.x[0]), _sd_of_first(f, best.x, float(np.median(s0_i))), float(w), len(x), float(kappa))
+
+
+@dataclass
+class FieldEdges:
+    """The coverslip's edge measured in regions of the field (`edge_over_field`)."""
+    centres_px: np.ndarray             # [R, 2] each region's molecules' median chip position
+    shift_nm: np.ndarray               # [R] its edge (`Edge.shift_nm`)
+    sd_nm: np.ndarray                  # [R]
+    plane: np.ndarray                  # (offset nm, slope nm/µm in x, in y): the weighted plane through them
+    rms_nm: float                      # the edges' weighted rms about the plane
+    span_nm: float                     # the plane's range over the regions
+
+    def summary(self) -> str:
+        return (f"the coverslip's edge over the field: {len(self.shift_nm)} regions, the focus tilted by "
+                f"{self.plane[1]:+.1f}, {self.plane[2]:+.1f} nm/µm in x, y ({self.span_nm:.0f} nm over the "
+                f"field), {self.rms_nm:.0f} nm rms beside it")
+
+
+def edge_over_field(h, sd, xy, pixel_nm, tiles: int = 3, window: float = 0.3, min_heights: int = 60):
+    """The coverslip's edge (`coverslip_edge`) in each of ``tiles`` × ``tiles`` regions of the molecules' span
+    with at least ``min_heights`` heights, and the plane through them: how far the focus moves over the field
+    relative to the coverslip (`FieldEdges`), None with fewer than three such regions.
+
+    In situ the heights are free, so a focal plane tilted against the coverslip, or a curved one, is taken up
+    by the heights as a bead's z takes it -- the PSF changes with depth only through the index mismatch, a
+    few nanometres of path for 100 nm (`docs/uipsf/field-dependence.md` §7).  What it costs is the edge's: one
+    edge for the whole field is blurred by the tilt, and the focus it sets is the field's average.  This
+    measures it rather than modelling it: a focal surface and a tilted or curved sample make the same heights,
+    and only the coverslip -- where the sample touches it -- tells them apart, region by region."""
+    h, sd, xy = np.asarray(h, float), np.asarray(sd, float), np.asarray(xy, float).reshape(-1, 2)
+    ok = np.isfinite(h) & np.isfinite(sd) & (sd > 0) & np.isfinite(xy).all(1)
+    h, sd, xy = h[ok], sd[ok], xy[ok]
+    if len(h) < 3 * min_heights:
+        return None
+    lo, hi = xy.min(0), xy.max(0) + 1e-9
+    cell = np.clip(((xy - lo) / (hi - lo) * tiles).astype(int), 0, tiles - 1)
+    centres, shifts, sds = [], [], []
+    for i in range(tiles):
+        for j in range(tiles):
+            m = (cell[:, 0] == i) & (cell[:, 1] == j)
+            if m.sum() < min_heights:
+                continue
+            edge = coverslip_edge(h[m], sd[m], window)
+            if edge is None or not np.isfinite(edge.sd_nm) or edge.sd_nm <= 0:
+                continue
+            centres.append(np.median(xy[m], 0))
+            shifts.append(edge.shift_nm)
+            sds.append(edge.sd_nm)
+    if len(shifts) < 3:
+        return None
+    centres, shifts, sds = np.asarray(centres), np.asarray(shifts), np.asarray(sds)
+    um = (centres - centres.mean(0)) * np.asarray(pixel_nm, float) / 1000.0
+    A = np.c_[np.ones(len(um)), um]
+    w = 1.0 / sds ** 2
+    plane = np.linalg.lstsq(A * np.sqrt(w)[:, None], shifts * np.sqrt(w), rcond=None)[0]
+    fitted = A @ plane
+    rms = float(np.sqrt(np.sum(w * (shifts - fitted) ** 2) / np.sum(w)))
+    return FieldEdges(centres, shifts, sds, plane, rms, float(fitted.max() - fitted.min()))
+
+
+def below_coverslip(h, sd, edge: Edge, k: float = 3.0) -> np.ndarray:
+    """Which heights above the coverslip ``h`` (the edge's shift taken off), with CRLBs ``sd``, lie below it by
+    more than ``k`` errors: each height's scatter, κ times its CRLB as the edge measured it, and the edge's own
+    error together.  A molecule on the coverslip scatters around 0 and stays; one placed far below by a model
+    that does not fit it (a pair, a neighbour, the background's haze) is out."""
+    h, sd = np.asarray(h, float), np.asarray(sd, float)
+    return h < -k * np.hypot(edge.kappa * sd, edge.sd_nm)
 
 
 def _sd_of_first(f, x, scale: float) -> float:
@@ -185,6 +261,8 @@ class Round:
 class InSituRun:
     rounds: list = field(default_factory=list)
     model: object = None               # the model of the last round, its focus prior the edge's
+    field_sign: object = None          # with a field: round 1 against its field's astigmatism mirrored (`TwinTest`)
+    field_flipped: bool = False        # whether the mirrored field fitted better, and was taken
 
     @property
     def final(self) -> InSituCalibration:
@@ -289,6 +367,19 @@ def calibrate_insitu(model, rois, start: dict | None = None, noise=None, setting
     run.rounds.append(Round(1, ids, cal, list(rois.state)))
     if _stopped(cal):
         return run
+    if s.twin_test and any(getattr(ch, "field", None) is not None for ch in model.channels):
+        # the field's sign by the data, before the rounds build on it (`insitu.field_twin`)
+        tell({"message": "round 1: the field's sign -- its astigmatism mirrored, fitted to the same molecules",
+              "round": 1})
+        learnt = cal.calibration.shared()
+        heights = start_heights(model, float(learnt["geometry.focus"]))
+        run.field_sign = twin_fit(model, cal.calibration, replace(batch, start=None), noise, heights,
+                                  starts=width_starts(model, field_twin(model, learnt), _widths(rois, ids), roi),
+                                  mirror=field_twin)
+        if run.field_sign.delta_nats <= -TWIN_DECISIVE_NATS:
+            cal = replace(cal, calibration=replace(cal.calibration, result=run.field_sign.twin))
+            run.rounds[0] = replace(run.rounds[0], calibration=cal)
+            run.field_flipped = True
     pool = _capped_pool(rois, sel, s.pool_per_bin)
     current = model
     history = []                       # (focus, edge shift) of every round that found the edge
@@ -327,9 +418,14 @@ def calibrate_insitu(model, rois, start: dict | None = None, noise=None, setting
         # most of round 2's choice, and learning then rejected or lost them.
         rejected = [None] * U
         centre = in_focus_height(current, float(shared["geometry.focus"]))
+        # only once the edge has set the focus: before, 0 is not where the coverslip is
+        below = (below_coverslip(loc["h"] - shift, loc["sd_h"], edge, s.below_coverslip_sd)
+                 if prior is not None and s.below_coverslip_sd is not None else np.zeros(len(pool), bool))
         for k, u in enumerate(pool):
             if not loc["xy_offset_px"][k] <= s.max_xy_offset_px:
                 rejected[u] = "off centre"
+            elif below[k]:
+                rejected[u] = "below coverslip"
             elif s.height_range_nm is not None and not (
                     s.height_range_nm[0] <= loc["h"][k] - shift <= s.height_range_nm[1]):
                 rejected[u] = "height range"
@@ -458,4 +554,6 @@ def focus_from_data(model, rois, start: dict | None = None, noise=None, guess_nm
 
 def _blank(batch) -> dict:
     z = batch.data.new_zeros(batch.n_emitters)
-    return {"xyz": torch.stack([z, z, z], -1), "photons": z + 1, "background": z + 1}
+    C = batch.data.shape[1]                     # a background per channel on a split chip
+    background = z + 1 if C == 1 else (z + 1)[:, None].expand(-1, C).clone()
+    return {"xyz": torch.stack([z, z, z], -1), "photons": z + 1, "background": background}

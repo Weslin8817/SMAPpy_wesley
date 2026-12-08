@@ -8,8 +8,9 @@ plugin wrote -- and what both share: the status line of a long run and the
 way it is stopped.
 
 **Membership is the id alone.**  A region's rows are the rows with its id;
-each layer's own filter applies inside them, as for an ROI.  Id 0 and below
-is "in no region" (DBSCAN's noise) and is never evaluated, and a region left
+each layer's own filter applies inside them, as for an ROI.  Id -1 is "in
+no region" (DBSCAN's noise, `ids.NONE`) and is never evaluated, 0 is a region
+like any other (a MINFLUX trace, a Picasso pick), and a region left
 with no row is not either.
 
 **Freshness is one signature per step, not per region.**  An ROI can be moved
@@ -32,6 +33,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from .ids import NONE, is_id
+
 from .locs import Localizations
 from .region_table import RegionTable
 
@@ -53,7 +56,9 @@ def progress_text(done: int, total: int, elapsed: float, what: str = "regions") 
         left = (total - done) / rate
         text += f", {rate:.3g} a second"
         if done < total:
-            text += f", about {_duration(left)} left"
+            # not "about under a second", as `BlockEstimate.text` has it too
+            left = _duration(left)
+            text += f", {'' if left.startswith('under') else 'about '}{left} left"
     return text
 
 
@@ -103,14 +108,15 @@ def stopped(stop) -> bool:
 
 def split_ids(ids) -> Tuple[np.ndarray, List[np.ndarray]]:
     """The regions an id column names: ``(ids, rows)`` with the rows of each,
-    sorted, ids above 0 only -- one sort, whatever the number of regions."""
+    sorted, every id from 0 (`ids.assigned`) -- one sort, whatever the
+    number of regions."""
     ids = np.asarray(ids)
     if ids.dtype.kind == "f":
         good = np.isfinite(ids)
-        ids = np.where(good, ids, 0)
+        ids = np.where(good, ids, NONE)
     order = np.argsort(ids, kind="stable")
     ordered = ids[order]
-    start = np.searchsorted(ordered, 0, side="right")     # skip 0 and below
+    start = np.searchsorted(ordered, 0, side="left")      # skip "in none"
     order, ordered = order[start:], ordered[start:]
     if not len(order):
         return np.zeros(0, ids.dtype), []
@@ -159,6 +165,10 @@ class ColumnRegions:
 
     def region(self, k: int):
         """A region of an id column has no shape: its rows are its id's."""
+        return None
+
+    def frame(self, k: int):
+        """Nor a frame of its own (`SiteFrame`): an ROI's alone."""
         return None
 
     def inputs(self, k: Optional[int] = None) -> Dict[str, Any]:
@@ -315,8 +325,8 @@ class ROIRegions:
 
     def __init__(self, project):
         self.project = project
-        # in the order they were made, as the list shows them
-        self.ids = [i for i, roi in project.rois.items() if roi.use]
+        # the included ROIs, or the selected ones of them (`measured`)
+        self.ids = project.measured()
 
     def __len__(self) -> int:
         return len(self.ids)
@@ -326,6 +336,10 @@ class ROIRegions:
 
     def region(self, k: int):
         return self.project.region(self.project.rois[self.ids[k]])
+
+    def frame(self, k: int):
+        """The ROI's own frame (`SiteFrame`), which its tables are cut with."""
+        return self.project.frame(self.project.rois[self.ids[k]])
 
     def inputs(self, k: int) -> Dict[str, Any]:
         return self.project.inputs(self.project.rois[self.ids[k]])
@@ -350,6 +364,9 @@ class ROIRegions:
                  tag: bool = False, reuse: bool = True, chain: str = ""
                  ) -> Tuple[Dict[str, RegionTable], int]:
         if not self.ids:
+            if len(self.project.selected) > 1:
+                raise ValueError("none of the selected ROIs is used: tick use, "
+                                 "or select none to measure every ROI")
             raise ValueError("there are no ROIs to measure: find or draw some first")
         project = self.project
         run = project.evaluate(steps=steps, roi_ids=self.ids, reuse=reuse, chain=chain,
@@ -371,7 +388,7 @@ def regions_of(ctx, regions: str):
     if regions == BLOCK_ROIS:
         if ctx.per_region:
             raise ValueError("a block over the ROIs cannot run inside another "
-                             "block's region: repeat over an id column there")
+                             "block's region: repeat over an id attribute there")
         if ctx.rois is None:
             raise ValueError("there is no ROI manager project to repeat over")
         return ROIRegions(ctx.rois)
@@ -428,6 +445,60 @@ def column_table(locs: Localizations, column: str, label: str, ids, values,
     return RegionTable.from_columns(label, ids, values, step, signature, data, groups)
 
 
+def _parts(locs: Localizations, channel: bool) -> np.ndarray:
+    """Each row's file and channel, (n, 2); 0 for a column the table lacks."""
+    n = len(locs)
+    f = (np.asarray(locs["filenumber"], float) if "filenumber" in locs
+         else np.zeros(n))
+    c = np.asarray(locs["channel"], float) if channel else np.zeros(n)
+    return np.column_stack([f, c])
+
+
+def replaced_rows(whole: Localizations, table: Localizations, use) -> np.ndarray:
+    """The rows of ``whole`` a run on ``table``'s rows ``use`` writes an id
+    column afresh on: every row of each file and channel it read -- the rest
+    keep theirs.
+
+    The unit is what a layer picks out of the data, a file and a channel:
+    with two files, or two colours of one, on two layers, a run on the
+    second must not erase the first's ids (a bug until 2026-11).  Not the
+    rows ``use`` names alone: a filter or ROI only says which rows take
+    part, and rows it leaves out inside a file it read are 0, as before --
+    keeping their old ids would mix two runs' ids in one field of view, and
+    an ROI cutting a cluster would leave a fragment of it with its old id.
+    ``table`` is ``whole`` or its grouped table, ``use`` a mask over it."""
+    channel = "channel" in whole and "channel" in table
+    read = _parts(table, channel)[np.asarray(use, dtype=bool)]
+    if len(read) == 0:
+        return np.zeros(len(whole), dtype=bool)
+    read = np.unique(read, axis=0)
+    rows = _parts(whole, channel)
+    _, inverse = np.unique(np.concatenate([read, rows]), axis=0, return_inverse=True)
+    inverse = inverse.ravel()
+    return np.isin(inverse[len(read):], inverse[:len(read)])
+
+
+def merge_ids(old, new: np.ndarray, replaced: np.ndarray) -> Tuple[np.ndarray, int]:
+    """``new`` ids on the ``replaced`` rows and ``old`` (None: none yet) on
+    the rest; and how many ids were kept.
+
+    The new ids are shifted above the largest kept one, so none is shared
+    with a kept region.  The kept ids are never renumbered: results stored
+    per region (`Session.id_regions`) and ROIs made from the column name
+    them."""
+    new = np.asarray(new, dtype=np.int64)
+    kept = (np.full(len(new), NONE, dtype=np.int64) if old is None
+            else np.where(replaced, NONE, np.asarray(old)).astype(np.int64))
+    kept[kept < 0] = NONE
+    # the new ids start just above the kept ones, whether they count from 0
+    # or 1; with none kept they are as they came
+    first = int(new[new >= 0].min()) if (new >= 0).any() else 0
+    offset = max(0, int(kept.max(initial=NONE)) + 1 - first)
+    shifted = np.where(new >= 0, new + offset, NONE)
+    n_kept = len(np.unique(kept[kept >= 0]))
+    return np.where(replaced, shifted, kept), n_kept
+
+
 def layer_mask(ctx) -> np.ndarray:
     """The layer's own filter over ``ctx.locs`` -- not the drawn ROI nor the
     slab, and not what is written from regions (`unmeasured`): what a
@@ -472,10 +543,14 @@ def _layer_inputs(lay) -> Dict[str, Any]:
     skip = set(unmeasured(lay.state.tables.locs))
     ranges = {f: b for f, b in lay.ranges.items() if f not in skip}
     grouped = lay.state.tables.peek_grouped() if lay.grouped else None
-    return {"filters": {f: b for f, b in ranges.items() if f in lay.state.tables.locs},
-            "grouped_filters": None if grouped is None else
-            {f: b for f, b in ranges.items() if f in grouped.locs},
-            "shows": "grouped" if lay.grouped else "ungrouped"}
+    out = {"filters": {f: b for f, b in ranges.items() if f in lay.state.tables.locs},
+           "grouped_filters": None if grouped is None else
+           {f: b for f, b in ranges.items() if f in grouped.locs},
+           "shows": "grouped" if lay.grouped else "ungrouped"}
+    turned = sorted(f for f in lay.inverted if f in ranges)
+    if turned:              # only when there is one: older signatures stay current
+        out["inverted"] = turned
+    return out
 
 
 # --------------------------------------------------------------- the runner
@@ -566,9 +641,10 @@ class RegionScratch:
     """
 
     def __init__(self, cut, region=None, region_id: Optional[str] = None,
-                 tag: bool = False):
+                 tag: bool = False, frame=None):
         pinned, rows, layer, session = cut
         self.region, self.region_id = region, region_id
+        self.frame = frame                    # an ROI's own (`SiteFrame`), or None
         self.layer, self.session = layer, session
         self.start_rows = np.asarray(rows)
         self.rows = self.start_rows              # None once the table has changed
@@ -594,7 +670,8 @@ class RegionScratch:
         locs, selection = self.pinned[self.layer]["ungrouped"]
         return Context(session=self.session, locs=locs, selection=selection,
                        layer=self.layer, pinned=self.pinned, rows=self.rows,
-                       region=self.region, region_id=self.region_id, **extra)
+                       region=self.region, region_id=self.region_id,
+                       frame=self.frame, **extra)
 
     def apply(self, result, label: str = "") -> None:
         """What a step handed back: a new table becomes the region's, and the
@@ -613,10 +690,11 @@ class RegionScratch:
             mask = np.ones(len(new), dtype=bool)
             if self.session is not None and i < len(self.session.layers):
                 ranges = self.session.layers[i].ranges
+                turned = self.session.layers[i].inverted
                 f = LocFilter(new)
                 for name, (lo, hi) in ranges.items():
                     if name in new:
-                        f.set(name, lo, hi)
+                        f.set(name, lo, hi, invert=name in turned)
                 mask = np.asarray(f.mask, dtype=bool)
             old = entry["ungrouped"][1]
             entry.clear()
@@ -631,7 +709,7 @@ class WriteBack:
     """The columns a block writes back into the real table, and how.
 
     ``columns`` are merged by `ROW` after every region has run: a row in no
-    region keeps its value (NaN, or 0 for an id or a flag, in a new column);
+    region keeps its value (NaN, -1 for an id, 0 for a flag, in a new column);
     a row in several overlapping regions takes the value the ``rule`` says
     -- ``last`` (the default) or ``first`` region's, the ``mean``, or
     ``any`` for a flag.  ``use`` among them also flags the rows a region's
@@ -679,7 +757,8 @@ class WriteBack:
             if not pieces:
                 continue
             columns[c] = merge_pieces(n, pieces, self.rule, existing=columns.get(c),
-                                      fill=True if c == "use" else None)
+                                      fill=True if c == "use" else
+                                      (NONE if is_id(c) else None))
         return Localizations(columns, dict(locs.metadata))
 
 
@@ -691,7 +770,8 @@ def merge_pieces(n: int, pieces: Sequence[Tuple[np.ndarray, np.ndarray]],
     ``pieces`` are ``(rows, values)`` in the order the regions ran; a row in
     several takes the ``rule``'s value (`WriteBack.RULES`).  A row in none
     keeps ``existing`` where the column was there before, else ``fill`` --
-    by default NaN for numbers with a fraction and 0 for an id or a flag.
+    by default NaN for numbers with a fraction and 0 for whole numbers (an id
+    passes `ids.NONE`).
     """
     dtype = np.result_type(*[np.asarray(v).dtype for _, v in pieces])
     if existing is not None:
@@ -775,7 +855,7 @@ def write_values(ctx, locs: Localizations, regions: str,
                  origin: Optional[Dict[str, Any]] = None, prefix: str = "",
                  numbers: bool = False) -> Tuple[Localizations, List[Tuple[str, np.ndarray]]]:
     """``locs`` with each region's ``values`` written onto its rows: what a
-    block's *write values* and *Regions to column* both do.
+    block's *write values* and *Write results* (to the localizations) both do.
 
     ``values`` is ``{name: {region: value}}``, a region named as its results'
     rows name it: an ROI by its number (`ROI.number`, the ``roi_id`` a user
@@ -807,7 +887,7 @@ def write_values(ctx, locs: Localizations, regions: str,
         raise ValueError("there is nothing to write")
     for name in columns:
         if not name.isidentifier():
-            raise ValueError(f"{name!r} is not usable as a column name")
+            raise ValueError(f"{name!r} is not usable as an attribute name")
     out = with_region_columns(locs, columns, {"regions": regions, **(origin or {})})
     return out, members
 
@@ -815,11 +895,12 @@ def write_values(ctx, locs: Localizations, regions: str,
 def roi_numbers(n: int, members, numbers: Dict[Any, int], rule: str = "last") -> np.ndarray:
     """``n`` rows, each the number (``numbers`` of its id in ``members``) of
     the last ROI in ``members`` -- in the order they were made -- that holds
-    it (the first, with ``rule``), 0 in none."""
+    it (the first, with ``rule``), -1 in none."""
     numbers = {str(k): v for k, v in numbers.items()}
     pieces = [(rows, np.full(len(rows), numbers[r], dtype=np.int64))
               for r, rows in members if len(rows)]
-    return merge_pieces(n, pieces, rule) if pieces else np.zeros(n, dtype=np.int64)
+    return (merge_pieces(n, pieces, rule, fill=NONE) if pieces
+            else np.full(n, NONE, dtype=np.int64))
 
 
 def table_values(table: RegionTable, names: Sequence[str] = ()) -> Dict[str, Dict[str, float]]:
@@ -829,13 +910,17 @@ def table_values(table: RegionTable, names: Sequence[str] = ()) -> Dict[str, Dic
     numeric = {k: v for k, v in table.values.items()
                if all(x is None or (isinstance(x, (int, float, np.number))
                                     and not isinstance(x, str)) for x in v)}
+    from .region_table import current_name
     wanted = list(names) or list(numeric)
-    missing = [k for k in wanted if k not in numeric]
+    # a name a chain was saved with before the value was renamed reads the
+    # value as it is called now, and is handed back under the name asked for
+    source = {k: k if k in numeric else current_name(k) for k in wanted}
+    missing = [k for k in wanted if source[k] not in numeric]
     if missing:
         raise ValueError(f"{table.label or 'the measurement'} has no numeric "
                          f"{', '.join(missing)}: it has {', '.join(sorted(numeric))}")
-    return {k: {r: numeric[k][i] for i, r in enumerate(table.ids)
-                if not table.errors[i] and numeric[k][i] is not None}
+    return {k: {r: numeric[source[k]][i] for i, r in enumerate(table.ids)
+                if not table.errors[i] and numeric[source[k]][i] is not None}
             for k in wanted}
 
 
@@ -845,7 +930,7 @@ def check_writable(locs: Localizations, names: Sequence[str]) -> None:
     taken = [c for c in names if c in locs and c not in own]
     if taken:
         raise ValueError(f"the table already has {', '.join(taken)}, which was not "
-                         "written from regions: give the columns a prefix")
+                         "written from regions: give the attributes a prefix")
 
 
 def with_region_columns(locs: Localizations, columns: Dict[str, np.ndarray],

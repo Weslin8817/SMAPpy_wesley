@@ -5,7 +5,7 @@ import pytest
 
 from smappy.calibrate.dual import (DualColorSettings, LAYOUTS, map_points, fit_projective,
     robust_projective, calibrate_dual, build_dual_calibration, load_dual_color_calibration,
-    fit_dual_transform, collect_dual_beads, bead_registration)
+    fit_dual_transform, collect_dual_beads, bead_registration, ArrangementSettings)
 from smappy.calibrate.input import BeadStack
 from smappy.calibrate.core import positive_pair_models, estimate_pair_shift
 from smappy.io.calibration import load_spline_calibration, evaluate_spline
@@ -124,8 +124,7 @@ def synthetic(layout, main):
                 else:
                     py = 439-cy if mirrored else cy+220
             images[:, py-11:py+12, px-11:px+12] += volume.astype(np.float32)
-    s = DualColorSettings(registration=replace(bead_registration(), layout=layout,
-                                               main_channel=main), roi_size=15, padding=4,
+    s = DualColorSettings(channels=ArrangementSettings(layout=layout, main_channel=main), roi_size=15, padding=4,
             max_xy_shift_px=2, max_z_shift_nm=100, smooth_z_nm=0,
             rejection_mad=10, registration_iterations=1, brightness_range=None)
     return BeadStack(images, np.arange(41)*20., roi=(91, 0, shape[1], shape[0])), s
@@ -164,37 +163,39 @@ def scattered(layout, main, n=12, seed=0):
                 else:
                     px, py = cx+1, (399-cy if mirrored else cy+200)
             images[:, py-11:py+12, px-11:px+12] += volume.astype(np.float32)
-    s = DualColorSettings(registration=replace(bead_registration(), layout=layout,
-                                               main_channel=main), roi_size=15, padding=4,
+    s = DualColorSettings(channels=ArrangementSettings(layout=layout, main_channel=main), roi_size=15, padding=4,
             max_xy_shift_px=2, max_z_shift_nm=100, smooth_z_nm=0,
             rejection_mad=10, registration_iterations=1, brightness_range=None)
     return BeadStack(images, np.arange(41)*20., roi=(0, 0, shape[1], shape[0])), s
 
 
 @pytest.mark.parametrize('layout', LAYOUTS)
-def test_the_layout_is_found_from_the_beads_and_calibrates_as_if_it_were_chosen(layout):
-    """*auto* votes on the beads as a movie registration votes on its
-    localizations, so a left-right splitter needs nothing chosen by hand --
-    and the calibration is the one the layout chosen by hand gives."""
+def test_the_layout_is_the_microscopes_and_calibrates_as_if_it_were_chosen(layout):
+    """*microscope* takes the split from the microscope's entry -- its arms' sides and which one the
+    optics mirror -- and the calibration is the one the layout chosen by hand gives.  Nothing is
+    detected: without an entry that says, the calibration asks for the layout."""
+    from smappy.microscope_db import Channel, Microscope
     main = 'right' if 'right-left' in layout else 'lower'
+    other = {'right': 'left', 'lower': 'upper'}[main]
+    mirror = ('x' if 'right-left' in layout else 'y') if 'mirrored' in layout else ''
+    scope = Microscope(name='scope', main_channel='transmitted',
+                       channels=[Channel('transmitted', side=main), Channel('reflected', side=other,
+                                                                           mirror=mirror)])
     stack, given = scattered(layout, main)
-    auto = replace(given, registration=replace(given.registration, layout='auto',
-                                               main_channel='auto'))
+    told = replace(given, channels=ArrangementSettings())
     said = []
-    detected = calibrate_dual([stack], auto, progress=said.append)
-    assert detected.calibration.geometry['layout'] == layout
-    assert any(f'Layout: {layout}, detected' in line for line in said)
-    # main channel auto: the left or upper half
-    assert detected.calibration.geometry['main_channel'] == (
-        'left' if 'right-left' in layout else 'upper')
-    chosen = calibrate_dual([stack], replace(given, registration=replace(
-        given.registration, main_channel=detected.calibration.geometry['main_channel'])))
-    np.testing.assert_array_equal(detected.calibration.transformation,
+    found = calibrate_dual([stack], told, progress=said.append, microscope=scope)
+    assert found.calibration.geometry['layout'] == layout
+    assert found.calibration.geometry['main_channel'] == main
+    assert any(f"Layout: {layout}, main channel {main}, the microscope's" in line for line in said)
+    chosen = calibrate_dual([stack], given)
+    np.testing.assert_array_equal(found.calibration.transformation,
                                   chosen.calibration.transformation)
-    np.testing.assert_array_equal(detected.calibration.main.coeff,
-                                  chosen.calibration.main.coeff)
-    # what was detected is what the beads carry, for a rebuild and the pages
-    assert detected.beads.settings.registration.layout == layout
+    np.testing.assert_array_equal(found.calibration.main.coeff, chosen.calibration.main.coeff)
+    # what was resolved is what the beads carry, for a rebuild and the pages
+    assert found.beads.settings.channels.layout == layout
+    with pytest.raises(ValueError, match='choose the layout'):
+        calibrate_dual([stack], told)
 
 
 @pytest.mark.parametrize('layout', LAYOUTS)
@@ -205,9 +206,12 @@ def test_all_layouts_shared_z_ratio_rebuild_and_roundtrip(layout, tmp_path):
     assert len(result.beads.records) == 9
     assert result.accepted.sum() == 9
     assert result.transform_accepted.sum() == 9
-    # on the chip: the bead image's ROI starts at x = 91
-    assert result.calibration.geometry['split_position'] == (
-        91+220 if 'right-left' in layout else 220)
+    # on the chip: the bead image's ROI starts at x = 91; the main channel the right or lower half
+    from smappy.calibrate.dual import geometry_layout
+    chip = geometry_layout(result.calibration.geometry)
+    assert chip.regions[0][:2] == ((91+220, 0) if 'right-left' in layout else (91, 220))
+    assert chip.flips[1] == (('right-left' in layout, 'up-down' in layout) if 'mirrored' in layout
+                             else (False, False))
     assert result.calibration.main.z0 == result.calibration.secondary.z0
     assert result.calibration.main.shape == result.calibration.secondary.shape
     np.testing.assert_array_equal(result.registration.beads.channel_offsets[:, :, 0], 0)
@@ -239,32 +243,28 @@ def test_all_layouts_shared_z_ratio_rebuild_and_roundtrip(layout, tmp_path):
 
 
 @pytest.mark.parametrize('layout', ['right-left', 'right-left mirrored'])
-def test_the_split_is_recorded_on_the_chip_where_the_fitter_reads_it(layout):
-    """A bead image taken with a camera ROI at x = 91: the seam is the
-    chip's, so `which_channel`, which the fitter hands chip coordinates,
-    puts every bead in the half it came from -- and a split given by hand is
-    read on the chip too."""
-    from smappy.dualfit import which_channel
+def test_the_channels_are_recorded_on_the_chip_where_the_fitter_reads_them(layout):
+    """A bead image taken with a camera ROI at x = 91: the channels' rectangles are the chip's, so
+    every bead, in chip coordinates, lies in the channel it came from -- and a split given by hand
+    is read on the chip too."""
+    from smappy.calibrate.dual import geometry_layout
     stack, settings = synthetic(layout, 'left')
     result = calibrate_dual([stack], settings)
-    geometry = result.calibration.geometry
-    assert geometry['split_position'] == 91+220
-    assert which_channel(*result.beads.main_points.T, geometry).all()
-    assert not which_channel(*result.beads.secondary_points.T, geometry).any()
-    given = calibrate_dual([stack], replace(settings, registration=replace(
-        settings.registration, split_position=91+220)))
+    chip = geometry_layout(result.calibration.geometry)
+    assert chip.regions[1][0] == 91+220
+    assert (chip.channel_at(*result.beads.main_points.T) == 0).all()
+    assert (chip.channel_at(*result.beads.secondary_points.T) == 1).all()
+    given = calibrate_dual([stack], replace(settings, channels=replace(settings.channels, split_position=91+220)))
     np.testing.assert_array_equal(given.calibration.transformation,
                                   result.calibration.transformation)
-    with pytest.raises(ValueError, match='outside a bead image'):
-        calibrate_dual([stack], replace(settings, registration=replace(
-            settings.registration, split_position=60)))   # left of the image
+    with pytest.raises(ValueError, match='outside the frame'):
+        calibrate_dual([stack], replace(settings, channels=replace(settings.channels, split_position=60)))   # left of the image
 
 
 def test_roi_fallback_warning_shape_error_and_unequal_split():
     stack, settings = synthetic('up-down', 'upper')
     stack = replace(stack, roi=None)
-    settings = replace(settings, registration=replace(settings.registration,
-                                                      split_position=219))
+    settings = replace(settings, channels=replace(settings.channels, split_position=219))
     with pytest.warns(UserWarning, match='Missing camera ROI'):
         result = calibrate_dual([stack], settings)
     assert result.calibration.geometry['coordinate_system'] == 'roi-local'
@@ -360,9 +360,7 @@ def dim_secondary():
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")            # ROI-local: no camera ROI
         return calibrate_dual([BeadStack(stacks[0].astype(np.float32), z)],
-                              DualColorSettings(registration=replace(
-                                                    bead_registration(), layout="up-down",
-                                                    main_channel="upper"),
+                              DualColorSettings(channels=ArrangementSettings(layout="up-down", main_channel="upper"),
                                                 dz_nm=50.0, roi_size=17,
                                                 smooth_z_nm=40.0)).calibration
 
@@ -478,3 +476,21 @@ def test_the_projective_fit_is_exact_from_four_pairs_to_twenty_thousand(n):
     mapped = np.c_[source, np.ones(n)] @ truth.T
     fitted = np.asarray(fit_projective(source, mapped[:, :2] / mapped[:, 2:]))
     assert np.allclose(fitted / fitted[2, 2], truth, atol=1e-9)
+
+
+def test_a_pair_dim_in_one_channel_is_judged_by_its_light_in_both_together():
+    from smappy.calibrate.dual import judge_pairs
+
+    def pair(main, second, saturated=False, reason="accepted"):
+        return {"channel_records": [{"brightness_adu": main, "saturated": saturated, "brightness_reason": reason},
+                                    {"brightness_adu": second, "saturated": False, "brightness_reason": "accepted"}]}
+    records = [pair(1000, 1000) for _ in range(5)] + [
+        pair(1900, 100),                                   # ratiometric: dim in one channel, not in the sum
+        pair(150, 150),                                    # dim in both: too dim
+        pair(1000, 1000, saturated=True),
+        pair(1000, 1000, reason="unreliable lateral fit"),
+        pair(9000, 9000)]
+    judge_pairs(records, brightness_range=6.0)
+    assert [r["brightness_reason"] for r in records[5:]] == [
+        "accepted", "too dim", "saturated", "unreliable lateral fit", "too bright"]
+    assert records[5]["brightness_accepted"] and records[5]["pair_brightness_adu"] == 2000

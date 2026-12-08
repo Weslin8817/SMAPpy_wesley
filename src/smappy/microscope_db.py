@@ -144,23 +144,40 @@ def wavelength_from_name(name: Any) -> Optional[float]:
     return float(found.group(1)) if found else None
 
 
+def filter_wavelength(name: Any, filters: Optional[Dict[str, Any]] = None) -> Optional[float]:
+    """The emission a filter passes, nm: the entry's table first (``filters``: a typed
+    ``wavelength_nm``, or the centre of a typed ``band_nm``), else the name (`wavelength_from_name`).
+    The table is for a filter whose name is not its band -- a long pass, an empty slot behind the
+    splitting dichroic -- whose effective band is typed once."""
+    typed = (filters or {}).get(str(name))
+    if isinstance(typed, dict):
+        if typed.get("wavelength_nm") is not None:
+            return float(typed["wavelength_nm"])
+        band = typed.get("band_nm")
+        if band and len(band) == 2 and None not in band:
+            return (float(band[0]) + float(band[1])) / 2
+    return wavelength_from_name(name)
+
+
 @dataclass
 class Follows:
     """A parameter that follows one device: a value per state of it."""
     device: str
     values: Any = field(default_factory=dict)      # {state: value}, or FROM_NAME
 
-    def resolve(self, states: Dict[str, Tuple[Optional[str], Any, Source]]):
+    def resolve(self, states: Dict[str, Tuple[Optional[str], Any, Source]],
+                filters: Optional[Dict[str, Any]] = None):
         if self.device not in states:
             return None, Source("missing", f"no device {self.device}")
         state, _, source = states[self.device]
         if state is None:
             return None, Source("missing", f"{self.device}: {source.detail}")
         if self.values == FROM_NAME:
-            value = wavelength_from_name(state)
+            value = filter_wavelength(state, filters)
             if value is None:
                 return None, Source("missing",
-                                    f"{self.device} is {state}: no wavelength in the name")
+                                    f"{self.device} is {state}: no wavelength in the name, "
+                                    f"and no band typed for it")
             return value, Source("device", f"{self.device} is {state}")
         if state not in self.values:
             return None, Source("missing", f"{self.device} is {state}: no value for it")
@@ -183,9 +200,9 @@ def parameter_to(parameter) -> Any:
     return parameter.to_dict()
 
 
-def resolve_parameter(parameter, metadata, states):
+def resolve_parameter(parameter, metadata, states, filters=None):
     if isinstance(parameter, Follows):
-        return parameter.resolve(states)
+        return parameter.resolve(states, filters)
     value, source = parameter.resolve(metadata)
     if source.kind == "fixed" and not parameter.tag:
         source = Source("fixed", "in the microscope's entry")
@@ -203,12 +220,15 @@ class Channel:
     the one that applies alone -- with the splitting dichroic out the light
     goes the transmitted way, over the whole chip.
 
-    `region` is where it lands exactly, for a split into more than two --
-    the four phase images of a 4Pi microscope: ``[x, y, width, height]`` on
-    the chip, in whole pixels, or a table from camera to that; `mirror` is
-    ``"x"``, ``"y"`` or ``"xy"`` for an arm the optics flip.  That is the
-    geometry, coarse and stable; the sub-pixel registration between the
-    channels belongs to a calibration (`smappy.channels`).
+    `region` is where it lands exactly: ``[x, y, width, height]`` on the
+    chip, in whole pixels, or a table from camera to that -- the four phase
+    images of a 4Pi microscope, or a two-arm split whose arms do not meet in
+    the middle of the frame.  It is the one description of where an arm lies:
+    without one, a two-arm split is the frame's halves on the arms' `side`s,
+    and with one the side must agree with it (`Microscope.arrangement`).
+    `mirror` is ``"x"``, ``"y"`` or ``"xy"`` for an arm the optics flip.
+    That is the geometry, coarse and stable; the sub-pixel registration
+    between the channels belongs to a calibration (`smappy.channels`).
     """
     name: str
     filter: str = ""
@@ -257,9 +277,27 @@ def read_date(text: Any) -> Optional[_dt.date]:
         return None
 
 
-#: the parts of an entry a version can hold: tables by name, and the camera
-SECTIONS = ("devices", "parameters", "channels", "pupils")
-SCALARS = ("camera",)
+#: the parts of an entry a version can hold: tables by name, and the scalars
+SECTIONS = ("devices", "parameters", "channels", "pupils", "objective", "filters")
+SCALARS = ("camera", "main_channel", "layout")
+
+#: what the objective section holds: fixed for an entry (we do not swap objectives), and no
+#: magnification -- the pixel on the sample is the camera's, measured, per state of the 3D lens
+#: where it differs; the nominal magnification says little with relay optics behind it
+OBJECTIVE = ("name", "NA", "immersion", "n_immersion")
+
+#: the colours a kept PSF is told apart by (`colour_of`): an objective's aberrations change
+#: with the colour, not between two far-red filters
+COLOURS = ((500.0, "blue"), (570.0, "green"), (640.0, "red"), (float("inf"), "far red"))
+
+
+def colour_of(wavelength_nm: Any) -> str:
+    """``blue`` below 500 nm, ``green`` to 570, ``red`` to 640, ``far red`` above; "" for none."""
+    try:
+        value = float(wavelength_nm)
+    except (TypeError, ValueError):
+        return ""
+    return next(name for edge, name in COLOURS if value < edge)
 
 
 def same_camera(a: str, b: str) -> bool:
@@ -271,6 +309,16 @@ def same_camera(a: str, b: str) -> bool:
     from .camera_db import database
     found = database().get(a)
     return found is not None and found.answers_to(b)
+
+
+def _sides_of(regions) -> List[str]:
+    """The sides of the chip two rectangles ``[x, y, w, h]`` lie on: along the axis their centres
+    are further apart."""
+    (ax, ay, aw, ah), (bx, by, bw, bh) = regions
+    dx, dy = (bx + bw / 2) - (ax + aw / 2), (by + bh / 2) - (ay + ah / 2)
+    if abs(dx) >= abs(dy):
+        return ["left", "right"] if dx > 0 else ["right", "left"]
+    return ["upper", "lower"] if dy > 0 else ["lower", "upper"]
 
 
 @dataclass
@@ -296,8 +344,25 @@ class Microscope:
     versions: List[Dict[str, Any]] = field(default_factory=list)
     #: the objective's pupil, learnt from beads, by the state of the 3D lens (`pupil_key`): the PSF as a
     #: bead model describes itself (`uipsf.VectorPSF.describe`: kind, phase in nm, γ or the magnitude's
-    #: Zernikes, σ), what in situ learning holds and starts from (`pupil_of`)
+    #: Zernikes, σ), what in situ learning holds and starts from (`pupil_of`) and the microscope's PSF is drawn
+    #: from (`calibrate.microscope_psf`); with the ``camera`` it was learnt with, whose files alone it is read for
     pupils: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    #: the objective (`OBJECTIVE`): its name, NA, immersion and the immersion's index -- the NA
+    #: and index uiPSF reads, where an older entry has them under `parameters`
+    objective: Dict[str, Any] = field(default_factory=dict)
+    #: filters whose name is not their band, by name: ``{"wavelength_nm": 690}`` or
+    #: ``{"band_nm": [665, 720]}`` (`filter_wavelength`)
+    filters: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    #: the arm the others are registered onto, and whose PSF is a dual calibration's main; "" the
+    #: first arm
+    main_channel: str = ""
+    #: the axis of a two-arm split (``right-left`` or ``up-down``) while the arms' sides are not
+    #: known yet: the optics say it, which arm is on which side is read from data later.  Only the
+    #: axis -- a mirror is the arm's (`Channel.mirror`) -- and only without sides: once the arms
+    #: have them (or regions) it is theirs, and the manager clears it.  Where the two arms meet is
+    #: their `region`s, else the middle of the frame as acquired, which is how the lab centres its
+    #: camera ROI on the split
+    layout: str = ""
 
     # ------------------------------------------------------------ identifying
     def identifies(self, metadata: Dict[str, Any]) -> bool:
@@ -398,7 +463,14 @@ class Microscope:
         sources: Dict[str, Source] = {}
         for name, parameter in entry.parameters.items():
             values[name], sources[name] = resolve_parameter(parameter_from(parameter), metadata,
-                                                            states)
+                                                            states, entry.filters)
+        # the objective's section wins over the same names in `parameters`, which older
+        # entries used for them
+        for name in OBJECTIVE:
+            key = "objective" if name == "name" else name
+            if entry.objective.get(name) not in (None, ""):
+                values[key] = entry.objective[name]
+                sources[key] = Source("fixed", "the entry's objective")
         used = camera or entry.camera
         resolved = MicroscopeResolution(
             microscope=self, version=version, camera=used, camera_note=note,
@@ -419,8 +491,8 @@ class Microscope:
                 "wavelength_nm"), source=resolved.sources.get(
                     "wavelength_nm", Source("missing", "no wavelength_nm")))]
         out = []
-        for channel in self.channels[:max(1, count)]:
-            value, source = (Follows(channel.filter, FROM_NAME).resolve(states)
+        for channel in self.ordered_channels()[:max(1, count)]:
+            value, source = (Follows(channel.filter, FROM_NAME).resolve(states, self.filters)
                              if channel.filter else
                              (None, Source("missing", "no filter device")))
             if value is None and resolved.values.get("wavelength_nm") is not None:
@@ -430,8 +502,75 @@ class Microscope:
                                 f"{resolved.sources['wavelength_nm'].detail}")
             out.append(ChannelResolution(name=channel.name,
                                          side=channel.side_for(camera) if count > 1 else "",
-                                         wavelength_nm=value, source=source))
+                                         wavelength_nm=value, source=source,
+                                         mirror=channel.mirror if count > 1 else ""))
         return out
+
+    # ------------------------------------------------------------- the arrangement
+    def ordered_channels(self) -> List[Channel]:
+        """The arms, the main one first (`main_channel`), the rest as entered."""
+        main = next((c for c in self.channels if c.name == self.main_channel), None)
+        if main is None:
+            return list(self.channels)
+        return [main] + [c for c in self.channels if c is not main]
+
+    def arrangement(self, camera: str = "") -> Optional[Dict[str, Any]]:
+        """How a two-arm split lies on `camera`'s chip, in the words of the chip settings
+        (`calibrate.dual.RegisterSettings`): ``layout`` (``right-left`` or ``up-down``, with
+        `` mirrored`` when one arm is flipped against the other along the split's axis),
+        ``mirrored``, the ``main_channel`` half (``left``, ``right``, ``upper``, ``lower``), each
+        half's ``mirrors`` and, where both arms have one, their ``regions`` by half
+        (`channels.split_halves` cuts the frame's halves otherwise).  None for an entry without two
+        arms on two sides -- a 4Pi's regions are `channel_layout`'s.
+
+        The arms say it, one way each: a region where the arm lies exactly, else a side; the
+        entry's `layout` only gives the axis while neither is known, the main arm then on the left
+        or upper half, as a dual calibration's *auto* takes it.  A side that disagrees with its
+        arm's region is refused."""
+        used = camera or self.camera
+        arms = self.ordered_channels()[:2]
+        if len(arms) < 2:
+            return None
+        regions = [arm.region_for(used) for arm in arms]
+        sides = [arm.side_for(used) for arm in arms]
+        if all(regions):
+            placed = _sides_of(regions)
+            for arm, side, found in zip(arms, sides, placed):
+                if side and side != found:
+                    raise ValueError(f"{self.name}'s arm {arm.name} is on the {side} by its side "
+                                     f"and on the {found} by its region: one of them is wrong")
+            sides = placed
+        if set(sides) == {"left", "right"}:
+            layout = "right-left"
+        elif set(sides) == {"upper", "lower"}:
+            layout = "up-down"
+        elif self.layout:
+            layout = self.layout.replace(" mirrored", "")
+            sides = ["left", "right"] if layout == "right-left" else ["upper", "lower"]
+        else:
+            return None
+        mirrors = {side: arm.mirror for side, arm in zip(sides, arms)}
+        along = "x" if layout == "right-left" else "y"
+        mirrored = (along in arms[0].mirror) != (along in arms[1].mirror)
+        out = {"layout": layout + (" mirrored" if mirrored else ""), "mirrored": mirrored,
+               "main_channel": sides[0], "mirrors": mirrors}
+        if all(regions):
+            out["regions"] = {side: list(region) for side, region in zip(sides, regions)}
+        return out
+
+    def split_layout(self, roi, camera: str = "", name: str = ""):
+        """The two arms as a `channels.ChannelLayout` on the chip, for frames with camera ROI
+        ``roi`` (x0, y0, width, height): the arms' regions, or the frame cut in its middle -- the
+        main arm first, the other flipped where the optics flip it.
+        None without an `arrangement`."""
+        from .channels import split_halves
+        found = self.arrangement(camera)
+        if found is None:
+            return None
+        try:
+            return split_halves(found, roi, name or self.name)
+        except ValueError as error:
+            raise ValueError(f"{self.name}'s {error}") from None
 
     def channel_layout(self, camera: str = "", name: str = ""):
         """The channels' rectangles on the chip as a `channels.ChannelLayout`,
@@ -463,17 +602,47 @@ class Microscope:
             camera=str(raw.get("camera", "")),
             versions=[dict(v) for v in (raw.get("versions") or [])],
             pupils={str(k): dict(v) for k, v in (raw.get("pupils") or {}).items()},
-        )
+            objective=dict(raw.get("objective") or {}),
+            filters={str(k): dict(v) for k, v in (raw.get("filters") or {}).items()},
+            main_channel=str(raw.get("main_channel") or ""),
+            layout=str(raw.get("layout") or ""),
+        )._legacy(raw)
+
+    def _legacy(self, raw: Dict[str, Any]) -> "Microscope":
+        """An entry written before the arms carried the whole split (0.5.11): a ``layout`` of
+        ``right-left mirrored`` is the axis and a mirror -- put on the second arm when no arm has
+        one -- and a ``split_position`` gives way to the arms' regions, which say the same and
+        more.  It is dropped with a warning: a chip's size is not in the entry to turn it into
+        regions."""
+        if self.layout.endswith(" mirrored"):
+            self.layout = self.layout.replace(" mirrored", "")
+            if len(self.channels) >= 2 and not any(c.mirror for c in self.channels[:2]):
+                second = self.ordered_channels()[1]
+                second.mirror = "x" if self.layout == "right-left" else "y"
+        if raw.get("split_position") not in (None, ""):
+            import warnings
+            warnings.warn(f"{self.name}: the entry's split_position "
+                          f"({raw['split_position']}) is no longer read -- give the arms their "
+                          f"regions on the chip in the microscope manager", stacklevel=3)
+        return self
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {"name": self.name}
         if self.comment:
             out["comment"] = self.comment
         out["identify"] = dict(self.identify)
+        if self.objective:
+            out["objective"] = dict(self.objective)
         out["devices"] = {k: d.to_dict() for k, d in self.devices.items()}
         out["parameters"] = {k: copy.deepcopy(v) for k, v in self.parameters.items()}
         if self.channels:
             out["channels"] = {c.name: c.to_dict() for c in self.channels}
+        if self.main_channel:
+            out["main_channel"] = self.main_channel
+        if self.layout:
+            out["layout"] = self.layout
+        if self.filters:
+            out["filters"] = copy.deepcopy(self.filters)
         if self.camera:
             out["camera"] = self.camera
         if self.pupils:
@@ -492,18 +661,32 @@ class Microscope:
                 return str(raw["device"])
         return None
 
-    def pupil_key(self, states: Dict[str, Any]) -> str:
-        """Where a pupil learnt in ``states`` ({device: state}) is kept: ``3DA: on``, or ``all``."""
+    def pupil_key(self, states: Dict[str, Any], wavelength_nm: Any = None) -> str:
+        """Where a pupil learnt in ``states`` ({device: state}) at ``wavelength_nm`` is kept:
+        ``3DA: on · far red``, ``3DA: on`` without a wavelength, ``all`` (``all · red``) for a
+        microscope without a 3D lens.  By colour (`colour_of`), not by filter: the objective's
+        aberrations move between green and far red, not between 676/37 and 700/100."""
         device = self.lens_device()
-        if device is None or states.get(device) is None:
-            return "all"
-        return f"{device}: {states[device]}"
+        key = "all" if device is None or states.get(device) is None else f"{device}: {states[device]}"
+        colour = colour_of(wavelength_nm)
+        return f"{key} \u00b7 {colour}" if colour else key
 
-    def pupil_for(self, states: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """The pupil kept for ``states``, or for every state; one kept before pupils described their kind
-        (Zernike magnitude dicts, before November 2026) is none: no legacy, it is kept again from a new
-        bead model (`keep_pupil`)."""
-        found = self.pupils.get(self.pupil_key(states)) or self.pupils.get("all")
+    def pupil_for(self, states: Dict[str, Any], wavelength_nm: Any = None,
+                  camera: str = "") -> Optional[Dict[str, Any]]:
+        """The pupil kept for ``states`` in this colour; else one kept for the state in no colour
+        (before colours were told apart), then for every state.  Never another colour's: a red
+        model holds the wrong aberrations for far red.  One kept before pupils described their
+        kind (Zernike magnitude dicts, before November 2026) is none: no legacy, it is kept again
+        from a new bead model (`keep_pupil`)."""
+        keys = [self.pupil_key(states, wavelength_nm), self.pupil_key(states)]
+        if colour_of(wavelength_nm):
+            keys.append(f"all \u00b7 {colour_of(wavelength_nm)}")
+        keys.append("all")
+        # a pupil holds for every day but not every camera: one mounted turned has the astigmatism the other
+        # way (M2's Evolve against its iXon), so a pupil kept with one camera is not another's
+        mine = {k: p for k, p in self.pupils.items()
+                if not camera or not p.get("camera") or same_camera(camera, str(p["camera"]))}
+        found = next((mine[k] for k in keys if k in mine), None)
         return found if found and found.get("kind") else None
 
 
@@ -513,6 +696,7 @@ class ChannelResolution:
     side: str
     wavelength_nm: Optional[float]
     source: Source
+    mirror: str = ""
 
 
 @dataclass
@@ -530,6 +714,10 @@ class MicroscopeResolution:
     camera_note: str = ""
     #: True when no microscope was recognised and the last one used stands in
     fallback: bool = False
+    #: whether the entry speaks for the file's chip -- its pixel, how a split chip lies: False for a
+    #: stand-in whose camera could not have taken the file (`io.tiff._could_be`), which names the
+    #: optics alone.  A plain TIFF read after an M2 file was split as M2's chip, never chosen.
+    chip: bool = True
     states: Dict[str, Tuple[Optional[str], Any, Source]] = field(default_factory=dict)
     values: Dict[str, Any] = field(default_factory=dict)
     sources: Dict[str, Source] = field(default_factory=dict)
@@ -560,11 +748,13 @@ class MicroscopeResolution:
         values = {k: (list(v) if isinstance(v, tuple) else v)
                   for k, v in self.values.items() if v is not None}
         return {"name": self.name, "version": self.version, "camera": self.camera,
-                "fallback": self.fallback,
+                "fallback": self.fallback, "chip": self.chip,
                 "states": self.state_names(), "values": values,
                 "followed": self.microscope.followed() if self.microscope else [],
-                "channels": [{"name": c.name, "side": c.side,
-                              "wavelength_nm": c.wavelength_nm} for c in self.channels]}
+                "channels": [dict({"name": c.name, "side": c.side,
+                                   "wavelength_nm": c.wavelength_nm},
+                                  **({"mirror": c.mirror} if c.mirror else {}))
+                             for c in self.channels]}
 
     def warnings(self) -> List[str]:
         return [self.camera_note] if self.microscope is not None and self.camera_note else []
@@ -718,7 +908,65 @@ def pupil_of(summary: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     until = read_date(summary.get("version")) if summary.get("version") else None
     if until is not None:
         entry = entry.as_of(until - _dt.timedelta(days=1))
-    return entry.pupil_for(summary.get("states") or {})
+    return entry.pupil_for(summary.get("states") or {}, emission_of(summary),
+                           str(summary.get("camera") or entry.camera))
+
+
+def _summary_of(microscope) -> Optional[Dict[str, Any]]:
+    """A summary from a summary, a `MicroscopeResolution` or a name."""
+    if microscope is None or microscope == "":
+        return None
+    if isinstance(microscope, MicroscopeResolution):
+        return microscope.summary() if microscope.microscope is not None else None
+    if isinstance(microscope, str):
+        return {"name": microscope}
+    return microscope if isinstance(microscope, dict) else None
+
+
+def speaks_for_chip(microscope) -> bool:
+    """Whether ``microscope`` (as `arrangement_of` takes it) may say how the file's chip lies:
+    not a stand-in whose camera could not have taken the file (`MicroscopeResolution.chip`)."""
+    if isinstance(microscope, Microscope):
+        return True
+    found = _summary_of(microscope)
+    return not found or found.get("chip") is not False
+
+
+def name_of(microscope) -> str:
+    if isinstance(microscope, Microscope):
+        return microscope.name
+    found = _summary_of(microscope)
+    return str(found.get("name") or "") if found else ""
+
+
+def arrangement_of(microscope, camera: str = "") -> Optional[Dict[str, Any]]:
+    """How the chip is split on the microscope a file was taken on (`Microscope.arrangement`):
+    ``microscope`` a summary, a `MicroscopeResolution`, an entry's name or the entry itself; the
+    setup of the file's version, the camera it names unless ``camera`` is given.  None when no
+    entry says."""
+    if isinstance(microscope, Microscope):
+        return microscope.arrangement(camera)
+    summary = _summary_of(microscope)
+    if not summary or not summary.get("name") or not speaks_for_chip(summary):
+        return None                  # a stand-in whose camera never took the file: chosen by hand
+    entry = database().get(str(summary["name"]))
+    if entry is None:
+        return None
+    until = read_date(summary.get("version")) if summary.get("version") else None
+    if until is not None:
+        entry = entry.as_of(until - _dt.timedelta(days=1))
+    return entry.arrangement(camera or str(summary.get("camera") or ""))
+
+
+def emission_of(summary: Optional[Dict[str, Any]]) -> Optional[float]:
+    """A summary's emission, nm: the main arm's, else the microscope's ``wavelength_nm``."""
+    if not summary:
+        return None
+    for channel in summary.get("channels") or []:
+        if channel.get("wavelength_nm") is not None:
+            return float(channel["wavelength_nm"])
+    value = (summary.get("values") or {}).get("wavelength_nm")
+    return None if value is None else float(value)
 
 
 def gamma_of(summary: Optional[Dict[str, Any]],
@@ -771,9 +1019,48 @@ def keep_pupil(summary: Dict[str, Any], pupil: Dict[str, Any], path=None) -> tup
     if not pupil.get("kind"):
         raise ValueError("a pupil to keep describes its kind (`uipsf.VectorPSF.describe`)")
     entry = copy.deepcopy(entry)
-    key = entry.pupil_key(summary.get("states") or {})
-    entry.pupils[key] = dict(pupil)
+    key = entry.pupil_key(summary.get("states") or {},
+                          pupil.get("wavelength_nm") or emission_of(summary))
+    # the camera it was learnt with: a pupil is read for that camera's files, whatever their day (`pupil_for`)
+    entry.pupils[key] = dict(pupil, camera=str(summary.get("camera") or entry.camera))
     return key, save_microscope(entry, path)
+
+
+def with_pixel(entry: Microscope, states: Dict[str, Any], pixel_nm) -> Tuple[Microscope, str]:
+    """``entry`` with its ``pixel_nm`` set to a measured ``pixel_nm`` (x, y) for the state its
+    devices were in (``states``, {device: state}), and what was set, in words.
+
+    The pixel is a value per state of the device it follows (M2's: the 3D lens, which magnifies x
+    and y differently), so only that state's value is replaced: the other states keep theirs.  A
+    pixel that follows no device follows the 3D lens from now on when the entry has one and its
+    state is known -- the old value kept for the lens's other states -- else it is one value for
+    all.  Rounded to 0.1 nm: a stage calibration is not better than that."""
+    x, y = (round(float(v), 1) for v in pixel_nm)
+    value: Any = x if x == y else [x, y]
+    entry = copy.deepcopy(entry)
+    raw = entry.parameters.get("pixel_nm")
+    follows = isinstance(raw, dict) and "device" in raw
+    device = str(raw["device"]) if follows else entry.lens_device()
+    state = states.get(device) if device else None
+    if device and state is not None:
+        if follows and isinstance(raw.get("values"), dict):
+            values = dict(raw["values"])
+        else:
+            # a fixed pixel becomes the lens's other states' value, which nobody measured anew
+            known = entry.devices[device].states if device in entry.devices else {}
+            values = {name: copy.deepcopy(raw) for name in known} if raw is not None else {}
+        values[str(state)] = value
+        entry.parameters["pixel_nm"] = {"device": device, "values": values}
+        return entry, f"{entry.name}'s pixel with {device} {state}: {pixel_text(value)} nm"
+    entry.parameters["pixel_nm"] = value
+    return entry, f"{entry.name}'s pixel: {pixel_text(value)} nm"
+
+
+def pixel_text(value: Any) -> str:
+    """A pixel as the manager writes it: ``127`` or ``127 x 116``."""
+    if isinstance(value, (list, tuple)):
+        return " x ".join(f"{float(v):g}" for v in value)
+    return f"{float(value):g}"
 
 
 def revision() -> int:
@@ -789,6 +1076,11 @@ def changes(old: Microscope, new: Microscope) -> Dict[str, Dict[str, Any]]:
     out: Dict[str, Any] = {scalar: before.get(scalar, "") for scalar in SCALARS
                            if before.get(scalar, "") != after.get(scalar, "")}
     for section in SECTIONS:
+        if section == "pupils":
+            # a pupil is the objective's, learnt from beads of whatever day: kept now, it is read for
+            # the files taken before too -- a version would hide it from them, and a fit with the
+            # microscope's pupil (`calibrate.microscope_psf`) of August data would find none
+            continue
         a, b = before.get(section) or {}, after.get(section) or {}
         diff = {k: copy.deepcopy(a.get(k)) for k in set(a) | set(b) if a.get(k) != b.get(k)}
         if diff:
@@ -797,7 +1089,8 @@ def changes(old: Microscope, new: Microscope) -> Dict[str, Dict[str, Any]]:
 
 
 def save_microscope(microscope: Microscope, path=None, until: Any = None,
-                    previous: Optional[Microscope] = None) -> Path:
+                    previous: Optional[Microscope] = None,
+                    versions: Optional[List[Dict[str, Any]]] = None) -> Path:
     """Add this microscope to the user's file, or replace it there by name,
     keeping what the entry said before as a version.
 
@@ -805,7 +1098,8 @@ def save_microscope(microscope: Microscope, path=None, until: Any = None,
     of the same name if not given.  What it said that the new entry does
     not is kept with `until`, the day it stopped applying: the EMU
     configuration's date for an import, else today.  An unchanged entry
-    adds no version.
+    adds no version.  `versions` are the ones to keep, edited (the manager's
+    *versions* tab: a day moved, one removed); None keeps the stored ones.
     """
     path = Path(path) if path is not None else user_file()
     mine = MicroscopeDatabase.load(path) if path.exists() else MicroscopeDatabase()
@@ -813,13 +1107,14 @@ def save_microscope(microscope: Microscope, path=None, until: Any = None,
         previous = mine.get(microscope.name) or database().get(microscope.name)
     microscope = copy.deepcopy(microscope)
     if previous is not None:
+        kept = list(previous.versions if versions is None else versions)
         diff = changes(previous, microscope)
         if diff:
             day = until or _dt.date.today()
             day = day.isoformat() if isinstance(day, _dt.date) else str(day)[:10]
-            microscope.versions = list(previous.versions) + [dict(until=day, **diff)]
+            microscope.versions = kept + [dict(until=day, **diff)]
         else:
-            microscope.versions = list(previous.versions)
+            microscope.versions = kept
     for i, existing in enumerate(mine.microscopes):
         if existing.name == microscope.name:
             mine.microscopes[i] = microscope

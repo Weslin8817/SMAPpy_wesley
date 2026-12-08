@@ -1,4 +1,5 @@
 """smappy.calibrate.pupil: bead files to uipsf's batch, with smappy's reader, camera, detection and pairing."""
+
 import numpy as np
 import pytest
 import torch
@@ -98,9 +99,14 @@ def _chip(H, seed, n=14, shape=(512, 256), origin=(100, 0)):
 def test_pairs_their_rois_and_a_starting_transform_come_back_from_a_simulated_chip(mirrored):
     H = H_SMALL @ MIRROR if mirrored else H_SMALL @ SHIFT
     stacks, mains, seconds = zip(*[_chip(H, seed) for seed in range(3)], strict=True)
-    rois = dual_rois(list(stacks), CAMERA, DualColorSettings(roi_size=15), slices=slice(None))
+    # the split is told, as a microscope's entry tells it: never detected
+    from smappy.calibrate.dual import ArrangementSettings
+    told = ArrangementSettings(layout="up-down mirrored" if mirrored else "up-down", main_channel="upper")
+    rois = dual_rois(list(stacks), CAMERA, DualColorSettings(roi_size=15, channels=told),
+                     slices=slice(None))
     assert rois.geometry["layout"] == ("up-down mirrored" if mirrored else "up-down")
-    assert rois.geometry["split_position"] == 256
+    from smappy.calibrate.dual import geometry_layout
+    assert geometry_layout(rois.geometry).regions[1][1] == 256          # the lower half from row 256
     batch = rois.batch
     assert batch.data.shape == (42, 2, 7, 15, 15)
     truth_main, truth_second = np.concatenate(mains), np.concatenate(seconds)
@@ -112,6 +118,34 @@ def test_pairs_their_rois_and_a_starting_transform_come_back_from_a_simulated_ch
     assert np.abs(_apply(rois.transform, truth_second) - truth_main).max() < 0.3
     assert rois.transform[2, 2] == 1.0
     assert torch.equal(batch.field_xy, batch.roi_xy[:, 0])
+
+
+def test_a_pair_marked_double_stays_marked_in_the_two_channel_rois(monkeypatch):
+    """Two channels lost the pair's `double`, so the pupil model never pre-excluded doubles there."""
+    from smappy.calibrate import dual
+    from smappy.calibrate.core import doubles
+    from smappy.calibrate.dual import ArrangementSettings
+    found = dual.collect_dual_beads
+
+    def one_double(stacks, settings):
+        beads = found(stacks, settings)
+        beads.records[3]["double"] = True
+        return beads
+    monkeypatch.setattr(dual, "collect_dual_beads", one_double)
+    stacks, _, _ = zip(*[_chip(H_SMALL @ SHIFT, seed) for seed in range(2)], strict=True)
+    told = ArrangementSettings(layout="up-down", main_channel="upper")
+    rois = dual_rois(list(stacks), CAMERA, DualColorSettings(roi_size=15, channels=told), slices=slice(None))
+    assert doubles(rois.records) == [3]
+
+
+def test_a_pair_is_a_double_when_either_channel_saw_one():
+    from smappy.calibrate.dual import ArrangementSettings, collect_dual_beads
+    stack, _, _ = _chip(H_SMALL @ SHIFT, 0)
+    told = ArrangementSettings(layout="up-down", main_channel="upper")
+    beads = collect_dual_beads([stack], DualColorSettings(roi_size=15, channels=told))
+    for r in beads.records:
+        main, second = r["channel_records"]
+        assert r["double"] == (bool(main.get("double")) or bool(second.get("double")))
 
 
 @pytest.mark.slow

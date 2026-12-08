@@ -32,14 +32,14 @@ name has spaces in it -- `NPC Corners.n_corners`, when two steps write
 **What it reads.**  For each ROI, the newest stored values of every
 measurement made in it, current or not, its keywords, and the angle and
 length of each line drawn on it (`direction_angle_deg`,
-`direction_length_nm`), as Sort ROIs reads them -- and where it is:
+`direction_length_nm`), as Sort regions reads them -- and where it is:
 
 * `roi_x_nm`, `roi_y_nm` -- the ROI's centre, in nm.
 * `in_drawn_roi` -- true when the ROI's centre is inside the ROI drawn in
   the render window: the condition `in_drawn_roi` keeps the ROIs in one
   cell out of a field of many.  An ROI of a file the layer does not show is
   never inside, since the files share coordinates.  Without a drawn ROI, or
-  while the picture shows other columns than the positions, a condition
+  while the picture shows other attributes than the positions, a condition
   that reads it is refused.  An ROI with no value for a name fails every comparison with it: an
 unmeasured ROI is left out by `n_corners >= 6`.  A name no ROI has is
 refused, since it is nearly always a typing error that would exclude
@@ -49,7 +49,7 @@ everything.
 ROIs it would use, and how many are used now.
 
 **Running it** sets *use* on every ROI, as one step of the ROI manager's
-undo (*Undo ROI edit*).  An ROI keeps its number and its results either way.
+undo (*Undo*).  An ROI keeps its number and its results either way.
 
 ## Parameters
 

@@ -462,9 +462,12 @@ class GPUEngine:
     # ------------------------------------------------------------- caches
     def table(self, key, x, y, z=None, precision=None, weights=None, cvalues=None):
         """Upload a table once; ``key`` says which (the table object and the
-        column names).  Returns the number of points."""
+        column names).  Returns the number of points.  ``cvalues`` may be a
+        function that makes them, called only when the table is uploaded."""
         if key in self._tables:
             return self._tables[key][1]
+        if callable(cvalues):
+            cvalues = cvalues()
         n = len(x)
         rec = np.zeros((n, 8), np.float32)
         rec[:, 0], rec[:, 1] = x, y
@@ -542,7 +545,7 @@ class GPUEngine:
 
     # ------------------------------------------------------------- render
     def render_planes(self, table_key, selection, fov: FieldOfView, params: np.ndarray,
-                      lut="hot", invert: bool = False, colored: bool = False) -> RenderedImage:
+                      lut="red hot", invert: bool = False, colored: bool = False) -> RenderedImage:
         wgpu, dev = self.wgpu, self.device
         tbuf, _ = self._tables[table_key]
         sbuf, n = selection
@@ -581,7 +584,7 @@ class GPUEngine:
         return RenderedImage(fov, weight, color, n_locs=int(n))
 
     def render_points(self, table_key, selection, fov: FieldOfView, params: np.ndarray,
-                      lut="hot", invert: bool = False) -> np.ndarray:
+                      lut="red hot", invert: bool = False) -> np.ndarray:
         """Alpha sprites over black, in the selection's order; RGB in [0, 1]."""
         wgpu, dev = self.wgpu, self.device
         tbuf, _ = self._tables[table_key]

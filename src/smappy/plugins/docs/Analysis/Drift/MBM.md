@@ -1,5 +1,5 @@
 ---
-version: "1"
+version: "3"
 covers: [smappy.mbm.measurements_of, smappy.mbm.choose, smappy.mbm.drift_of, smappy.mbm.replace_correction, smappy.beads.select_beads, smappy.beads.fit_offsets_and_spline, smappy.beads.bead_metrics, smappy.beads.MadRule, smappy.beads.draw_bead_tracks, smappy.io.msr.bead_table, smappy.drift.Drift.at, smappy.simulate.beads.simulate_bead_tracks, smappy.beads.bead_values]
 ---
 
@@ -28,10 +28,28 @@ corrected with it.  The plugin reads the localizations of each file in the
 [selection](plugin:Panels/Glossary), whatever the layer shows, and corrects
 the whole of each file.
 
+**Two colours.**  A two-colour measurement can measure its beads in both
+colours (File > Open lists each bead once per colour, `R0@638` and
+`R0@560`).  The plugin takes every bead in every colour as a track of its
+own, each with its own offset, and fits one curve to them all, which it
+applies to both colours alike.  So the beads' colour biases -- tens of
+nanometres, and different for every bead in the file looked at -- never
+enter the correction, and the offset between the two colours is the same
+after it as before: drift correction moves the sample, and leaves aligning
+the colours to the colour alignment.
+
 Some files keep the beads only from before the measurement starts.  There
 is then no track to correct with: the curve is flat after the beads' last
 point, and the plugin warns that the beads cover only part of the
 measurement.
+
+**Which layers it measures from.**  With more than one localization
+[layer](plugin:Panels/Glossary) visible, *layer* chooses: all visible layers
+together, the default -- a drift is the sample's, so every channel shown
+measures it -- or one, a layer of beads, say.  The correction is applied to
+every localization either way.  With one layer visible the choice is not
+shown, and a hidden layer is never read.  Before version 3 it measured from
+layer 1 alone.
 
 ## How it works
 
@@ -201,7 +219,7 @@ the first or the last time of the measurement.
 ## Output
 
 The corrected table, as one undo step; `x_nc_nm` and the other uncorrected
-columns stay as they were, so the plugin can be run again with other
+attributes stay as they were, so the plugin can be run again with other
 beads.  The text says how many beads there were, how many were used, how
 many the rule left out and how many were chosen by hand, then the range of
 the drift.  The figures are the drift curve and, per measurement, the

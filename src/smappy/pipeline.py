@@ -20,7 +20,7 @@ from typing import Callable, Iterable, Iterator, List, Optional, Tuple
 
 import numpy as np
 
-from .camera import to_photons
+from .camera import fit_photons
 from .detect import Candidates, PeakFinder
 from .locs import Localizations, fit_to_localizations, to_nm, valid
 from .metadata import CameraMetadata
@@ -50,6 +50,11 @@ class FitSettings:
                                               unit="px", advanced=True,
                                               help="reject fits that ran "
                                                    "off; auto: keep all")
+    # off by default: a map has to be made first (`scmos`), and with it off the
+    # fit is exactly what it was before maps existed
+    per_pixel_noise: bool = param(False, label="per-pixel noise", advanced=True,
+                                  help="an sCMOS's offset and read noise pixel by "
+                                       "pixel, from the camera's noise map")
 
     def block_rois(self) -> int:
         """SMAP scales the block with the ROI area; keep that behaviour."""
@@ -70,57 +75,135 @@ class LocalizationEngine:
     model: PSFModel
     settings: FitSettings = field(default_factory=FitSettings)
 
+    #: the camera's noise map cut to the frames (`scmos.FitNoise`): read on
+    #: the first block when `FitSettings.per_pixel_noise` is on, or given
+    noise: Optional["FitNoise"] = None
+    #: the ROIs' centres (n, 2) in these frames' pixels onto the camera chip, for a field-dependent
+    #: PSF: the camera ROI's corner added if None; a split chip's channel puts its own pixels back
+    #: where they lie (`multichannel.SplitEngine`)
+    on_chip: Optional[object] = None
+    #: fit each block in a worker thread while the next blocks are converted, searched and cut,
+    #: `flush` then handing back the block before -- for a whole file driven by `drive`, which takes
+    #: the last one from `end`; a live fit or a preview wants each block's at once.  The same table
+    #: in the same order either way (`MultiChannelEngine.overlap`, whose shape this is)
+    overlap: bool = False
+
     _rois: List[np.ndarray] = field(default_factory=list, init=False)
+    _variances: List[np.ndarray] = field(default_factory=list, init=False)
     _candidates: List[Candidates] = field(default_factory=list, init=False)
     _buffered: int = field(default=0, init=False)
+    _pending: Optional[object] = field(default=None, init=False)     # the fit in the worker
+    _worker: Optional[object] = field(default=None, init=False)
     stats: dict = field(default_factory=dict, init=False)
 
     def __post_init__(self):
         self.stats = {"frames": 0, "candidates": 0, "rois": 0, "localizations": 0,
-                      "dropped_at_border": 0, "rejected": 0,
+                      "dropped_at_border": 0, "rejected": 0, "duplicates": 0,
                       "detect_seconds": 0.0, "fit_seconds": 0.0}
 
     # --------------------------------------------------------------- driving it
     def push(self, frames: np.ndarray, first_frame: int = 0
              ) -> Optional[Localizations]:
         """Process a block of raw frames ``(n, y, x)``."""
+        self.detect(frames, first_frame)
+        if self._buffered >= self.settings.block_rois():
+            return self.flush()
+        return None
+
+    def detect(self, frames: np.ndarray, first_frame: int = 0) -> None:
+        """A block of raw frames converted, searched and cut into the buffer, not fitted."""
         t0 = time.perf_counter()
-        photons = to_photons(frames, self.camera) / self.camera.excess_noise
-        candidates, _ = self.finder(photons, first_frame=first_frame,
-                                    n_threads=self.settings.n_threads)
-        rois = cut_rois(photons, candidates, self.settings.roisize,
-                        first_frame=first_frame)
+        noise = self._noise(frames)
+        counts = raw_counts(frames, self.camera, noise)
+        if counts is not None:
+            # the raw frames searched, and only the boxes in photons (`detect.Counts`)
+            candidates, _ = self.finder(frames, first_frame=first_frame,
+                                        n_threads=self.settings.n_threads, counts=counts)
+            rois = cut_rois(frames, candidates, self.settings.roisize,
+                            first_frame=first_frame, counts=counts,
+                            n_threads=self.settings.n_threads)
+        else:
+            photons = fit_photons(frames, self.camera, noise, n_threads=self.settings.n_threads)
+            candidates, _ = self.finder(photons, first_frame=first_frame,
+                                        n_threads=self.settings.n_threads)
+            rois = cut_rois(photons, candidates, self.settings.roisize,
+                            first_frame=first_frame, n_threads=self.settings.n_threads)
         self.stats["detect_seconds"] += time.perf_counter() - t0
-        self.stats["frames"] += len(photons)
+        self.stats["frames"] += len(frames)
         self.stats["candidates"] += len(candidates)
         self.stats["dropped_at_border"] += len(candidates) - len(rois)
 
         if len(rois):
             self._rois.append(rois.images)
             self._candidates.append(rois.candidates)
+            if noise is not None:
+                from .scmos import cut
+                self._variances.append(cut(noise.variance, rois.candidates,
+                                           self.settings.roisize))
             self._buffered += len(rois)
 
-        if self._buffered >= self.settings.block_rois():
-            return self.flush()
-        return None
-
     def flush(self) -> Optional[Localizations]:
-        """Fit everything buffered so far."""
+        """Fit everything buffered so far: its localizations -- or, with `overlap`, those of the
+        block fitted before, this one's fit started in the worker."""
+        batch = self.take()
+        if not self.overlap:
+            return None if batch is None else self.fitted(batch)
+        # Conversion, peak finding and cutting ran in this thread between the fits, every core
+        # idle but the few they keep busy: 55-67 % of Spline 3D's loop at ten molecules a frame
+        # (docs/performance.md).  One fit in flight, so the blocks come back in order and memory
+        # holds at most two blocks of ROIs.
+        before = self.end()
+        if batch is not None:
+            if self._worker is None:
+                from concurrent.futures import ThreadPoolExecutor
+
+                from .resources import carry
+                self._worker = ThreadPoolExecutor(1, thread_name_prefix="smappy-fit",
+                                                  initializer=carry())
+            self._pending = self._worker.submit(self.fitted, batch)
+        return before
+
+    def end(self) -> Optional[Localizations]:
+        """The fit still in the worker, waited for (`overlap`); None when there is none."""
+        pending, self._pending = self._pending, None
+        if pending is None:
+            return None
+        return pending.result()
+
+    def __del__(self):
+        worker = getattr(self, "_worker", None)
+        if worker is not None:
+            worker.shutdown(wait=False)
+
+    def take(self):
+        """The buffer emptied, as one batch for `fitted`; None when it is empty."""
         if not self._rois:
             return None
-
         images = np.concatenate(self._rois) if len(self._rois) > 1 else self._rois[0]
         candidates = _concat_candidates(self._candidates)
-        self._rois, self._candidates, self._buffered = [], [], 0
+        per_pixel = (np.concatenate(self._variances) if self._variances else None)
+        self._rois, self._variances, self._candidates, self._buffered = [], [], [], 0
+        return images, candidates, per_pixel
 
+    def fitted(self, batch) -> Localizations:
+        """A batch from `take` fitted: its localizations, in nanometres."""
+        images, candidates, per_pixel = batch
         stack = ROIStack(images, candidates, self.settings.roisize)
         t0 = time.perf_counter()
         variance = self.camera.readout_variance
         extra = {}
+        if per_pixel is not None:
+            # each pixel's own variance, added to the data here and to the
+            # model in the fitter: the background stays the background
+            variance, extra["variance"] = 0.0, per_pixel
+            stack = ROIStack(stack.images + per_pixel, candidates, self.settings.roisize)
         if getattr(self.model, "field_dependent", False):
             # each ROI's centre on the chip, for a PSF that varies over it
-            ox, oy = self.camera.roi_offset
-            extra["chip_xy"] = np.stack([stack.candidates.x + ox, stack.candidates.y + oy], 1)
+            centres = np.stack([stack.candidates.x, stack.candidates.y], 1).astype(float)
+            if self.on_chip is not None:
+                extra["chip_xy"] = self.on_chip(centres)
+            else:
+                extra["chip_xy"] = centres + np.asarray(self.camera.roi_offset, float)
         result = self.model.fit(with_readout(stack.images, variance),
                                 iterations=self.settings.iterations,
                                 n_threads=self.settings.n_threads, **extra)
@@ -132,15 +215,98 @@ class LocalizationEngine:
         keep = valid(locs, self.settings.max_fit_distance)
         self.stats["rejected"] += int((~keep).sum())
         locs = locs[keep]
+        # a streak's two ends found as two candidates, fitted to the one molecule
+        once = one_per_molecule(np.asarray(locs["x_pix"]), np.asarray(locs["y_pix"]),
+                                np.asarray(locs["frame"]), np.asarray(locs["peak_x_pix"]),
+                                np.asarray(locs["peak_y_pix"]))
+        self.stats["duplicates"] += int((~once).sum())
+        locs = locs[once]
         self.stats["localizations"] += len(locs)
 
         return to_nm(locs, *self.camera.pixelsize_nm_or_default, keep_pixels=False)
+
+    def _noise(self, frames: np.ndarray):
+        """The noise map for these frames, read once; None without one."""
+        if self.noise is None and getattr(self.settings, "per_pixel_noise", False):
+            from .scmos import for_frames
+            self.noise = for_frames(self.camera, np.shape(frames)[-2:])
+            self.stats["noise_map"] = self.noise.path
+        return self.noise
 
     def __str__(self) -> str:
         s = self.stats
         return (f"{s['localizations']} localizations from {s['frames']} frames "
                 f"({s['detect_seconds']:.1f} s detection, "
                 f"{s['fit_seconds']:.1f} s fitting)")
+
+
+def raw_counts(frames: np.ndarray, camera: CameraMetadata, noise=None):
+    """How ``frames`` become photons, for peak finding on the raw frames
+    (`detect.Counts`); None where they are searched in photons: a noise map's
+    per-pixel offsets, an offset per pixel, or frames that are not numbers."""
+    if noise is not None:
+        return None
+    camera.require("conversion", "offset")
+    frames = np.asarray(frames)
+    if np.ndim(camera.offset) != 0 or frames.dtype.kind not in "uif":
+        return None
+    from .detect import Counts
+    return Counts(float(camera.offset), float(camera.adu_to_photons), float(camera.excess_noise))
+
+
+#: Two fits of one frame closer than this (pixels) are one molecule's (`one_per_molecule`).
+SAME_MOLECULE_PIXELS = 1.0
+
+
+def one_per_molecule(x: np.ndarray, y: np.ndarray, frame: np.ndarray, peak_x: np.ndarray,
+                     peak_y: np.ndarray, distance: float = SAME_MOLECULE_PIXELS) -> np.ndarray:
+    """Which fits to keep where two of a frame ended on the same molecule: the one nearest its own box's centre.
+
+    Far from focus an astigmatic spot is a streak several pixels long, and the
+    peak finder (a strict 3 x 3 maximum of the difference of Gaussians, at
+    1.2 px) finds a maximum at each end of it, the ends 4 -- 5 px apart.  Each
+    end is a candidate, both boxes hold the whole spot, and both fits converge
+    to the one molecule.  On the DECODE benchmark's isolated molecules
+    (`docs/decode/benchmark.md`) Spline 3D fitted 12 -- 20 % of those at
+    300 -- 700 nm from focus twice, none near it; the two-colour fitters, whose
+    channels' ends do not pair either, 19 -- 29 % (`docs/decode/plex-plan.md`
+    §14), the two fits a median 15 -- 28 nm apart.  The candidates cannot be
+    told apart before the fit (two molecules 5 px apart look the same), so the
+    duplicates are dropped after it -- by `LocalizationEngine.flush` and
+    `multichannel.MultiChannelEngine.flush`.
+
+    A single-emitter fit cannot put two molecules within a pixel of each other
+    (both fits slide to the light's centre), so two fits that close are one: of
+    the two-colour pairs within 100 nm, 97 -- 100 % came from one simulated
+    molecule, and the rest were two molecules 400 -- 800 nm apart fitted, both,
+    between them.  The kept fit is the one nearest its own candidate -- the box
+    that holds most of the spot -- and the rule is greedy, so a chain of three
+    keeps one.
+    """
+    n = len(x)
+    keep = np.ones(n, bool)
+    if n < 2:
+        return keep
+    from scipy.spatial import cKDTree
+
+    frame = np.asarray(frame, np.int64)
+    span = float(np.nanmax(np.abs(np.r_[x, y]))) + 4 * distance + 1.0
+    points = np.c_[(frame - frame.min()) * 2 * span + np.asarray(x, float), np.asarray(y, float)]
+    finite = np.isfinite(points).all(axis=1)
+    index = np.flatnonzero(finite)
+    pairs = cKDTree(points[finite]).query_pairs(distance, output_type="ndarray")
+    if not len(pairs):
+        return keep
+    pairs = index[pairs]
+    off = np.hypot(np.asarray(x, float) - peak_x, np.asarray(y, float) - peak_y)
+    # each pair once, the better fit first; a fit already dropped drops no other
+    better = off[pairs[:, 0]] <= off[pairs[:, 1]]
+    first = np.where(better, pairs[:, 0], pairs[:, 1])
+    second = np.where(better, pairs[:, 1], pairs[:, 0])
+    for i in np.argsort(off[first], kind="stable"):
+        if keep[first[i]]:
+            keep[second[i]] = False
+    return keep
 
 
 def with_readout(images: np.ndarray, variance: float) -> np.ndarray:
@@ -217,7 +383,8 @@ def prefetch(source: Iterable, depth: int = 2) -> Iterator:
         finally:
             offer(sentinel)
 
-    thread = threading.Thread(target=reader, daemon=True)
+    from .resources import carried
+    thread = threading.Thread(target=carried(reader), daemon=True)   # a job's reader is its too
     thread.start()
     try:
         while True:
@@ -253,7 +420,7 @@ def fit_stack(frames: Iterable[Tuple[int, np.ndarray]], camera: CameraMetadata,
               settings: Optional[FitSettings] = None,
               sink: Optional[Callable[[Localizations], None]] = None,
               progress: Optional[Callable[[LocalizationEngine], None]] = None,
-              read_ahead: int = 2
+              read_ahead: int = 2, overlap: bool = False
               ) -> Tuple[Localizations, LocalizationEngine]:
     """Run the pipeline over an iterable of ``(first_frame, block)``.
 
@@ -262,9 +429,12 @@ def fit_stack(frames: Iterable[Tuple[int, np.ndarray]], camera: CameraMetadata,
     stream to disk instead of keeping everything in memory.
 
     ``read_ahead`` blocks are fetched from ``frames`` by a background thread;
-    set it to 0 to read strictly in step with processing.
+    set it to 0 to read strictly in step with processing.  ``overlap`` fits
+    each block while the next is found (`LocalizationEngine.overlap`): for a
+    whole file, not for frames still arriving.
     """
-    engine = LocalizationEngine(camera, finder, model, settings or FitSettings())
+    engine = LocalizationEngine(camera, finder, model, settings or FitSettings(),
+                                overlap=overlap)
     return drive(engine, frames, sink=sink, progress=progress,
                  read_ahead=read_ahead), engine
 
@@ -308,6 +478,11 @@ def drive(engine, frames: Iterable[Tuple[int, np.ndarray]],
         if progress is not None:
             progress(engine)
     emit(engine.flush())
+    # an engine that holds frames back for context it has not seen yet -- DECODE's, which
+    # localizes a frame with its neighbours -- localizes them at the end of the source
+    end = getattr(engine, "end", None)
+    if end is not None:
+        emit(end())
     return collected
 
 
@@ -322,6 +497,9 @@ def provenance(camera: CameraMetadata, finder: PeakFinder, model: PSFModel,
         "fit": {"roisize": settings.roisize, "iterations": settings.iterations,
                 "rois_per_block": settings.block_rois(),
                 "max_fit_distance": settings.max_fit_distance},
+        # the map's file, so the table says which pixels' noise it was fitted with
+        "noise_map": (camera.noise_map if getattr(settings, "per_pixel_noise", False)
+                      else None),
         "smappy_version": _version(),
     }
     calibration = getattr(model, "calibration", None)
@@ -331,7 +509,14 @@ def provenance(camera: CameraMetadata, finder: PeakFinder, model: PSFModel,
             "dz_nm": calibration.dz, "z0": calibration.z0,
             "grid": list(calibration.shape),
             "em_on": calibration.em_on,
+            # what *Field correction* needs to draw the same spline again and measure its bias there
+            "fit_box_px": settings.roisize,
+            "field": ("node splines" if getattr(calibration, "field_splines", None) is not None
+                      else "centre spline"),
         }
+        depth = (calibration.parameters or {}).get("sample_depth")
+        if depth:
+            info["calibration"]["sample_depth"] = depth
         conversion = calibration.parameters.get("smappy_conversion")
         if conversion:  # a SMAP spline of x-mirrored beads, flipped on load
             info["calibration"]["conversion"] = conversion
@@ -346,8 +531,5 @@ def _version() -> str:
     nothing (or, worse, an unrelated package of that name) and would quietly
     stamp every file with the fallback.
     """
-    try:
-        from importlib.metadata import version
-        return version("smappy-smlm")
-    except Exception:
-        return "0.1.0.dev0+unknown"
+    from . import _installed_version
+    return _installed_version()

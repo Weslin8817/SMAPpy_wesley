@@ -1,6 +1,6 @@
 ---
 version: "1"
-covers: [smappy.plugins.cluster_shape.cluster_shape, smappy.plugins.cluster_shape.hull_measure, smappy.plugins.cluster_shape.principal_axes, smappy.plugins.cluster_shape.draw, smappy.plugins.cluster_shape.ClusterShape.run]
+covers: [smappy.plugins.cluster_shape.cluster_shape, smappy.id_statistics.region_shapes, smappy.id_statistics.covariance_axes, smappy.id_statistics.hull_measure, smappy.plugins.cluster_shape.principal_axes, smappy.plugins.cluster_shape.draw, smappy.plugins.cluster_shape.ClusterShape.run]
 ---
 
 ## What it does
@@ -16,7 +16,11 @@ closer to each other than to the rest).  After
 [per-region steps](plugin:Panels/Glossary) over `cluster_id` and it runs once
 in every cluster, a row of numbers each: the size distribution of
 the clusters, whether they are round or stretched, whether the big ones are
-also the dense ones.  It runs the same way in every
+also the dense ones.  For every cluster at once, without a block,
+[Region statistics](plugin:Analysis/Measure/Region statistics) with *shape* ticked
+gives the same numbers under the same names -- the same function computes
+both -- in a fraction of the time; this plugin is for looking at one
+cluster or ROI, with its figure.  It runs the same way in every
 [ROI](plugin:Panels/Glossary) of the ROI manager, and on the view, where it
 measures everything that is shown as one shape.
 
@@ -188,14 +192,14 @@ Based on the shape half of SMAP's `Analyze/cluster/ClusterStatistics`
 ([Ries 2020](https://doi.org/10.1038/s41592-020-0938-1)), which, despite its
 description, computed no pair correlation.  The main changes:
 
-* SMAP loops over a `clusterindex`, `groupindex` or `tid` column itself;
+* SMAP loops over a `clusterindex`, `groupindex` or `tid` attribute itself;
   here the per-region steps run the plugin once per region, over any id
-  column or the ROIs.
+  attribute or the ROIs.
 * SMAP wrote the standard deviations, angle and extents onto the
   localizations (`c_stds`, `c_stdl`, `c_angle`, `c_extl`, `c_exts`) and the
   area and volume into a separate table only with *advanced analysis*
   ticked; here every value goes into the region table, and *Regions to
-  column* writes any of them onto the localizations.
+  attribute* writes any of them onto the localizations.
 * SMAP also gave the area and volume of MATLAB's `boundary` (an alpha shape
   with a shrink factor of 0.5); it is left out, since its area depends on
   a shrink factor with no physical meaning.

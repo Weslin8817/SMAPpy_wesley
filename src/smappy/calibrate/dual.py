@@ -27,34 +27,77 @@ LAYOUTS = ('right-left', 'right-left mirrored', 'up-down', 'up-down mirrored')
 MIN_LOSS_SCALE_PX = 1e-3
 
 
+# How a split chip lies, in the words a microscope's entry gives it (`microscope_db.Microscope.
+# arrangement`).  Fields of their own so that every form that asks it -- a fitter's *channels* part
+# (`plugins.fit.ChannelsSettings`), *Calibrate transform*, the dual-colour samples of the PSF
+# calibration window -- asks it in the same words.
+LAYOUT_CHOICES = (("microscope", "the microscope's"), *LAYOUTS)
+HALF_CHOICES = (("microscope", "the microscope's"), "left", "right", "upper", "lower")
+
+
+def layout_param():
+    return param('microscope', label="layout", choices=LAYOUT_CHOICES,
+                 help="how the chip is split: the microscope's entry, or chosen by hand with the "
+                      "main channel and the split")
+
+
+def main_channel_param():
+    return param('microscope', label="main channel", choices=HALF_CHOICES,
+                 help="the channel the other is registered onto: the microscope's (its "
+                      "transmitted arm), or either half, to swap them")
+
+
+def split_position_param():
+    return param(None, label="split position", unit="px", min=1, advanced=True,
+                 help="the first pixel of the second channel, on the chip, for a layout "
+                      "chosen by hand; empty: the middle of the frame")
+
+
+@dataclass
+class ArrangementSettings:
+    """Where a split chip's two channels lie: the microscope's entry, or chosen by hand.
+
+    Not detected: it is a fact about the microscope and its camera, kept in its entry
+    (`microscope_db.Microscope.arrangement`), and *microscope* takes it from there
+    (`resolve_arrangement`).  Detection voted for every layout and kept the sharpest, and on a
+    wide, low camera ROI it chose the wrong axis (M5's MotorPAINT, 2026-10: up-down, 78 pairs).
+    Kept apart from how a registration is measured (`RegisterSettings`): the one is the
+    instrument's, the other the method's, and a form that mixed them showed the microscope's
+    facts among the pairing numbers.
+    """
+    layout: str = layout_param()
+    main_channel: str = main_channel_param()
+    split_position: Optional[int] = split_position_param()
+
+    def validate(self):
+        validate_arrangement(self)
+
+
+def validate_arrangement(settings):
+    """The arrangement's own checks, for `ArrangementSettings` and a fitter's *channels* part."""
+    if settings.layout != 'microscope' and settings.layout not in LAYOUTS:
+        raise ValueError(f'layout must be microscope or one of {LAYOUTS}')
+    if settings.main_channel != 'microscope':
+        # with the layout still the microscope's, any of the four names is allowed here and
+        # one that does not fit it is refused when it is resolved, by name
+        halves = (('left', 'right', 'upper', 'lower') if settings.layout == 'microscope'
+                  else ('left', 'right') if 'right-left' in settings.layout
+                  else ('upper', 'lower'))
+        if settings.main_channel not in halves:
+            raise ValueError('main channel must match the split layout')
+    if settings.split_position is not None and settings.split_position < 1:
+        raise ValueError('split_position must be a positive integer or None')
+
+
 @dataclass
 class RegisterSettings:
-    """How the chip is split, how hard to look, and what is already known.
+    """How a registration between two channels is measured: the vote, the pairing and the fit.
 
-    The one registration geometry: a movie registration
-    (`transform.register_channels`) and a bead calibration
-    (`DualColorSettings.registration`) both read it.  The defaults are a
-    movie's, which has thousands of pairs; a bead calibration has tens and
-    sets its own (`bead_registration`).  ``layout`` and ``split_position``
-    are the two worth setting by hand, and only when the automatic answer is
-    wrong.
+    A movie registration (`transform.register_channels`) and a bead calibration
+    (`DualColorSettings.registration`) both read it.  The defaults are a movie's, which has
+    thousands of pairs; a bead calibration has tens and sets its own (`bead_registration`).
+    Where the channels lie is not here: it is the arrangement's (`ArrangementSettings`).
     """
-    layout: str = param('auto', label="layout",
-                        choices=(("auto", "detect"),
-                                 "right-left",
-                                 "right-left mirrored",
-                                 "up-down",
-                                 "up-down mirrored"),
-                        help="how the chip is split; detect votes for all "
-                             "of them and keeps the sharpest")
-    main_channel: str = param('auto', label="main channel",
-                              choices=(("auto", "the left or upper half"),
-                                       "left",
-                                       "right",
-                                       "upper",
-                                       "lower"),
-                              help="the half the other is mapped onto, the "
-                                   "reference")
     # 'projective' is eight coefficients and extrapolates gracefully;
     # 'polynomial' is twenty and describes a distorted field far better where
     # the pairs reach, and not at all where they do not.  See `Polynomial`.
@@ -65,10 +108,6 @@ class RegisterSettings:
                             "polynomial describes a distorted field far "
                             "better where the pairs reach, and is refused "
                             "when they do not reach far enough")
-    split_position: Optional[int] = param(None, label="split position",
-                                          unit="px", min=1,
-                                          help="auto: measured from the "
-                                               "pairs, in chip coordinates")
     # the vote
     vote_bin_px: float = param(2.0, label="vote bin", unit="px", min=0.1,
                                advanced=True,
@@ -147,21 +186,8 @@ class RegisterSettings:
                                                 "tolerance")
 
     def validate(self):
-        if self.layout != 'auto' and self.layout not in LAYOUTS:
-            raise ValueError(f'layout must be auto or one of {LAYOUTS}')
         if self.model not in ('projective', 'polynomial'):
             raise ValueError("model must be 'projective' or 'polynomial'")
-        if self.main_channel != 'auto':
-            # with the layout still to be detected, any of the four names is
-            # allowed here and the one that turns out not to fit the detected
-            # split axis is refused later, by name
-            halves = (('left', 'right', 'upper', 'lower') if self.layout == 'auto'
-                      else ('left', 'right') if 'right-left' in self.layout
-                      else ('upper', 'lower'))
-            if self.main_channel not in halves:
-                raise ValueError('main channel must match the split layout')
-        if self.split_position is not None and self.split_position < 1:
-            raise ValueError('split_position must be a positive integer or None')
         if self.vote_bin_px <= 0 or self.vote_smooth_px <= 0:
             raise ValueError('the vote bin and smoothing must be positive')
         if self.coarse_tolerance_px <= 0:
@@ -179,10 +205,131 @@ class RegisterSettings:
                              'and finite')
 
 
+def resolve_arrangement(settings, microscope=None, camera: str = ""):
+    """``settings`` (an `ArrangementSettings`, or a fitter's *channels* part) with *microscope* spelt out: the layout and the main channel from
+    the microscope's entry (`microscope_db.arrangement_of`; ``microscope`` a summary, a
+    `MicroscopeResolution` or an entry's name), what is chosen by hand kept as it is.
+
+    A layout on *microscope* with no entry that gives one is refused, saying what to choose: the
+    arrangement is never guessed.  The main channel is chosen apart from the layout: the entry's
+    (its first arm, the transmitted one) on *microscope*, else the half chosen -- also with the
+    entry's layout, whose regions and mirrors stay the entry's, so that the two dyes can be
+    swapped without giving those up (2026-11; before, the entry's layout took its main channel
+    with it).  On *microscope* without an entry that says, the left or upper half, as the dual
+    calibration has always taken it."""
+    from .. import microscope_db
+    found = microscope_db.arrangement_of(microscope, camera)
+    layout = settings.layout
+    if layout == 'microscope':
+        if found is None:
+            name = microscope_db.name_of(microscope)
+            raise ValueError(
+                (f"no microscope recognised, and {name}, the last used, could not have taken this file, "
+                 "so nothing says how the chip is split"
+                 if name and not microscope_db.speaks_for_chip(microscope) else
+                 f"{name}'s entry does not say how its chip is split" if name else
+                 "no microscope recognised, so nothing says how the chip is split")
+                + ": choose the layout (right-left or up-down, mirrored or not) in the "
+                  "channels settings, or add the arms' sides to the microscope's entry")
+        layout = found['layout']
+    halves = ('left', 'right') if 'right-left' in layout else ('upper', 'lower')
+    main = settings.main_channel
+    if main == 'microscope':
+        main = (found['main_channel'] if found is not None and found['main_channel'] in halves
+                else halves[0])
+    if main not in halves:
+        # where the split came from, so that one handed in by a file (a calibration's layout
+        # beside the form's main channel) is told apart from one chosen in the form
+        said = "the layout chosen" if settings.layout != 'microscope' else "the microscope's entry"
+        raise ValueError(f"{said} splits the chip {layout} ({halves[0]}/{halves[1]}), so the "
+                         f"main channel cannot be {main!r}; use {halves[0]!r} or {halves[1]!r}")
+    return replace(settings, layout=layout, main_channel=main)
+
+
+def arrangement_line(settings, microscope=None, camera: str = ""):
+    """How the chip is split, in one line -- a *channels* part's title wherever it is asked: the
+    microscope's entry on *microscope* (``M2's: right-left mirrored, main right, at its arms'
+    regions``), or what is chosen by hand; None where nothing can be said yet (no file, no entry)."""
+    if settings.layout != 'microscope':
+        return (f"{settings.layout}, main {settings.main_channel}"
+                + (f", split at {settings.split_position} px" if settings.split_position else ""))
+    from .. import microscope_db
+    name = microscope_db.name_of(microscope)
+    if not name or not microscope_db.speaks_for_chip(microscope):
+        return None                  # no microscope, or a stand-in that did not take the file
+    found = microscope_db.arrangement_of(microscope, camera)
+    if found is None:
+        return f"{name}'s entry does not say: choose it"
+    chosen = settings.main_channel
+    main = (f"main {chosen}, swapped" if chosen not in ('microscope', found['main_channel'])
+            else f"main {found['main_channel']}")
+    return (f"{name}'s: {found['layout']}, {main}, "
+            + ("at its arms' regions" if found.get('regions') else "the frame halved"))
+
+
+def arrangement_shown(settings) -> dict:
+    """Which of a *channels* part's fields a form shows: the main channel always -- which dye the
+    other is registered onto is a choice per experiment, not the instrument's -- and the split
+    only for a layout chosen by hand (on *microscope* the entry says where it is)."""
+    return {'main_channel': True, 'split_position': settings.layout != 'microscope'}
+
+
+def main_channel_choices(settings, microscope=None, camera: str = "") -> list:
+    """What a *main channel* field offers: the microscope's, saying which half that is, and the two
+    halves of the layout in force (all four while it is not known yet)."""
+    from .. import microscope_db
+    layout = settings.layout
+    entry = None
+    if microscope is not None:
+        try:
+            entry = microscope_db.arrangement_of(microscope, camera)
+        except Exception:
+            entry = None
+    if layout == 'microscope':
+        layout = entry['layout'] if entry else None
+    halves = (['left', 'right', 'upper', 'lower'] if layout is None
+              else ['left', 'right'] if 'right-left' in layout else ['upper', 'lower'])
+    own = entry['main_channel'] if entry and entry['main_channel'] in halves else None
+    label = f"the microscope's ({own})" if own else "the microscope's"
+    return [('microscope', label)] + halves
+
+
+def entry_regions(settings, microscope=None, camera: str = ""):
+    """The microscope's arms' regions by half (`microscope_db.Microscope.arrangement`) when the
+    split is the entry's -- *layout* on *microscope* and the entry giving them on this axis --
+    else None.  Where they are, they are where the channels lie, and the *split position* is not
+    read: the entry says it once."""
+    if settings.layout != 'microscope':
+        return None
+    from .. import microscope_db
+    found = microscope_db.arrangement_of(microscope, camera)
+    return (found or {}).get('regions')
+
+
+def chip_channels(settings, roi, microscope=None, camera: str = ""):
+    """``(resolved settings, the two channels on the chip)`` for frames at camera ROI ``roi`` (x0,
+    y0, width, height): the arrangement spelt out (`resolve_arrangement`), the channels the arms'
+    regions where the entry gives them (`entry_regions`), else the frame cut at the *split
+    position* or its middle (`channels.split_halves`), each flipped as its arm.  The one place a
+    split becomes rectangles -- the fitters, *Calibrate transform* and the bead calibration all
+    cut here."""
+    from .. import microscope_db
+    from ..channels import split_halves
+    told = resolve_arrangement(settings, microscope, camera)
+    arrangement = {'layout': told.layout, 'main_channel': told.main_channel,
+                   'split_position': told.split_position}
+    if settings.layout == 'microscope':
+        found = microscope_db.arrangement_of(microscope, camera) or {}
+        for key in ('regions', 'mirrors'):
+            if found.get(key):
+                arrangement[key] = found[key]
+    return told, split_halves(arrangement, roi)
+
+
 def bead_registration() -> RegisterSettings:
     """`RegisterSettings` with a bead calibration's defaults.
 
-    The geometry is the same as a movie's; the numbers are not, because a
+    The method is the same as a movie's; the numbers are not, because a
     bead slide gives tens of pairs, all of them bright, where a movie gives
     thousands spanning orders of magnitude in precision.  So fewer pairs are
     enough (8, not 20), the first round's RANSAC radius can be looser (2 px,
@@ -197,13 +344,13 @@ def bead_registration() -> RegisterSettings:
 
 # What of `RegisterSettings` a bead calibration does not read: it fits the
 # projective map once, without a second matching round or a polynomial, over
-# tens of pairs that need no cap.  The bead window leaves these off its form.
-BEAD_UNUSED = ('model', 'fine_tolerance_px', 'adapt_fine_tolerance', 'max_pairs')
+# tens of pairs that need no cap, and votes for its offset on a fixed 2 px grid.
+# The bead forms leave these off.
+BEAD_UNUSED = ('model', 'fine_tolerance_px', 'adapt_fine_tolerance', 'max_pairs',
+               'vote_bin_px', 'vote_smooth_px')
 # ...and where it reads a field differently from a movie registration, what
 # the bead window's tooltip says instead.
 BEAD_HELP = {
-    'split_position': "the first pixel of the second half, on the chip; "
-                      "auto: the middle of the first bead image",
     'coarse_tolerance_px': "how far a bead may lie from where the offset the "
                            "beads voted for puts its partner",
     'reprojection_threshold_px': "the first round's robust (RANSAC) inlier "
@@ -215,15 +362,17 @@ BEAD_HELP = {
 
 @dataclass
 class DualColorSettings(CalibrationSettings):
-    """A single-channel calibration's settings, and the split between the
-    halves: the same `RegisterSettings` a movie registration reads, with a
-    bead slide's defaults.  With the layout on *auto* it is detected from
-    the beads, by the vote a movie registration takes on its localizations."""
+    """A single-channel calibration's settings, where the two channels lie (*channels*, the
+    microscope's or chosen, never detected) and how the beads are paired and their map fitted
+    (*registration*: the same `RegisterSettings` a movie registration reads, with a bead slide's
+    defaults).  The map is always measured from these beads: no source has asked for another yet."""
+    channels: ArrangementSettings = param(default_factory=ArrangementSettings, label="channels")
     registration: RegisterSettings = param(default_factory=bead_registration,
-                                           label="registration")
+                                           label="registration", collapsed=True)
 
     def validate(self):
         super().validate()
+        self.channels.validate()
         self.registration.validate()
 
 
@@ -523,35 +672,39 @@ class Polynomial:
         return q
 
 
-def chip_halves(geometry) -> tuple:
-    """The main and the secondary half as rectangles (x, y, width, height) on the chip: the bead image the
-    geometry was measured on, cut at its split.  The bead image's corner is its camera ROI's when the
-    geometry records one, else the chip's; a ROI-local geometry is its own chip."""
-    height, width = (int(v) for v in geometry['image_shape'])
-    ox = oy = 0
-    if geometry.get('coordinate_system') == 'camera-chip':
-        rois = [s.get('roi') for s in geometry.get('sources') or [] if s.get('roi') is not None]
-        if rois:
-            ox, oy = int(rois[0][0]), int(rois[0][1])
-    split = int(geometry['split_position'])
-    if 'right-left' in geometry['layout']:
-        low, high = (ox, oy, split - ox, height), (split, oy, ox + width - split, height)
-    else:
-        low, high = (ox, oy, width, split - oy), (ox, split, width, oy + height - split)
-    if min(low[2], low[3], high[2], high[3]) <= 0:
-        raise ValueError(f"the split at {split} is outside the {width} x {height} bead image at ({ox}, {oy})")
-    return (low, high) if geometry['main_channel'] in ('upper', 'left') else (high, low)
+def geometry_layout(geometry):
+    """The two channels a registration or calibration applies to, as rectangles on the chip with
+    their flips (`channels.ChannelLayout`, no maps): the main channel 0, the other 1.  The bead
+    image's corner is its camera ROI's when the geometry records one, else the chip's; a ROI-local
+    geometry is its own chip."""
+    from ..channels import ChannelLayout
+    if 'channels' not in geometry:
+        raise ValueError('this registration names no channels: it was written before they were '
+                         'kept (a halves geometry); measure it again')
+    return ChannelLayout.from_dict(geometry['channels'])
 
 
-def _channel_to_chip(rect, flip) -> np.ndarray:
-    """3x3: a channel's own pixels (after its flip) onto the chip."""
-    x, y, w, h = rect
-    m = np.array([[1., 0., x], [0., 1., y], [0., 0., 1.]])
-    if flip[0]:
-        m = m @ np.array([[-1., 0., w - 1], [0., 1., 0.], [0., 0., 1.]])
-    if flip[1]:
-        m = m @ np.array([[1., 0., 0.], [0., -1., h - 1], [0., 0., 1.]])
-    return m
+def split_geometry(layout: str, main_channel: str, image_shape, roi=None, split_position=None,
+                   roi_local: bool = False) -> dict:
+    """The geometry of a chip split as ``layout`` says (`channels.split_halves`), for frames of
+    ``image_shape`` (height, width) at camera ROI ``roi`` -- the chip's corner when None: what a
+    registration made by hand or simulated records, as a measured one does."""
+    from ..channels import split_halves
+    height, width = (int(v) for v in image_shape)
+    frame = tuple(int(v) for v in roi) if roi is not None else (0, 0, width, height)
+    chip = split_halves({'layout': layout, 'main_channel': main_channel,
+                         'split_position': split_position}, frame)
+    return {'layout': layout, 'main_channel': main_channel, 'channels': chip.to_dict(),
+            'image_shape': [height, width],
+            'coordinate_system': 'roi-local' if roi_local else 'camera-chip',
+            'sources': [{'path': None, 'axes': None, 'roi': list(frame), 'shape': [height, width],
+                         'z_nm': None}]}
+
+
+def mirror_axis(geometry):
+    """The axis, 0 for x and 1 for y, along which the second channel is mirrored, or None."""
+    flip = geometry_layout(geometry).flips[1]
+    return 0 if flip[0] else 1 if flip[1] else None
 
 
 @dataclass
@@ -594,18 +747,16 @@ class _Mapping:
 
     def layout(self):
         """The two channels as the channel layer has them (`smappy.channels.ChannelLayout`), on the chip:
-        the main half channel 0, the secondary channel 1 flipped back along its mirror, and the map
-        between their own pixels -- this one's, read through each half's corner and flip.  A polynomial
+        the main channel 0, the secondary channel 1 flipped back along its mirror, and the map
+        between their own pixels -- this one's, read through each channel's corner and flip.  A polynomial
         registration rides as the layout's warp, exact; its projective part is the map."""
         from ..channels import ChannelLayout
-        main, secondary = chip_halves(self.geometry)
-        mirror = self.geometry.get('mirror_axis_xy')
-        flip = (mirror == 0, mirror == 1)
-        to_main, to_secondary = _channel_to_chip(main, (False, False)), _channel_to_chip(secondary, flip)
+        chip = geometry_layout(self.geometry)
+        to_main, to_secondary = chip.frame_matrix(0), chip.frame_matrix(1)
         matrix = np.linalg.inv(to_main) @ np.asarray(self.transformation, float) @ to_secondary
         warp = (_ChipWarp(self, to_main, to_secondary)
                 if getattr(self, 'polynomial', None) is not None else None)
-        return ChannelLayout([main, secondary], [(False, False), flip], [np.eye(3), matrix / matrix[2, 2]],
+        return ChannelLayout(chip.regions, chip.flips, [np.eye(3), matrix / matrix[2, 2]],
                              name=f"dual colour, {self.geometry['layout']}", warps=[None, warp])
 
 
@@ -654,7 +805,7 @@ class DualColorCalibration(_Mapping):
     def layer_splines(self):
         """(main, secondary) as the channel layer fits them: the secondary flipped back along the mirror,
         as its channel is (`layout`).  It is stored as the camera sees it (`build_dual_calibration`)."""
-        mirror = self.geometry.get('mirror_axis_xy')
+        mirror = mirror_axis(self.geometry)
         if mirror is None:
             return self.main, self.secondary
         return self.main, mirrored_spline(self.secondary, axis=2 - int(mirror))
@@ -671,27 +822,35 @@ class DualColorCalibration(_Mapping):
 def mirrored_spline(cal: SplineCalibration, axis: int) -> SplineCalibration:
     """``cal`` reflected along ``axis`` of its (z, y, x) grid, exactly: each cell's cubic read from its
     other end, c'_q = (−1)^q Σ_p C(p, q) c_p, and the cells reversed -- the spline of the flipped bead
-    stack, without fitting it again.  Its stack, if kept, is flipped too."""
+    stack, without fitting it again.  Its stack, if kept, is flipped too, and so is every node spline of a
+    field (`field_splines`), each alike; the nodes stay where they are on the chip, which a fit names in
+    the camera's own orientation (`MultiChannelEngine.flush`)."""
     from math import comb
-    coeff = np.asarray(cal.coeff, np.float64).reshape(4, 4, 4, *cal.coeff.shape[1:])   # pz, py, px, z, y, x
     power = {0: 0, 1: 1, 2: 2}[axis]
     reflect = np.array([[(-1) ** q * comb(p, q) if p >= q else 0 for p in range(4)] for q in range(4)], float)
-    coeff = np.moveaxis(np.tensordot(reflect, np.moveaxis(coeff, power, 0), axes=(1, 0)), 0, power)
-    coeff = np.flip(coeff, axis=3 + axis)
+
+    def flipped(c):
+        coeff = np.asarray(c, np.float64).reshape(4, 4, 4, *c.shape[1:])   # pz, py, px, z, y, x
+        coeff = np.moveaxis(np.tensordot(reflect, np.moveaxis(coeff, power, 0), axes=(1, 0)), 0, power)
+        return np.ascontiguousarray(np.flip(coeff, axis=3 + axis).reshape(c.shape), np.float32)
     psf = None if cal.psf is None else np.flip(cal.psf, axis=axis).copy()
-    return replace(cal, coeff=np.ascontiguousarray(coeff.reshape(cal.coeff.shape), np.float32), psf=psf)
+    field = getattr(cal, "field_splines", None)
+    if field is not None:
+        from ..field_splines import FieldSplines
+        field = FieldSplines(np.stack([flipped(c) for c in field.coeff]), field.xs, field.ys, field.blend_error)
+    return replace(cal, coeff=flipped(cal.coeff), psf=psf, field_splines=field)
 
 
 def with_registration(calibration: DualColorCalibration, transform) -> DualColorCalibration:
     """``calibration``'s two PSFs with ``transform``'s registration (a `ChannelTransform`): a splitter
     that moved since the beads, the PSFs not.  The main channel and the layout must be the
-    calibration's -- the main PSF was made from the main half, and fitted on the other it describes
+    calibration's -- the main PSF was made from the main channel, and fitted on the other it describes
     the wrong light -- so another is refused, not swapped."""
     for key in ("layout", "main_channel"):
         mine, theirs = calibration.geometry.get(key), transform.geometry.get(key)
         if mine is not None and theirs is not None and mine != theirs:
             raise ValueError(f"the registration's {key.replace('_', ' ')} is {theirs}, the calibration's "
-                             f"{mine}: its PSFs would be fitted on the wrong halves")
+                             f"{mine}: its PSFs would be fitted on the wrong channels")
     combined = DualColorCalibration(calibration.main, calibration.secondary,
                                     np.asarray(transform.transformation, float), dict(transform.geometry),
                                     dict(calibration.parameters,
@@ -717,55 +876,39 @@ class DualBeads:
     em_on: bool | None = None       # as `BeadCollection.em_on`
 
 
-def detect_bead_layout(stacks, settings, report=None) -> str:
-    """The layout of the split, from where the beads are.
-
-    The vote a movie registration takes on its localizations
-    (`transform.detect_layout`), taken on the beads instead: each stack is
-    one "frame", its beads found over the whole image as a single-channel
-    calibration finds them, so that nothing about the split need be known
-    beforehand.
-    """
-    from .core import detect_beads
-    from .transform import detect_layout
-    x, y, frame = [], [], []
-    for index, stack in enumerate(stacks):
-        yx, _ = detect_beads(stack.images, settings)
-        y.extend(yx[:, 0])
-        x.extend(yx[:, 1])
-        frame.extend([index]*len(yx))
-    if len(x) < 4:
-        raise ValueError(f'{len(x)} beads found: too few to detect the layout '
-                         'from; choose it by hand')
-    layout, vote = detect_layout(x, y, frame, settings.registration)
-    if report:
-        report(f'Layout: {layout}, detected from {len(x)} beads '
-               f'(contrast {vote.score:.1f})')
-    return layout
+def beads_microscope(stacks):
+    """The microscope the first bead stack read from a file was taken on, as a summary, or None."""
+    for stack in stacks:
+        source = getattr(stack, 'source', None)
+        if not source or source == 'array' or not Path(str(source)).exists():
+            continue
+        try:
+            from ..io.tiff import open_stack, resolve_camera
+            scope = resolve_camera(open_stack(str(source))).microscope
+        except Exception:
+            return None
+        return scope.summary() if scope is not None else None
+    return None
 
 
-def resolved_geometry(settings, stacks, report=None) -> DualColorSettings:
+def resolved_geometry(settings, stacks, report=None, microscope=None) -> DualColorSettings:
     """``settings`` with the layout and the main channel spelt out.
 
-    *auto* is resolved here and nowhere else: what is detected is written
-    into the settings the beads carry (`DualBeads.settings`), so a rebuild
-    with beads excluded, the pages and the saved file all read the layout
-    that was used, not the word *auto*.
+    *microscope* is resolved here and nowhere else (`resolve_arrangement`, from ``microscope``
+    or, without one, the beads' own), and what it resolves to is written into the settings the
+    beads carry (`DualBeads.settings`), so a rebuild with beads excluded, the pages and the saved
+    file all read the layout that was used, not the word *microscope*.
     """
-    g = settings.registration
-    layout = g.layout if g.layout != 'auto' else detect_bead_layout(stacks, settings,
-                                                                    report)
-    halves = ('left', 'right') if 'right-left' in layout else ('upper', 'lower')
-    main = halves[0] if g.main_channel == 'auto' else g.main_channel
-    if main not in halves:
-        raise ValueError(f"the chip is split {halves[0]}/{halves[1]}, so the main "
-                         f"channel cannot be {main!r}; use {halves[0]!r} or "
-                         f"{halves[1]!r}, or set the layout")
-    return replace(settings, registration=replace(g, layout=layout,
-                                                  main_channel=main))
+    g = settings.channels
+    if g.layout == 'microscope' and microscope is None:
+        microscope = beads_microscope(stacks)
+    resolved = resolve_arrangement(g, microscope)
+    if report and g.layout == 'microscope':
+        report(f"Layout: {resolved.layout}, main channel {resolved.main_channel}, the microscope's")
+    return replace(settings, channels=resolved)
 
 
-def collect_dual_beads(inputs, settings=None, progress=None):
+def collect_dual_beads(inputs, settings=None, progress=None, microscope=None):
     s = settings or DualColorSettings()
     s.validate()
     report = progress or (lambda message: None)
@@ -787,11 +930,12 @@ def collect_dual_beads(inputs, settings=None, progress=None):
         # recorded it, and the warning the fitters call could not fire
         from .core import _em_on
         em_states = [_em_on(p) for p in paths]
-    s = resolved_geometry(s, stacks, report)
-    g = s.registration
+    asked = s.channels
+    if asked.layout == 'microscope' and microscope is None:
+        microscope = beads_microscope(stacks)
+    s = resolved_geometry(s, stacks, report, microscope)
+    g, pairing = s.channels, s.registration
     shape = stacks[0].images.shape[-2:]
-    axis = 1 if 'right-left' in g.layout else 0  # y,x array axes
-    coord_axis = 1-axis                           # the same axis, as x,y
     if any(st.images.shape[-2:] != shape for st in stacks):
         raise ValueError('bead acquisitions must share split-frame image dimensions')
     full_chip = all(st.roi is not None for st in stacks)
@@ -801,38 +945,41 @@ def collect_dual_beads(inputs, settings=None, progress=None):
         if len(known) > 1:
             raise ValueError('cannot pool differing known ROIs with missing ROI metadata')
     origins = [np.array(st.roi[:2] if full_chip else (0, 0), float) for st in stacks]
-    # The split is a position on the chip, as the fitter and a movie
-    # registration read it (`dualfit.which_channel`); each stack is cut where
-    # that position falls in its own pixels.
-    split = (int(g.split_position) if g.split_position is not None
-             else int(origins[0][coord_axis])+shape[axis]//2)
-    cuts = [split-int(o[coord_axis]) for o in origins]
-    if not all(0 < cut < shape[axis] for cut in cuts):
-        raise ValueError(f'the split at {split} px (chip) lies outside a bead image')
-    first_main = g.main_channel in ('left', 'upper')
-    order = [0, 1] if first_main else [1, 0]
+    # The two channels as rectangles on the chip (`chip_channels`), as the fitter and a
+    # movie registration read them; each stack is cut where they fall in its own pixels.
+    _, chip = chip_channels(asked, (*(int(v) for v in origins[0]), shape[1], shape[0]),
+                            microscope)
+    try:
+        cuts = [chip.on_camera(o, tuple(shape)).regions for o in origins]
+    except ValueError as error:
+        raise ValueError(f'the split lies outside a bead image: {error}') from None
     batches, projections, sources = [[], []], [], []
-    for st, cut in zip(stacks, cuts):
-        slices = [slice(0, cut), slice(cut, shape[axis])]
+    for st, regions in zip(stacks, cuts):
         projections.append(np.max(st.images, axis=0))
         sources.append({'path': st.source, 'axes': st.axes, 'roi': st.roi,
                         'shape': list(st.images.shape), 'z_nm': st.z_nm.tolist()})
-        for ch, half in enumerate(order):
-            region = [slice(None)]*3
-            region[axis+1] = slices[half]
-            images = (st.images.crop(*region[1:]) if hasattr(st.images, 'crop')   # a `Planes`: still unread
-                      else st.images[tuple(region)])
+        for ch, (x0, y0, w, h) in enumerate(regions):
+            region = (slice(y0, y0 + h), slice(x0, x0 + w))
+            images = (st.images.crop(*region) if hasattr(st.images, 'crop')   # a `Planes`: still unread
+                      else st.images[(slice(None),) + region])
             batches[ch].append(BeadStack(images, st.z_nm, st.source, st.axes))
     base = CalibrationSettings(**{k: v for k, v in asdict(s).items() if k in CalibrationSettings.__dataclass_fields__})
     base.min_beads = 1
-    channels = [collect_beads(batch, base, report) for batch in batches]
+    bases = [base, base]
+    if s.region is not None:
+        # the region is drawn on the frame and copied onto the other channel through the split's
+        # nominal map (no registration yet: these beads measure it); each channel's crop judged by it
+        # moved to the crop's corner (`drawn_region.channel_region`, `shifted`)
+        from ..drawn_region import channel_region, shifted
+        judged = channel_region(s.region, chip.on_camera(origins[0], tuple(shape)))
+        bases = [replace(base, region=shifted(judged, -x0, -y0)) for x0, y0, _, _ in cuts[0]]
+    channels = [collect_beads(batch, b, report) for batch, b in zip(batches, bases)]
     points = []
     from ..psf import GaussianPSF
     for ch, collection in enumerate(channels):
         positions = []
-        half = order[ch]
         for rec, volume in zip(collection.records, collection.volumes):
-            # Same objective planes in both halves; fit x/y only, never a channel z correction.
+            # Same objective planes in both channels; fit x/y only, never a channel z correction.
             mid = volume.shape[0]//2
             center = volume.shape[-1]//2
             roi = volume[max(0, mid-5):mid+6, center-6:center+7, center-6:center+7].mean(axis=0)
@@ -843,18 +990,12 @@ def collect_dual_beads(inputs, settings=None, progress=None):
                 rec['brightness_accepted'] = False
                 rec['brightness_reason'] = 'unreliable lateral fit'
                 xy = np.array([6., 6.])
-            local = np.array([rec['x_px'], rec['y_px']], float)
-            local[coord_axis] += cuts[rec['stack']]*half
+            local = np.array([rec['x_px'], rec['y_px']], float) + cuts[rec['stack']][ch][:2]
             rec['full_image_xy'] = local.tolist()
             positions.append(local+origins[rec['stack']]+xy-6)
         points.append(np.asarray(positions))
-    # Translation votes are collected within acquisitions after the declared reflection.
-    approx = points[1].copy()
-    if 'mirrored' in g.layout:
-        approx[:, coord_axis] = 2*split-1-approx[:, coord_axis]
-    else:
-        cut = np.array([cuts[rec['stack']] for rec in channels[1].records], float)
-        approx[:, coord_axis] += cut*(1 if not first_main else -1)
+    # Translation votes are collected within acquisitions after the layout's nominal map.
+    approx = map_points(chip.nominal_map(1), points[1])
     diffs = []
     for si in range(len(stacks)):
         ia = [i for i, r in enumerate(channels[0].records) if r['stack'] == si and r['brightness_accepted']]
@@ -879,24 +1020,23 @@ def collect_dual_beads(inputs, settings=None, progress=None):
         distance, index = cKDTree(approx[ib]).query(points[0][ia])
         _, reverse = cKDTree(points[0][ia]).query(approx[ib])
         for k, (d, j) in enumerate(zip(distance, index)):
-            if d <= g.coarse_tolerance_px and reverse[j] == k:
+            if d <= pairing.coarse_tolerance_px and reverse[j] == k:
                 pairs.append((ia[k], ib[j]))
     pairs = np.asarray(pairs, int).reshape(-1, 2)
-    if len(pairs) < g.min_pairs:
-        raise ValueError(f'only {len(pairs)} automatic pairs; require {g.min_pairs}')
+    if len(pairs) < pairing.min_pairs:
+        raise ValueError(f'only {len(pairs)} automatic pairs; require {pairing.min_pairs}')
     records = []
     for i, (a, b) in enumerate(pairs):
         ra, rb = channels[0].records[a], channels[1].records[b]
         record = dict(ra, id=i, channel_records=[ra, rb])
         record['x_px'], record['y_px'] = ra['full_image_xy']
-        record['brightness_accepted'] = ra['brightness_accepted'] and rb['brightness_accepted']
-        record['brightness_reason'] = '; '.join(f'{name}: {r["brightness_reason"]}' for name, r in
-                    zip(('main', 'secondary'), (ra, rb)) if not r['brightness_accepted']) or 'accepted'
+        # a double in either channel spoils the pair; the main channel's alone missed the secondary's
+        record['double'] = bool(ra.get('double')) or bool(rb.get('double'))
         records.append(record)
-    geometry = {'layout': g.layout, 'main_channel': g.main_channel, 'split_position': split,
+    judge_pairs(records, s.brightness_range)
+    geometry = {'layout': g.layout, 'main_channel': g.main_channel, 'channels': chip.to_dict(),
                 'image_shape': list(shape), 'coordinate_system': 'camera-chip' if full_chip else 'roi-local',
-                'sources': sources, 'mirror_axis_xy': coord_axis if 'mirrored' in g.layout else None,
-                'convention': 'zero-based pixel centers; split is first index of second half'}
+                'sources': sources, 'convention': 'zero-based pixel centres'}
     unmatched = [[i for i in range(len(c.records)) if i not in set(pairs[:, ch])]
                  for ch, c in enumerate(channels)]
     known = {state for state in em_states if state is not None}
@@ -928,6 +1068,35 @@ class DualColorResult:
 
     def save(self, path, overwrite=False):
         save_dual_color_calibration(path, self.calibration, self, overwrite)
+
+
+def judge_pairs(records, brightness_range) -> None:
+    """Each pair's brightness verdict, in place, from its light in both channels together: *saturated*
+    (in either channel), *unreliable lateral fit* (either), *too dim* or *too bright* (the sum outside
+    `brightness_range` about the unsaturated pairs' median) or *accepted*.
+
+    Judging each channel apart dropped real pairs for their dim half: a ratiometric pair, or a dye that
+    sends little to one channel, is dim there and well measured in the sum.  The pupil model judges
+    pairs this way too (`pupil.dual_rois`), keeping all but the *too dim*, as it does for one channel."""
+    total = np.array([sum(part['brightness_adu'] for part in r['channel_records']) for r in records], float)
+    saturated = np.array([any(part['saturated'] for part in r['channel_records']) for r in records], bool)
+    lower = upper = None
+    if brightness_range is not None and (~saturated).any():
+        centre, half = float(np.median(total[~saturated])), np.sqrt(brightness_range)
+        lower, upper = centre / half, centre * half
+    for r, b, sat in zip(records, total, saturated):
+        if sat:
+            reason = 'saturated'
+        elif any(part['brightness_reason'] == 'unreliable lateral fit' for part in r['channel_records']):
+            reason = 'unreliable lateral fit'
+        elif lower is not None and b < lower:
+            reason = 'too dim'
+        elif upper is not None and b > upper:
+            reason = 'too bright'
+        else:
+            reason = 'accepted'
+        r.update(pair_brightness_adu=float(b), brightness_reason=reason, brightness_accepted=reason == 'accepted',
+                 brightness_lower_adu=lower, brightness_upper_adu=upper)
 
 
 def build_dual_calibration(beads, excluded=(), progress=None):
@@ -969,7 +1138,7 @@ def build_dual_calibration(beads, excluded=(), progress=None):
             if np.min(denominators)*np.max(denominators) <= 0:
                 raise ValueError('projective transform crosses infinity inside the camera image')
     pair_volumes, records, original_volumes, offsets = [], [], [], []
-    mirror = beads.geometry['mirror_axis_xy']
+    mirror = mirror_axis(beads.geometry)
     for i, (a, b) in enumerate(beads.pair_indices):
         ra, rb = beads.channels[0].records[a], beads.channels[1].records[b]
         va = beads.channels[0].volumes[a]*ra['brightness_adu']
@@ -1049,8 +1218,11 @@ def build_dual_calibration(beads, excluded=(), progress=None):
             mask, fitted)
 
 
-def calibrate_dual(inputs, settings=None, excluded=(), progress=None):
-    return build_dual_calibration(collect_dual_beads(inputs, settings, progress), excluded, progress)
+def calibrate_dual(inputs, settings=None, excluded=(), progress=None, microscope=None):
+    """``microscope`` -- a summary, an entry or its name -- gives the split where the settings leave
+    it to the microscope; without one it is the beads' own (`beads_microscope`)."""
+    return build_dual_calibration(collect_dual_beads(inputs, settings, progress, microscope),
+                                  excluded, progress)
 
 
 def save_dual_color_calibration(path, calibration, result=None, overwrite=False):
@@ -1064,18 +1236,7 @@ def save_dual_color_calibration(path, calibration, result=None, overwrite=False)
     os.close(fd)
     try:
         with h5py.File(temporary, 'w') as f:
-            f.attrs.update(format='smappy-dual-color-calibration', version=1)
-            f['geometry_json'] = json.dumps(calibration.geometry)
-            f['parameters_json'] = json.dumps(calibration.parameters)
-            f['transformation'] = calibration.transformation
-            for name, model in zip(('main', 'secondary'), (calibration.main, calibration.secondary)):
-                g = f.create_group(name)
-                g.attrs.update(dz=model.dz, z0=model.z0, x0=model.x0)
-                if model.em_on is not None:
-                    g.attrs['em_on'] = bool(model.em_on)
-                g['parameters_json'] = json.dumps(model.parameters)
-                g.create_dataset('coeff', data=model.coeff, compression='gzip')
-                g.create_dataset('psf', data=model.psf, compression='gzip')
+            write_dual(f, calibration)
             if result is not None:
                 g = f.create_group('diagnostics')
                 r = result.registration
@@ -1113,27 +1274,63 @@ def save_dual_color_calibration(path, calibration, result=None, overwrite=False)
             os.unlink(temporary)
 
 
+def write_dual(f, calibration, knots_only=False):
+    """``calibration`` into the open HDF5 group ``f`` (a file's root, or a localization file's copy,
+    `io.embedded`); ``knots_only`` as `io.calibration.write_native`'s."""
+    from ..io.calibration import knots_rebuild, write_field_splines
+    f.attrs.update(format='smappy-dual-color-calibration', version=1)
+    f['geometry_json'] = json.dumps(calibration.geometry)
+    f['parameters_json'] = json.dumps(calibration.parameters)
+    f['transformation'] = calibration.transformation
+    for name, model in zip(('main', 'secondary'), (calibration.main, calibration.secondary)):
+        g = f.create_group(name)
+        g.attrs.update(dz=model.dz, z0=model.z0, x0=model.x0)
+        if model.em_on is not None:
+            g.attrs['em_on'] = bool(model.em_on)
+        g['parameters_json'] = json.dumps(model.parameters)
+        if knots_only and knots_rebuild(model.coeff, model.psf):
+            g.attrs['coeff_from'] = 'psf'
+        else:
+            g.create_dataset('coeff', data=model.coeff, compression='gzip')
+        g.create_dataset('psf', data=model.psf, compression='gzip')
+        fs = getattr(model, 'field_splines', None)
+        if fs is not None:
+            # each channel's node splines over its own part of the chip, as a single
+            # calibration keeps them (`io.calibration`): optional, so the version stays
+            write_field_splines(g, fs)
+
+
 def load_dual_color_calibration(path):
     import h5py
     with h5py.File(path, 'r') as f:
-        if f.attrs.get('format') != 'smappy-dual-color-calibration' or f.attrs.get('version') != 1:
-            raise ValueError('unsupported dual-color calibration format/version')
-        models = []
-        for name in ('main', 'secondary'):
-            g = f[name]
-            model = SplineCalibration(np.ascontiguousarray(g['coeff'][...]), float(g.attrs['dz']),
-                    float(g.attrs['z0']), x0=float(g.attrs['x0']), psf=g['psf'][...],
-                    source=Path(path), parameters=json.loads(g['parameters_json'][()]),
-                    em_on=bool(g.attrs['em_on']) if 'em_on' in g.attrs else None)
-            _validate_native_calibration(model)
-            models.append(model)
-        if models[0].z0 != models[1].z0 or models[0].dz != models[1].dz or models[0].shape != models[1].shape:
-            raise ValueError('dual PSFs must share exactly the same grid and z origin')
-        h = f['transformation'][...]
-        if h.shape != (3, 3) or not np.isfinite(h).all() or np.linalg.matrix_rank(h) != 3:
-            raise ValueError('invalid projective transformation')
-        return DualColorCalibration(*models, h, json.loads(f['geometry_json'][()]),
-                                    json.loads(f['parameters_json'][()]))
+        if f.attrs.get('format') == 'smappy-localizations':
+            from ..io.embedded import calibration_group
+            f = calibration_group(f, path)
+        return read_dual(f, Path(path))
+
+
+def read_dual(f, source):
+    """A dual-colour calibration from the open HDF5 group ``f``; ``source`` is the file it is in."""
+    from ..io.calibration import coefficients_of, field_splines_of
+    if f.attrs.get('format') != 'smappy-dual-color-calibration' or f.attrs.get('version') != 1:
+        raise ValueError('unsupported dual-color calibration format/version')
+    models = []
+    for name in ('main', 'secondary'):
+        g = f[name]
+        model = SplineCalibration(coefficients_of(g), float(g.attrs['dz']),
+                float(g.attrs['z0']), x0=float(g.attrs['x0']), psf=g['psf'][...],
+                source=Path(source), parameters=json.loads(g['parameters_json'][()]),
+                em_on=bool(g.attrs['em_on']) if 'em_on' in g.attrs else None)
+        model.field_splines = field_splines_of(g)
+        _validate_native_calibration(model)
+        models.append(model)
+    if models[0].z0 != models[1].z0 or models[0].dz != models[1].dz or models[0].shape != models[1].shape:
+        raise ValueError('dual PSFs must share exactly the same grid and z origin')
+    h = f['transformation'][...]
+    if h.shape != (3, 3) or not np.isfinite(h).all() or np.linalg.matrix_rank(h) != 3:
+        raise ValueError('invalid projective transformation')
+    return DualColorCalibration(*models, h, json.loads(f['geometry_json'][()]),
+                                json.loads(f['parameters_json'][()]))
 
 
 def channel_result(result, channel):
@@ -1145,11 +1342,34 @@ def channel_result(result, channel):
     volumes = original.volumes[result.beads.pair_indices[:, channel]]
     collection = replace(r.beads, volumes=volumes, records=records)
     raw = r.channel_raw_psfs[channel]
-    if channel == 1 and result.beads.geometry['mirror_axis_xy'] is not None:
-        raw = np.flip(raw, 2-result.beads.geometry['mirror_axis_xy'])
+    mirror = mirror_axis(result.beads.geometry)
+    if channel == 1 and mirror is not None:
+        raw = np.flip(raw, 2-mirror)
     shifts = r.shifts+r.beads.channel_offsets[:, channel]
-    if channel == 1 and result.beads.geometry['mirror_axis_xy'] is not None:
+    if channel == 1 and mirror is not None:
         shifts = shifts.copy()
-        shifts[:, 2-result.beads.geometry['mirror_axis_xy']] *= -1
+        shifts[:, 2-mirror] *= -1
     return replace(r, calibration=(result.calibration.main if channel == 0 else result.calibration.secondary),
                    beads=collection, raw_psf=raw, shifts=shifts)
+
+
+def bead_specs(cls):
+    """The form of a calibration's settings, as a bead calibration reads them.
+
+    Dual colour's *registration* is how a movie registration is measured
+    (`RegisterSettings`); the fields a bead calibration does not read are
+    left off, and those it reads differently say so in their tooltips.  The
+    windows' forms and the calibration plugins' settings (`Plugin.specs`).
+    """
+    from dataclasses import replace
+
+    from ..plugins import param_specs
+    specs = param_specs(cls)
+    registration = specs.get('registration')
+    if registration is not None:
+        for name, spec in registration.children.items():
+            if name in BEAD_UNUSED:
+                spec.info = replace(spec.info, hidden=True)
+            elif name in BEAD_HELP:
+                spec.info = replace(spec.info, help=BEAD_HELP[name])
+    return specs

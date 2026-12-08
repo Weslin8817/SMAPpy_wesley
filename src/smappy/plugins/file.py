@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 
@@ -53,7 +53,7 @@ class CsvSettings:
                             help="a saved conversion; auto picks the one whose "
                                  "headers the file has")
     mapping: str = param("", label="columns", kind="text",
-                         help="header=column pairs, e.g. X=x_nm, Y=y_nm, T=frame; "
+                         help="header=attribute pairs, e.g. X=x_nm, Y=y_nm, T=frame; "
                               "empty means the conversion's, or a guess from the header")
     units: str = param("", label="lengths in",
                        choices=(("", "auto"), ("nm", "nm"), ("um", "µm"),
@@ -75,11 +75,15 @@ class MsrSettings:
                                    "pattern of the labels, separated by commas")
     merge: bool = param(False, label="merge into one file",
                         help="one table for all of them, one after another in "
-                             "time, with a measurement column; otherwise a "
+                             "time, with a measurement attribute; otherwise a "
                              "file each")
     keep_invalid: bool = param(False, label="keep invalid",
                                help="every final iteration, with vld and sta, "
                                     "not only the valid ones")
+    every_iteration: bool = param(False, label="every iteration",
+                                  help="a row per iteration, valid or not, for the "
+                                       "sequence's quality; the layers start on the "
+                                       "localizations (final = 1)")
     z_scale: float = param(1.0, label="z scale", min=0.01, max=10.0,
                            help="multiplies z: the refractive index correction; "
                                 "1 keeps Imspector's numbers")
@@ -101,6 +105,14 @@ class LoadSettings:
     format: str = param("", label="format", choices=_format_choices, advanced=True,
                         help="auto: from the file's name and, where that is not "
                              "enough, its contents")
+    columns: str = param("standard", label="columns", advanced=True,
+                         choices=(("standard", "standard"), ("all", "all"),
+                                  ("list", "only those listed")),
+                         help="all but those nothing uses; every one; or the "
+                              "columns below")
+    only: str = param("", label="read only", kind="text", advanced=True,
+                      help="column names, separated by commas, as the table "
+                           "calls them; x, y and frame are read anyway")
     csv: CsvSettings = param(default_factory=CsvSettings, label="csv columns",
                              collapsed=True)
     msr: MsrSettings = param(default_factory=MsrSettings, label="Abberior MSR",
@@ -115,6 +127,17 @@ def _reader(path: Path, settings: LoadSettings):
             raise ValueError(f"no reader called {settings.format!r}")
         return reader
     return reader_for(path)          # raises with the known formats listed
+
+
+def columns_of(settings: "LoadSettings"):
+    """The ``columns`` `io.formats.load` takes, from *columns* and *read only*."""
+    if settings.columns != "list":
+        return settings.columns
+    names = [n.strip() for n in settings.only.split(",") if n.strip()]
+    if not names:
+        raise ValueError("read only: name the columns to read, or set columns "
+                         "to standard")
+    return names
 
 
 def csv_args(csv: CsvSettings) -> Dict[str, Any]:
@@ -134,9 +157,21 @@ def csv_args(csv: CsvSettings) -> Dict[str, Any]:
     return args
 
 
+def _columns_choices():
+    from ..import_columns import CHOICES
+    return CHOICES
+
+
 @dataclass
 class OpenSettings:
-    """Nothing to set: replacing or adding is which button is clicked."""
+    """Replacing or adding is which button is clicked; *columns* is how
+    every file is read, by these buttons, File > Open and a drop alike
+    (`import_columns`)."""
+    columns: str = param("standard", label="columns", choices=_columns_choices,
+                         help="which columns of a file to read: all but those "
+                              "nothing uses, asking first when even those would "
+                              "not fit the memory; every one; or a list to tick "
+                              "each time")
 
 
 @register("File/Load/Load")
@@ -149,12 +184,16 @@ class Open(Plugin):
                    "layer can show")
     Settings = OpenSettings
     changes_locs = False          # a launcher: the window loads, not `run`
-    version = "3"
+    # 4: *columns*
+    version = "4"
     # the window's own File > Open, told which: a csv no conversion knows asks
     # for its columns there (`gui.dialogs.CsvMappingDialog`).  Two buttons
     # that say what they do, one row -- the menu's Open asks instead
     window = "open files"
     window_buttons = (("Add", "add files"),)
+    # Open and Add are clicked every day, *columns* almost never: the buttons
+    # in the title bar, the setting in the section beneath
+    buttons_in_title = True
 
     def run(self, ctx: Context, settings: OpenSettings) -> Result:
         raise ValueError("Load opens a file dialog; in a script or a chain, "
@@ -165,6 +204,9 @@ class Open(Plugin):
 class LoadAuto(Plugin):
     """Read a localization file of any known format into the session."""
 
+    # a step for chains and batches: Load and File > Open read files by hand (`Plugin.chain_only`)
+    chain_only = True
+
     Settings = LoadSettings
     name = "Load from path"
     changes_locs = True
@@ -174,8 +216,13 @@ class LoadAuto(Plugin):
     # conversion (units, first frame) is a part of its own; 5: Abberior
     # `.msr` files, m2410 MINFLUX exports, and a MINFLUX localization's cfr
     # from the iteration that measures it; 6: a MINFLUX localization's
-    # precision is the Cramér-Rao bound of its pattern, not 150 nm / sqrt(N)
-    version = "6"
+    # precision is the Cramér-Rao bound of its pattern, not 150 nm / sqrt(N);
+    # 7: the pattern size scales with the excitation wavelength, from 642 nm;
+    # every iteration on request, and each thread's own sequence; 8: a SMAP
+    # file of several files opens as those files, its sites on theirs,
+    # without the rows of none; 9: *columns* and *read only*, and every
+    # format's floats float32 but time and offsets (`io.column_types`)
+    version = "9"
 
     def describe(self, ctx: Optional[Context], settings: LoadSettings) -> FormState:
         """The csv part is shown for a csv only, the MSR part for an `.msr`."""
@@ -186,11 +233,19 @@ class LoadAuto(Plugin):
             except (ValueError, OSError):
                 name = ""
         return FormState(shown={"csv": name == "csv", "msr": name == MSR},
-                         active={"csv.pixelsize_nm": settings.csv.units == "px"})
+                         active={"csv.pixelsize_nm": settings.csv.units == "px",
+                                 "only": settings.columns == "list"})
 
     def reader_args(self, path: Path, reader, settings) -> Dict[str, Any]:
-        """Anything the reader needs beyond the path: a csv's columns."""
-        return csv_args(settings.csv) if reader.name == "csv" else {}
+        """Anything the reader needs beyond the path: a csv's columns, a
+        MINFLUX export's rows (the *Abberior MSR* part's, which is MINFLUX's)."""
+        if reader.name == "csv":
+            return csv_args(settings.csv)
+        if reader.name == "MINFLUX":
+            m = settings.msr
+            return {"valid_only": not m.keep_invalid, "z_scale": m.z_scale,
+                    "every": m.every_iteration}
+        return {}
 
     def run(self, ctx: Context, settings: LoadSettings) -> Result:
         from ..session import read_localizations
@@ -204,6 +259,7 @@ class LoadAuto(Plugin):
         if reader.name == MSR:
             return self._run_msr(ctx, path, settings)
         locs, info = read_localizations(path, progress=ctx.report, reader=reader,
+                                        columns=columns_of(settings),
                                         **self.reader_args(path, reader, settings))
         text = f"{len(locs)} localizations from {path.name} ({info.format})"
         # not merged here: the layer merges its blinks when first read, and
@@ -218,7 +274,7 @@ class LoadAuto(Plugin):
         found = msr.contents(path)
         files = msr.read_files(path, m.measurements or None, m.merge,
                                not m.keep_invalid, m.z_scale, ctx.report, found,
-                               beads=m.mbm_beads)
+                               beads=m.mbm_beads, every=m.every_iteration)
         images = [msr.image(path, im) for im in found.images
                   if not im.render] if m.images else []
         beads = [info for _, info in files if "mbm_of" in info.metadata]
@@ -242,7 +298,7 @@ class SaveSettings:
     gui_state: bool = param(
         True, label="save the GUI state too",
         help="the tabs and their settings, the layers, the views and the "
-             "windows, for File > Open and restore to put back")
+             "windows, for File > Restore saved session to put back")
     region_results: bool = param(
         True, label="save the ROI results",
         help="the numbers measured in the ROIs; off keeps "
@@ -251,10 +307,10 @@ class SaveSettings:
         True, label="save the ROI figures' data",
         help="what each ROI kept to draw its figures again; off keeps the "
              "numbers, and a figure is drawn by measuring again")
-    columns: list = param(default_factory=list, label="columns", kind="columns",
+    columns: list = param(default_factory=list, label="attributes", kind="columns",
                           advanced=True,
-                          help="the columns to save; all ticked saves every "
-                               "column. Positions and the file number are "
+                          help="the attributes to save; all ticked saves every "
+                               "attribute. Positions and the file number are "
                                "always saved")
 
 
@@ -279,7 +335,7 @@ def left_out(session, settings: SaveSettings, done: bool = False) -> Optional[st
         return None
     counts = region_counts(session)
     parts = [f"{n} {what}" for n, what in ((counts["rois"], "ROIs"),
-                                           (counts["regions"], "regions of id columns"))
+                                           (counts["regions"], "regions of id attributes"))
              if n]
     if not settings.region_results and parts:
         return (f"The results measured in {' and '.join(parts)} "
@@ -296,6 +352,10 @@ def left_out(session, settings: SaveSettings, done: bool = False) -> Optional[st
 @register("File/Save/smappy HDF5")
 class Save(Plugin):
     """Write the current table, its history and its ROIs."""
+
+    # a step for chains and batches: File > Save and Save as write the
+    # same file by hand (`Plugin.chain_only`)
+    chain_only = True
 
     Settings = SaveSettings
     changes_locs = False
@@ -348,6 +408,18 @@ EXPORT_FILTER = ("Text (*.csv *.tsv *.txt);;Picasso HDF5 (*.hdf5 *.h5);;"
                  "All files (*)")
 
 
+def picasso_groups(locs) -> List[str]:
+    """The attributes *Picasso group* offers: every id -- a name ending in
+    ``_id`` -- and every other integer attribute.  On merged blinks an id
+    written as a recipe (`cluster_id`, `molecule_id`) is a float, so the
+    name, not the type, is what finds it.  Not the frame, nor the merge's
+    own numbers, which on merged blinks are one per row."""
+    from ..group import GROUP_COLUMNS
+    return [n for n in locs.keys()
+            if n != "frame" and n not in GROUP_COLUMNS
+            and (n.endswith("_id") or np.asarray(locs[n]).dtype.kind in "iu")]
+
+
 def export_format(settings) -> str:
     """The format ``settings`` write: the one chosen, or the file name's."""
     if settings.format:
@@ -372,12 +444,12 @@ class ExportSettings:
                                    ("ungrouped", "localizations"),
                                    ("grouped", "merged blinks")),
                           help="the localizations, or one row per blink")
-    columns: list = param(default_factory=list, label="columns", kind="columns",
-                          help="the columns to write; all ticked writes every "
-                               "column, also those a later table adds")
+    columns: list = param(default_factory=list, label="attributes", kind="columns",
+                          help="the attributes to write; all ticked writes every "
+                               "attribute, also those a later table adds")
     group: str = param("", label="Picasso group",
-                       help="an integer column written as Picasso's group, "
-                            "its picks: cluster_id, roi_id, ...")
+                       help="an id attribute written as Picasso's group, its "
+                            "picks: cluster_id, molecule_id, pick_id, ...")
 
 
 @register("File/Export/Localizations")
@@ -399,9 +471,7 @@ class ExportLocalizations(Plugin):
         if ctx is not None and ctx.session is not None and len(ctx.locs):
             locs = ctx.locs
             state.choices["columns"] = list(locs.keys())
-            state.choices["group"] = [("", "none")] + [
-                (n, n) for n in locs.keys()
-                if np.asarray(locs[n]).dtype.kind in "iu" and n != "frame"]
+            state.choices["group"] = [("", "none")] + [(n, n) for n in picasso_groups(locs)]
         return state
 
     def run(self, ctx: Context, settings: ExportSettings) -> Result:
@@ -419,7 +489,7 @@ class ExportLocalizations(Plugin):
             locs = locs[selection.mask]
         columns = [c for c in settings.columns if c in locs]
         if settings.columns and not columns:
-            raise ValueError("none of the chosen columns is in the table; it has "
+            raise ValueError("none of the chosen attributes is in the table; it has "
                              + ", ".join(locs.keys()))
         said = []
         if fmt in ("csv", "ThunderSTORM"):
@@ -427,8 +497,14 @@ class ExportLocalizations(Plugin):
                 locs, path, columns=columns or None,
                 names="ThunderSTORM" if fmt == "ThunderSTORM" else "smappy")
         elif fmt == "Picasso":
+            # merged blinks are Picasso's linked table, whose `len` needs
+            # each blink's last frame, from the localizations; the steps
+            # appended to the file's metadata are the session's log
+            events = view.ungrouped()[0] if locs.metadata.get("grouped") else None
+            history = getattr(ctx.session, "history", None)
             written = writer_named("Picasso").save(
-                locs, path, group=settings.group or None, report=said.append)
+                locs, path, None if history is None else {"history": history},
+                group=settings.group or None, report=said.append, events=events)
         elif fmt == "smappy HDF5":
             if columns:
                 from ..locs import Localizations
@@ -475,7 +551,7 @@ class ExportImageSettings:
                                                "as the window's")
     colour_bars: bool = param(True, label="colour bars",
                               help="the colour scale of each layer coloured by "
-                                   "a column, top right")
+                                   "an attribute, top right")
     labels: bool = param(True, label="labels",
                          help="each panel's or layer's name, top left")
     view: str = param("2D", label="window", choices=(("2D", "2D picture"),
@@ -677,10 +753,48 @@ class StackZSettings:
                                            "highest z shown")
 
 
-_ALONG = (("frames", "frames: a movie"), ("z", "z: slices"))
+@dataclass
+class StackAttributeSettings:
+    column: str = param("", label="attribute", choices=lambda: [("", "-")],
+                        help="what moves: an attribute, or the position along or "
+                             "across the line ROI")
+    window: Optional[float] = param(None, label="window", min=0.0,
+                                    help="the width of what each frame shows; auto: "
+                                         "a twentieth of the range")
+    step: Optional[float] = param(None, label="step", min=0.0,
+                                  help="from one frame to the next; auto: a quarter "
+                                       "of the window")
+    cumulative: bool = param(False, label="cumulative",
+                             help="each frame shows everything from the start on")
+
+
+@dataclass
+class StackOutputSettings:
+    """How each frame is drawn and written: *Save stack*'s, and what the
+    Render tab player's *Record...* asks (`gui.scan_player`)."""
+
+    pixelsize_nm: Optional[float] = param(None, label="pixel", unit="nm", min=0.01,
+                                          help="the picture's pixel; auto: as "
+                                               "the window displays it")
+    quality: str = param("medium", choices=(("high", "high"), ("medium", "medium"),
+                                            ("low", "small file")),
+                         help="MP4: how faithful, against how large; high "
+                              "also keeps a fine picture's colours")
+    stamp: bool = param(True, label="write time / z",
+                        help="the frames or seconds, or the range shown, on each frame")
+    scale_bar: bool = param(True, label="scale bar",
+                            help="a bar of a round length, bottom right")
+    colour_bars: bool = param(True, label="colour bars",
+                              help="the colour scale of each layer coloured by "
+                                   "an attribute, top right")
+    labels: bool = param(True, label="labels",
+                         help="each panel's name, top left")
+
+
+_ALONG = (("frames", "frames: a movie"), ("z", "z: slices"),
+          ("attribute", "another attribute"))
 _LAYOUTS = (("view", "as the view"), ("composite", "composite only"),
             ("raw", "camera frames beside"))
-_QUALITIES = (("high", "high"), ("medium", "medium"), ("low", "small file"))
 
 
 @dataclass
@@ -693,6 +807,8 @@ class ExportStackSettings:
     frames: StackFramesSettings = param(default_factory=StackFramesSettings,
                                         label="frames")
     z: StackZSettings = param(default_factory=StackZSettings, label="z")
+    attribute: StackAttributeSettings = param(default_factory=StackAttributeSettings,
+                                              label="attribute")
     layout: str = param("view", choices=_LAYOUTS,
                         help="the panels as the window shows them, the layers "
                              "added up, or the camera frames the fit kept on "
@@ -700,22 +816,93 @@ class ExportStackSettings:
     region: str = param("view", label="area", choices=_REGIONS,
                         help="what the window shows, the drawn ROI's box, or "
                              "all the data")
-    pixelsize_nm: Optional[float] = param(None, label="pixel", unit="nm", min=0.01,
-                                          help="the picture's pixel; auto: as "
-                                               "the window displays it")
     fps: float = param(10.0, label="frame rate", unit="1/s", min=0.1, max=120.0,
                        help="frames per second of the movie")
-    quality: str = param("medium", choices=_QUALITIES,
-                         help="MP4: how faithful, against how large")
-    stamp: bool = param(True, label="write time / z",
-                        help="the frames or seconds, or the z range, on each frame")
-    scale_bar: bool = param(True, label="scale bar",
-                            help="a bar of a round length, bottom right")
-    colour_bars: bool = param(True, label="colour bars",
-                              help="the colour scale of each layer coloured by "
-                                   "a column, top right")
-    labels: bool = param(True, label="labels",
-                         help="each panel's name, top left")
+    layers: str = param("", label="layers", advanced=True,
+                        help="the layers that move, as 1, 3; empty: all -- the "
+                             "others are shown whole, tracks over their "
+                             "localizations, say")
+    output: StackOutputSettings = param(default_factory=StackOutputSettings,
+                                        label="output", collapsed=True)
+
+
+def stack_layers(text: str) -> Optional[tuple]:
+    """*layers* as `Scan.layers`: "1, 3" the positions 0 and 2, "" all (None)."""
+    text = (text or "").replace(";", ",").strip()
+    if not text:
+        return None
+    try:
+        out = tuple(sorted({int(t) - 1 for t in text.split(",") if t.strip()}))
+    except ValueError:
+        raise ValueError(f"layers {text!r}: numbers, as 1, 3") from None
+    if any(i < 0 for i in out):
+        raise ValueError(f"layers {text!r}: they count from 1")
+    return out
+
+
+def layers_text(which: Optional[tuple]) -> str:
+    return "" if which is None else ", ".join(str(i + 1) for i in which)
+
+
+def stack_settings_for_scan(coordinate: str, window: float, step: float,
+                            cumulative: bool = False, which: Optional[tuple] = None,
+                            fps: float = 10.0,
+                            base: Optional["ExportStackSettings"] = None
+                            ) -> "ExportStackSettings":
+    """*Save stack*'s settings for what the player scans (its *Save as
+    stack...*): frames as a movie, z as slices, anything else by attribute.
+    ``window`` and ``step`` are the ones the player resolved, not *auto*.
+    What is not about the scan -- the file, the layout, the output -- is
+    ``base``'s."""
+    import copy
+    out = copy.deepcopy(base) if base is not None else ExportStackSettings()
+    if coordinate == "frame":
+        out.along = "frames"
+        out.frames.step = max(1, int(round(step)))
+        out.frames.window = max(1, int(round(window)))
+        out.frames.cumulative = cumulative
+    elif coordinate == "z_nm":
+        out.along = "z"
+        out.z.step_nm = float(step)
+        out.z.thickness_nm = float(window)
+        out.z.z_min_nm = out.z.z_max_nm = None
+        if cumulative:          # slices pile up: the attribute form says so
+            out.along = "attribute"
+    if out.along == "attribute" or coordinate not in ("frame", "z_nm"):
+        out.along = "attribute"
+        out.attribute.column = coordinate
+        out.attribute.window = float(window)
+        out.attribute.step = float(step)
+        out.attribute.cumulative = cumulative
+    out.layers = layers_text(which)
+    out.fps = float(fps)
+    return out
+
+
+def scan_for_stack(settings: "ExportStackSettings") -> Dict[str, Any]:
+    """What the player plays for *Save stack*'s settings (its *Play*): the
+    coordinate, window, step (0 for *auto*), cumulative, the layers and the
+    speed.  The z range is not the player's: it runs over what is shown."""
+    if settings.along == "frames":
+        f = settings.frames
+        out = dict(coordinate="frame", window=float(f.window or f.step),
+                   step=float(f.step), cumulative=f.cumulative)
+    elif settings.along == "z":
+        z = settings.z
+        out = dict(coordinate="z_nm", window=float(z.thickness_nm or z.step_nm),
+                   step=float(z.step_nm), cumulative=False)
+    else:
+        a = settings.attribute
+        if not a.column:
+            raise ValueError("choose the attribute that moves")
+        out = dict(coordinate=a.column, window=float(a.window or 0.0),
+                   step=float(a.step or 0.0), cumulative=a.cumulative)
+    out["layers"] = stack_layers(settings.layers)
+    out["fps"] = settings.fps
+    return out
+
+
+STACK_PATH = "File/Export/Stack"
 
 
 @register("File/Export/Stack")
@@ -727,11 +914,16 @@ class ExportStack(Plugin):
     name = "Save stack"
     changes_locs = False
     logged = True
-    version = "1"
+    # 2: any attribute or the line ROI's coordinates, the layers that move,
+    # the output options a part of their own (the player's *Record...* asks
+    # them too), one renderer with the player
+    version = "2"
+    # *Play*: these settings in the Render tab's player, which is the
+    # preview (`gui.app` registers the "player" window)
+    window_buttons = (("Play", "player"),)
 
     def describe(self, ctx: Optional[Context], settings: ExportStackSettings) -> FormState:
-        from ..movie import estimate_size, has_encoder, kind_of
-        frames = settings.along == "frames"
+        from ..movie import estimate_size, has_encoder, kind_of, mp4_enlargement
         try:
             kind = kind_of(settings.path) if settings.path else "tiff"
         except ValueError:
@@ -745,16 +937,28 @@ class ExportStack(Plugin):
             try:
                 plan = stack_plan(ctx, settings)
                 h, w = plan.shape
-                size = estimate_size(kind, h, w, len(plan.steps), settings.quality)
+                size = estimate_size(kind, h, w, len(plan.steps), settings.output.quality)
                 about = "" if kind == "tiff" else "about "
-                notice = Notice(f"{len(plan.steps)} frames of {w} x {h}: "
+                k = mp4_enlargement(h, w, settings.output.quality) if kind == "mp4" else 1
+                shown = f"{w} x {h}" + (f", written {k}x to keep the colours" if k > 1 else "")
+                notice = Notice(f"{len(plan.steps)} frames of {shown}: "
                                 f"{about}{_megabytes(size)}", kind="info")
             except Exception:
                 pass
-        return FormState(
+        state = FormState(
             notice=notice,
-            shown={"frames": frames, "z": not frames,
-                   "quality": kind == "mp4", "fps": kind != "tiff"})
+            shown={"frames": settings.along == "frames", "z": settings.along == "z",
+                   "attribute": settings.along == "attribute",
+                   "output.quality": kind == "mp4", "fps": kind != "tiff"})
+        if ctx is not None and ctx.session is not None and ctx.session.locs is not None:
+            from ..scan import LINE_COORDINATES
+            locs = ctx.session.locs
+            names = [c for c in locs.columns
+                     if np.asarray(locs[c]).ndim == 1
+                     and np.asarray(locs[c]).dtype.kind in "iuf"]
+            state.choices["attribute.column"] = (
+                [("", "-")] + [(c, c) for c in names] + [(c, c) for c in LINE_COORDINATES])
+        return state
 
     def preflight(self, ctx: Context, settings: ExportStackSettings):
         """The number of frames and how long they will take: one is rendered
@@ -794,8 +998,9 @@ class ExportStack(Plugin):
         path = Path(settings.path)
         try:
             written = write_stack(path, frames(), n, fps=settings.fps,
-                                  quality=settings.quality, pixel_nm=plan.fov.pixelsize,
-                                  interval=plan.interval, along=settings.along,
+                                  quality=settings.output.quality,
+                                  pixel_nm=plan.fov.pixelsize, interval=plan.interval,
+                                  along="z" if settings.along == "z" else "frames",
                                   description=description_text(described))
         except BaseException:
             path.unlink(missing_ok=True)       # half a movie is no movie
@@ -819,21 +1024,27 @@ class StackPlan:
     shape: tuple                 # (height, width) of a frame
     interval: Optional[float]    # seconds between frames, or the z step in nm
     frame_time_ms: Optional[float]
+    line: Any = None             # the line ROI, for its coordinates
+    which: Optional[tuple] = None   # the layers that move (`Scan.layers`)
 
     def frames(self, steps):
         from ..movie import stack_frames
         s = self.settings
+        o = s.output
         tail = s.frames.tail if s.along == "frames" else None
         panels = self.frame.panels if self.frame is not None else ("overlay",)
         return stack_frames(
             self.layers, self.fov, steps, column=self.column,
             what="composite" if s.layout != "view" else "view", panels=panels,
             stacked=self.frame.stacked if self.frame is not None else False,
-            tail=tail, raw=self.raw, scale_bar=s.scale_bar,
-            colour_bars=s.colour_bars, labels=s.labels,
-            text=self.text if s.stamp else None)
+            tail=tail, raw=self.raw, scale_bar=o.scale_bar,
+            colour_bars=o.colour_bars, labels=o.labels,
+            text=self.text if o.stamp else None, line=self.line, which=self.which)
 
     def text(self, step) -> str:
+        if self.settings.along == "attribute":
+            from ..scan import step_text
+            return step_text(self.column, step, self.frame_time_ms)
         if self.column != "frame":
             return f"z {step.lo:g} to {step.hi:g} nm"
         if self.frame_time_ms:
@@ -845,9 +1056,35 @@ def stack_plan(ctx: Context, settings: ExportStackSettings) -> StackPlan:
     """The layers, grid and steps of a stack, from the view (`picture_setup`)."""
     from ..metadata import file_frame_time
     from ..movie import frame_steps, shown_range, z_steps
-    layers, fov, frame = picture_setup(ctx, "2D", settings.region, settings.pixelsize_nm)
+    layers, fov, frame = picture_setup(ctx, "2D", settings.region,
+                                       settings.output.pixelsize_nm)
     raw = []
-    if settings.along == "frames":
+    line = None
+    which = stack_layers(settings.layers)
+    if settings.layout == "raw" and settings.along != "frames":
+        raise ValueError("the camera frames go beside a movie along frames, "
+                         "not a stack along z or another attribute")
+    if settings.along == "attribute":
+        from ..scan import (AUTO_OVERLAP, LINE_COORDINATES, auto_window,
+                            coordinate_range, is_integer, scan_steps)
+        a = settings.attribute
+        column = a.column
+        if not column:
+            raise ValueError("choose the attribute that moves")
+        session = ctx.session
+        line = session.roi if (session is not None and column in LINE_COORDINATES) else None
+        lo, hi = coordinate_range(layers, column, line, which)
+        integer = is_integer(layers, column)
+        window, step = auto_window(lo, hi, integer)
+        window = a.window or window
+        step = a.step or (window / AUTO_OVERLAP if a.window else step)
+        if integer:
+            step = max(1.0, round(step))
+        steps = scan_steps(lo, hi, window, step, integer, a.cumulative)
+        interval = None
+        frame_time = file_frame_time(getattr(session.locs if session is not None
+                                             else ctx.locs, "metadata", None))
+    elif settings.along == "frames":
         column = "frame"
         first, last = shown_range(layers, column)
         f = settings.frames
@@ -864,9 +1101,6 @@ def stack_plan(ctx: Context, settings: ExportStackSettings) -> StackPlan:
                                  "localization file it wrote has them")
     else:
         column = "z_nm"
-        if settings.layout == "raw":
-            raise ValueError("the camera frames go beside a movie along frames, "
-                             "not a stack along z")
         z = settings.z
         lo, hi = shown_range(layers, column)
         z0 = lo if z.z_min_nm is None else z.z_min_nm
@@ -884,7 +1118,7 @@ def stack_plan(ctx: Context, settings: ExportStackSettings) -> StackPlan:
     else:
         shape = (fov.ny, fov.nx)
     return StackPlan(layers, fov, frame, steps, column, settings, raw, shape,
-                     interval, frame_time)
+                     interval, frame_time, line, which)
 
 
 def _megabytes(size: float) -> str:
@@ -899,3 +1133,107 @@ def _duration(seconds: float) -> str:
     if seconds < 5400:
         return f"{seconds / 60:.0f} min"
     return f"{seconds / 3600:.1f} h"
+
+
+# ------------------------------------------------------------ an image layer
+
+_PLANES = (("all", "every plane"), ("shown", "the plane shown"))
+
+
+@dataclass
+class ExportImageLayerSettings:
+    image: str = param("", label="image",
+                       help="which image; auto: the one the first image layer "
+                            "shows")
+    path: str = param("", label="file", kind="save_file",
+                      file_filter="TIFF (*.tif)",
+                      help="the TIFF; auto: beside the localization file, "
+                           "named after the image")
+    planes: str = param("all", choices=_PLANES,
+                        help="a stack whole, or the one plane the layer shows")
+
+
+def image_layer_path(session, image) -> Optional[Path]:
+    """Where an image is saved when no file is given: beside the
+    localization file (or the image's own), named after the image."""
+    import re
+    where = getattr(session, "path", None) or image.path
+    if not where:
+        return None
+    where = Path(where)
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(image.name).stem).strip("_") or "image"
+    return where.with_name(f"{where.stem}_{stem}.tif")
+
+
+@register("File/Export/Image layer")
+class ExportImageLayer(Plugin):
+    """Save an image -- a widefield picture, the camera frames a fit kept, a
+    map a plugin made -- as a 32-bit TIFF with its pixel size and place."""
+
+    Settings = ExportImageLayerSettings
+    name = "Save image layer"
+    description = ("Save an image layer's image as a 32-bit float TIFF, its "
+                   "values as they are, with its pixel size and its place, "
+                   "which ImageJ and File > Open read back.")
+    changes_locs = False
+    logged = True
+    version = "1"
+
+    def describe(self, ctx: Optional[Context], settings: ExportImageLayerSettings
+                 ) -> FormState:
+        from ..images import find_image, shown_images
+        session = ctx.session if ctx is not None else None
+        state = FormState()
+        if session is None:
+            return state
+        images = shown_images(session)
+        state.choices["image"] = [(im.name, im.name) for im in images]
+        if not images:
+            state.notice = Notice("no image to save: open one, or fit with raw "
+                                  "frames kept", kind="info")
+            return state
+        try:
+            image = find_image(session, settings.image)
+        except ValueError:
+            return state
+        if image is not None:
+            state.hints["image"] = image.name
+            where = image_layer_path(session, image)
+            if where is not None:
+                state.hints["path"] = str(where)
+        return state
+
+    def writes(self, ctx, settings: ExportImageLayerSettings):
+        """The TIFF, typed or on auto beside the localizations (`image_layer_path`): asked about
+        before it replaces one there (`overwrite`)."""
+        if settings.path:
+            return super().writes(ctx, settings)
+        from ..images import find_image
+        session = None if ctx is None else ctx.session
+        try:
+            image = find_image(session, settings.image) if session is not None else None
+        except ValueError:
+            return []
+        path = None if image is None else image_layer_path(session, image)
+        return [] if path is None else [("path", Path(path))]
+
+    def run(self, ctx: Context, settings: ExportImageLayerSettings) -> Result:
+        from ..images import find_image, save_tiff
+        image = find_image(ctx.session, settings.image) if ctx.session else None
+        if image is None:
+            raise ValueError("no image to save: open one, or fit with raw "
+                             "frames kept")
+        path = (Path(settings.path) if settings.path
+                else image_layer_path(ctx.session, image))
+        if path is None:
+            raise ValueError("choose a file: the localizations are in none yet")
+        plane = None
+        if settings.planes == "shown" and image.n_frames > 1:
+            plane = next((layer.frame for layer in ctx.session.layers
+                          if layer.is_image and layer.image is image), image.frame)
+        written = save_tiff(image, path, plane)
+        ny, nx = image.shape
+        what = (f"{image.n_frames} planes of " if plane is None and image.n_frames > 1
+                else "") + f"{nx} x {ny} pixels of {image.pixelsize:g} nm"
+        return Result(text=f"{image.name} ({what}) to {written}",
+                      written=str(written), settings=settings)

@@ -30,7 +30,7 @@ def stack(tmp_path):
 
 def test_parts_show_up_as_children():
     specs = GaussianFit.specs()
-    assert set(specs) == {"source", "camera", "detection", "region", "model", "fit",
+    assert set(specs) == {"source", "camera", "channels", "detection", "region", "model", "fit",
                           "output", "finish"}
     assert specs["fit"].children["roisize"].info.label == "fit box"
     assert specs["source"].children["path"].info.kind == "open_file"
@@ -38,21 +38,27 @@ def test_parts_show_up_as_children():
 
 
 def test_every_fitter_shows_the_shared_parts_in_one_order_and_its_own_in_place():
-    """The forms are declared in halves around the model (fit.py, "the
-    forms"); a part only one fitter has sits where it always did."""
+    """Every fitter shows the same parts in one order (fit.py, "the forms"): a
+    two-channel model holds its registration, and Spline 4Pi's *channels* is
+    its four rectangles, in the place of the others'."""
     from smappy.plugins.fit import DualGaussianFit, DualSplineFit, SplineFit
-    shared = ["source", "camera", "detection", "region", "model", "fit", "output", "finish"]
+    from smappy.plugins.fit_4pi import FourPiFit
+    shared = ["source", "camera", "channels", "detection", "region", "model", "fit", "output",
+              "finish"]
     assert list(GaussianFit.specs()) == shared
     assert list(SplineFit.specs()) == shared
-    assert list(DualSplineFit.specs()) == shared[:5] + ["transform"] + shared[5:]
-    assert list(DualGaussianFit.specs()) == shared[:5] + ["transform"] + shared[5:]
+    assert list(DualSplineFit.specs()) == shared
+    assert list(DualGaussianFit.specs()) == shared
+    assert list(FourPiFit.specs()) == shared
+    assert list(FourPiFit.specs()["channels"].children)[0] == "layout"
+    assert list(FourPiFit.specs()["model"].children)[-1] == "registration"
     # the model is each fitter's own, and the two-channel ones share links
     assert [list(cls.specs()["model"].children) for cls in
             (DualSplineFit, DualGaussianFit)] == [
-        ["calibration", "link_xy", "link_z", "link_photons", "link_background",
-         "photon_ratio"],
+        ["calibration", "sample", "learn", "learn_registration", "link_xy", "link_z", "link_photons",
+         "link_background", "photon_ratio", "registration"],
         ["sigma", "link_xy", "link_photons", "link_background", "link_sigma",
-         "photon_ratio"]]
+         "photon_ratio", "registration"]]
 
 
 def test_fit_runs_without_a_gui_and_streams(stack, tmp_path):
@@ -313,3 +319,21 @@ def test_the_camera_part_is_folded_and_titled_by_what_it_resolves_to(stack):
     # no microscope recognises a simulated stack: the camera's numbers stand in the line
     assert section.title.startswith("no microscope recognised \u00b7 0.5 e-/ADU \u00b7 108")
     assert GaussianFit.specs()["output"].children["show_tags"].info.advanced
+
+
+def test_a_live_fit_with_the_focus_on_the_edge_is_told_before_run_that_it_fits_as_calibrated(monkeypatch):
+    from smappy.plugins import fit
+    plugin = fit.SplineFit()
+    settings = plugin.Settings()
+    settings.source.live = True
+    # the focus is asked only for a calibration with a pupil model: stand in for one
+    monkeypatch.setattr(fit.SplineFit, "_focus_form",
+                        lambda self, s, state: state.shown.__setitem__("model.focus", True))
+    assert settings.model.mode == "auto"
+    notice = plugin.describe(None, settings).notice
+    assert notice is not None and "fitted as calibrated" in notice.text
+    settings.source.live = False
+    assert plugin.describe(None, settings).notice is None or \
+        "live fit" not in plugin.describe(None, settings).notice.text
+    assert "choose another focus" in fit.live_focus_notice(True, "insitu").text
+    assert fit.live_focus_notice(True, "typed") is None

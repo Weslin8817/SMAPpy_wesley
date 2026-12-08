@@ -2,7 +2,7 @@
 title: Microscope manager
 summary: Keeps your microscopes -- which devices they have, what each state of a device is called, and what follows from it (the pixel from the 3D lens, the emission from the filter, the NA) -- so that every file is read with the optics it was taken with, without typing them.
 widget: smappy.gui.microscope_editor.MicroscopeManager
-covers: [smappy.microscope_db.Device.state, smappy.microscope_db.Follows.resolve, smappy.microscope_db.Microscope.resolve, smappy.microscope_db.Microscope.as_of, smappy.microscope_db.save_microscope, smappy.microscope_db.one_line, smappy.io.emu.draft, smappy.io.emu.update, smappy.io.tiff.with_microscope, smappy.calibrate.pupil.OpticsSettings.resolved, smappy.io.calibration.microscope_differences, smappy.gui.microscope_editor.MicroscopeManager, smappy.gui.microscope_view.FoundMicroscope]
+covers: [smappy.microscope_db.Device.state, smappy.microscope_db.Follows.resolve, smappy.microscope_db.Microscope.resolve, smappy.microscope_db.Microscope.as_of, smappy.microscope_db.save_microscope, smappy.microscope_db.one_line, smappy.io.emu.draft, smappy.io.emu.update, smappy.io.tiff.with_microscope, smappy.calibrate.pupil.OpticsSettings.resolved, smappy.io.calibration.microscope_differences, smappy.gui.microscope_editor.MicroscopeManager, smappy.gui.microscope_view.FoundMicroscope, smappy.gui.microscope_editor.draw_channels, smappy.gui.microscope_editor.draw_pupil, smappy.gui.microscope_editor.unnamed_filters, smappy.microscope_db.Microscope.arrangement, smappy.microscope_db.Microscope.split_layout, smappy.microscope_db.Microscope.pupil_for, smappy.microscope_db.keep_pupil]
 ---
 
 ## What it does
@@ -39,7 +39,7 @@ then read with its microscope's optics wherever it is opened:
   its data were taken otherwise: the 3D lens out where the beads had it in,
   another filter, another microscope.
 
-This window is where the entries are made.  Opened from *File > Microscope
+This window is where the entries are made.  Opened from *Plugins > Microscope
 manager...*, or from *Microscope manager...* in any *microscope* section.  A value typed where a file is opened (an NA in *PSF
 calibration*, a pixel size in the fitter) still wins over the entry, for that
 run.
@@ -67,8 +67,17 @@ its devices' properties and values and keeps every name and every value
 typed.  A dichroic put in by hand (the splitting 665LP) is in neither EMU nor
 the metadata, and is not a device here.
 
+**The channels on the chip.**  A microscope with a split camera sends each
+arm of the split to one side of the chip.  Which side, and which arm the
+optics mirror, is a fact about the microscope and its camera, so it is kept
+here, and the two-colour fitters and the dual bead calibration cut the chip
+as the entry says -- nothing guesses it from the data.  The *channels* tab
+draws the cut on the first frames of the file being checked, so a wrong side
+or split shows at once: each arm's light should fall inside its own box.
+
 **Versions.**  Saving a changed entry keeps the old one with the day it
 applied until, so files taken before a change are read as they were taken.
+The *versions* tab lists them.
 
 ## Controls
 
@@ -91,6 +100,15 @@ Tags that must all match.  Take a device that stays with the microscope -- a
 laser's or the focus lock's serial number -- not the camera, which moves
 between microscopes.
 
+### objective
+The objective's *name*, *NA*, *immersion* (oil, water, silicone; any other
+typed) and *n_immersion*, the immersion's refractive index -- what *PSF
+calibration* and in situ learning read.  No magnification: what a fit needs is the pixel on the
+sample, which is the camera's, measured, and differs with the 3D lens on some
+microscopes; the nominal magnification says little with relay optics behind
+the objective.  An entry from before this table had the NA and the index among
+the *parameters*, which are still read when the table leaves them empty.
+
 ### devices
 One row per device: its name; the Micro-Manager tags it is read from (an
 older name after `|`, for files from before a rename); *exact*, *nearest* or
@@ -99,7 +117,7 @@ number is no state at all; the states as `name: reading; ...`; the EMU button
 it came from.  When two states share one reading, the first listed wins.
 
 ### parameters
-One row per value: `NA`, `n_immersion`, `n_coverslip`, `coverslip_design_um`,
+One row per value: `n_coverslip`, `coverslip_design_um`,
 `wavelength_nm`, `pixel_nm` (`127 116`: x and y), `modality`,
 `astigmatism_nm`.  *follows* empty: the value.
 `n_coverslip` and `coverslip_design_um` are the objective's: the coverslip's
@@ -108,7 +126,7 @@ them the coverslip is taken to be the immersion (an oil objective, where
 neither matters) and 170 µm thick; a water or silicone objective needs
 `n_coverslip` (about 1.52 for glass) for *PSF calibration* to model the glass
 plate and to offer learning its tilt.  A microscope with several objectives
-lets them follow the device that holds the objective, as the NA does.
+lets them follow the device that holds the objective.
 `astigmatism_nm` is where *PSF calibration*'s in situ learning starts without a
 model: the vertical astigmatism (Noll 6) in nm of wavefront, read from a bead
 model of the microscope, per state of the 3D lens (`on: 62; off: 0`).  Its sign
@@ -117,18 +135,78 @@ the other.  *follows* a
 device: `state: value; ...`, or `from the name` for a filter.
 
 
-Under the tables, in grey, the objective's pupils kept with the entry, one
-per state of the 3D lens, each with the calibration it came from and its
-date.  They are not typed: *PSF calibration*'s *Add to microscope...* keeps
-one from a pupil model, and an edit of the rest of the entry carries them
-through.  In situ learning starts from the one for its movie's lens state.
+### filters
+A filter whose name does not say what it passes: a long pass (*665LP*), an
+empty slot (*Empty*) behind the splitting dichroic.  Type the wavelength a PSF
+should be drawn at, or the band it lets through (*band from*, *band to*; the
+centre is taken).  A filter named as its band, *676/37*, needs no row.  The
+grey line under the table names the states of the filter devices that give no
+wavelength either way: a PSF calibration in one of them would refuse.
+
 ### channels
 The arms of a split, the transmitted one first -- it is the one used alone,
 when the splitting dichroic is out.  Each names the device that holds its
-filter and the half of the chip it lands on: `left`, `right`, `upper`,
+filter and the side of the chip it lands on: `left`, `right`, `upper`,
 `lower`, for this camera: a camera mounted turned puts the arm on another
-side, which is why a new camera is a new setup.  Find it from a dual-colour
-acquisition of two far-red dyes: the transmitted half is the brighter.
+side, which is why a new camera is a new setup.  Find it from a ratiometric
+acquisition of two far-red dyes (a 665LP splitting them): the transmitted side
+is the brighter.  *mirror* is the axis the optics flip an arm along against the
+other -- `x` for a right-left split with one more mirror in one arm, as on the
+lab's microscopes; empty for none.  *region* is the arm's rectangle on the
+chip, `x y width height` in pixels (per camera as `iXon 1: 228 0 284 512;
+...`), where it lies exactly: the four phase images of a 4Pi, or a two-arm
+split that does not meet in the middle of the frame.  It is the one place the
+split's position is written: with regions the fitters cut there, without them
+the frame as it was acquired is halved -- which is how the lab centres its
+camera ROI on the split.  An arm's side then follows from its region, and a
+side that contradicts it is refused.
+
+Below the arms, the split drawn on the chip: each arm's box where the fitters
+cut it, the main one solid and red, on the brightest of the first 50 frames of
+the file being checked.  Arms with regions are drawn without a file.  Move a
+region until its box sits on the light.
+
+### main channel
+The arm the other is registered onto, and whose PSF is a dual calibration's
+main.  Empty: the first arm.
+
+### layout
+The split's axis, *right-left* or *up-down*, while the arms have neither sides
+nor regions -- a microscope whose optics are known but whose arms have not
+been told apart.  The left or upper side is then taken as the main one.  It is
+greyed once an arm has a side or a region: the arms say it then.  A mirror is
+the arm's (*mirror*), not the layout's.
+
+### PSF
+The objective's pupils kept with the entry, one per state of the 3D lens and
+colour (green, red, far red: not per filter), each with the camera it was
+learnt with, the calibration it came from and its day, and the chosen one
+drawn: its phase over the pupil in nm of wavefront, its three largest
+Zernike modes and γ, the apodisation (a minimal pupil) or the number of
+magnitude modes in the title.  They are not typed: *PSF calibration*'s *Add
+to microscope...* keeps one from a pupil model, and M2 and M5 come with one
+each, learnt from their beads.
+
+A pupil is read for every file of its camera, whatever its day -- it is the
+objective's -- but not for another camera's: a camera mounted turned sees the
+astigmatism the other way.  In situ learning starts from the one for its
+movie's lens state, and Spline 3D and *Simulate* can fit and draw with it
+where there is no bead calibration.
+
+### Remove pupil
+Drops the chosen pupil, for a model that turned out wrong.  It is gone once
+the entry is saved, for older files too.
+
+### versions
+The entry's older setups, newest last: each the day it applied until and
+what it said otherwise (the sections and names that differed).  A day can be
+corrected in place, when a change of the microscope turns out to have been
+made on another day than the one saved: files between the two days are read
+with the wrong setup until it is.
+
+### Remove version
+Forgets the chosen version: the files of its days are then read as the next
+newer setup says.
 
 ### camera
 The camera the microscope is set up with, from the camera database.  The pixel

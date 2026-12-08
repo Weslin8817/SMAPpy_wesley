@@ -122,6 +122,20 @@ def load_spline_calibration(path) -> SplineCalibration:
         raise ValueError(f"{path.name}: no 'SXY' or 'cspline' found; not a 3D "
                          "calibration file")
 
+    par = {}
+    if params is not None:
+        params = _as_struct(params)
+        for name in getattr(params, "_fieldnames", []):
+            par[name] = getattr(params, name)
+    return smap_spline(cspline, psf, em_on, par, path)
+
+
+def smap_spline(cspline, psf, em_on, par: dict, path) -> SplineCalibration:
+    """One spline of a SMAP ``_3dcal.mat``, in the camera's orientation: ``cspline`` an ``SXY``
+    entry's (or the flat layout's), ``psf`` its averaged bead stack, ``em_on`` its ``EMon``, ``par``
+    the calibrator's parameters.  `load_spline_calibration` reads the first entry with it, and
+    `calibrate.smap_dual` both entries of a two-channel calibration."""
+    path = Path(path)
     coeff = _as_struct(cspline.coeff)
     if isinstance(coeff, np.ndarray) and coeff.dtype == object:
         coeff = coeff.flat[0]  # cell array: single channel -> first cell
@@ -138,12 +152,6 @@ def load_spline_calibration(path) -> SplineCalibration:
             psf = np.ascontiguousarray(psf.transpose(2, 0, 1))  # -> (nz, ny, nx)
         else:
             psf = None
-
-    par = {}
-    if params is not None:
-        params = _as_struct(params)
-        for name in getattr(params, "_fieldnames", []):
-            par[name] = getattr(params, name)
 
     flipped = _smap_flipped(_to_scalar(par.get("emmirror")), em_on, path)
     pixelsize = par.get("pixelsize")
@@ -204,7 +212,8 @@ def _smap_flipped(emmirror, em_on, path) -> bool:
 _REFLECT = np.array([[(-1) ** q * comb(p, q) for p in range(4)] for q in range(4)])
 
 
-def _unmirror_x(cal: SplineCalibration) -> SplineCalibration:
+def _unmirror_x(cal: SplineCalibration,
+                note: str = "x-flipped on load: SMAP built this spline from x-mirrored beads") -> SplineCalibration:
     """The same calibration in the camera's orientation: S'(u) = S(nx - u).
 
     The fitter samples ROI pixel j of an emitter at x at u = j - x + c + off
@@ -240,8 +249,7 @@ def _unmirror_x(cal: SplineCalibration) -> SplineCalibration:
         cal, coeff=np.ascontiguousarray(c.reshape(64, nz, ny, -1), np.float32),
         psf=None if psf is None else np.ascontiguousarray(psf),
         x0=None if cal.x0 is None else nx - cal.x0,
-        parameters={**cal.parameters, "smappy_conversion":
-                    "x-flipped on load: SMAP built this spline from x-mirrored beads"})
+        parameters={**cal.parameters, "smappy_conversion": note})
 
 
 def _maybe_float(v):
@@ -337,6 +345,30 @@ def warn_on_microscope_mismatch(cal, data_scope: Optional[dict]) -> None:
                       + ".  Use beads taken as the data were.", stacklevel=2)
 
 
+def matched_to_em(cal: SplineCalibration, data_em_on: Optional[bool]) -> SplineCalibration:
+    """``cal`` in the orientation of data taken with EM gain ``data_em_on``: mirrored in x when its beads
+    were taken the other way, as the DECODE fitter flips its frames (`fit_decode._mirrored`).
+
+    An EM register reads the chip out mirrored, so beads taken with the conventional amplifier and data
+    with EM gain (the DECODE example package's) are mirrors of each other.  The spline is reflected
+    exactly (`_unmirror_x`), not fitted again, and says so with a warning the fit shows.  Unknown on
+    either side, nothing is changed.  A field-dependent calibration is only warned about: mirroring its
+    grid of splines needs the chip's width, which a calibration does not know."""
+    if cal.em_on is None or data_em_on is None or bool(cal.em_on) == bool(data_em_on):
+        return cal
+    if getattr(cal, "field_splines", None) is not None:
+        warn_on_em_mismatch(cal, data_em_on)
+        return cal
+    out = _unmirror_x(cal, f"x-flipped for the fit: beads with EM gain {'on' if cal.em_on else 'off'}, "
+                           f"data with it {'on' if data_em_on else 'off'}")
+    out.em_on = bool(data_em_on)
+    warnings.warn(
+        f"EM gain mismatch: the calibration's beads were taken with EM gain {'on' if cal.em_on else 'off'}, "
+        f"the data with it {'on' if data_em_on else 'off'}; the PSF is mirrored in x to match the data",
+        stacklevel=2)
+    return out
+
+
 def warn_on_em_mismatch(cal: SplineCalibration, data_em_on: Optional[bool]) -> None:
     """Warn if bead calibration and data were taken with different EM settings."""
     if cal.em_on is None or data_em_on is None:
@@ -357,8 +389,11 @@ def _validate_native_calibration(cal):
         raise ValueError('invalid spline coefficient array: expected finite (64,nz,ny,nx)')
     if not np.isfinite(cal.dz) or cal.dz <= 0:
         raise ValueError('calibration dz must be positive and finite')
-    if not np.isfinite(cal.z0) or not 0 <= cal.z0 <= c.shape[1]:
-        raise ValueError('calibration z0 is outside the spline grid')
+    # z0 may lie outside the grid: a spline drawn for a focus deep in the sample (`calibrate.depth`) has z0 at
+    # the coverslip, its planes about the plane in focus far above it, and fits as well (emitter = -(i - z0) dz);
+    # refusing it ended an in situ run that could not keep its model (M2 sun1, focus ~1 um)
+    if not np.isfinite(cal.z0):
+        raise ValueError('calibration z0 must be finite')
     if cal.psf is not None:
         if cal.psf.shape != tuple(n+1 for n in c.shape[1:]) or not np.isfinite(cal.psf).all():
             raise ValueError('native PSF must contain the finite spline knots, shape (nz+1,ny+1,nx+1)')
@@ -370,50 +405,17 @@ def save_spline_calibration(path, cal, diagnostics=None, overwrite=False):
     Arrays stay in fitter order. JSON records carry settings and acquisition
     provenance without Python pickles or MATLAB-specific structures.
     """
-    import json
     import os
     import tempfile
     import h5py
     path = Path(path)
-    if cal.psf is not None and cal.psf.shape != tuple(n + 1 for n in cal.coeff.shape[1:]):
-        # a SMAP file's PSF is its averaged bead stack, not this spline's
-        # knots, and the format holds only the knots
-        cal = replace(cal, psf=None)
-    _validate_native_calibration(cal)
     if path.exists() and not overwrite:
         raise FileExistsError(path)
     fd, tmp = tempfile.mkstemp(prefix='.'+path.name, suffix='.tmp', dir=path.parent)
     os.close(fd)
     try:
         with h5py.File(tmp, 'w') as f:
-            f.attrs.update(format='smappy-spline-calibration', version=1,
-                           coefficient_order='64,z,y,x;16*pz+4*py+px',
-                           lateral_unit='pixel', axial_unit='nm',
-                           dz=cal.dz, z0=cal.z0)
-            if cal.x0 is not None:
-                f.attrs['x0'] = cal.x0
-            if cal.em_on is not None:
-                f.attrs['em_on'] = bool(cal.em_on)
-            f.create_dataset('coeff', data=cal.coeff, compression='gzip')
-            if cal.psf is not None:
-                f.create_dataset('psf', data=cal.psf, compression='gzip')
-            f.create_dataset('parameters_json',
-                             data=json.dumps(cal.parameters, default=_jsonable))
-            fs = getattr(cal, 'field_splines', None)
-            if fs is not None:
-                # optional, so the version stays: a reader that does not know it fits with ``coeff``,
-                # the grid's centre, as with any calibration of one spline
-                g = f.create_group('field')
-                g.create_dataset('coeff', data=fs.coeff, compression='gzip')
-                g.create_dataset('xs', data=fs.xs)
-                g.create_dataset('ys', data=fs.ys)
-            g = f.create_group('diagnostics')
-            for key, value in (diagnostics or {}).items():
-                if key.endswith('_json'):
-                    g.create_dataset(key, data=json.dumps(value))
-                else:
-                    a = np.asarray(value)
-                    g.create_dataset(key, data=a, compression='gzip' if a.ndim else None)
+            write_native(f, cal, diagnostics or {})
         if overwrite:
             os.replace(tmp, path)
         else:
@@ -421,6 +423,123 @@ def save_spline_calibration(path, cal, diagnostics=None, overwrite=False):
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
+
+
+#: how close the knots' spline must come to the stored coefficients, of their largest, for the knots to stand
+#: for them (`knots_rebuild`): float32 rounding -- coefficients computed from float64 knots and the float32 knots
+#: stored -- leaves 1e-6 of it on dual calibrations (`calibrate.dual`) and 1e-12 on in situ ones; anything
+#: fitted otherwise (SMAP's, a smoothed spline) differs by percent
+KNOTS_TOLERANCE = 1e-5
+
+
+def knots_rebuild(coeff, psf) -> bool:
+    """Whether ``coeff`` is what `calibrate.core.spline_coefficients` makes of the knots ``psf``, within
+    float32 rounding (`KNOTS_TOLERANCE`): then the knots alone are the spline, 1/64 of its size (a
+    localization file's copy, `io.embedded`).  Checked, never assumed."""
+    if psf is None or psf.shape != tuple(n + 1 for n in coeff.shape[1:]):
+        return False
+    from ..calibrate.core import spline_coefficients
+    try:
+        rebuilt = spline_coefficients(psf)
+    except ValueError:
+        return False
+    scale = float(np.abs(coeff).max())
+    return bool(np.abs(rebuilt - coeff).max() <= KNOTS_TOLERANCE * scale) if scale > 0 else not rebuilt.any()
+
+
+def spline_knots(coeff) -> np.ndarray:
+    """The knots ``(nz+1, ny+1, nx+1)`` of the spline with coefficients ``coeff`` ``(64, nz, ny, nx)``: its
+    values on the grid -- each cell's constant term, and on the far faces the last cell at its far end, the sum
+    of its coefficients along that axis -- one axis at a time.  `calibrate.core.spline_coefficients` of them
+    gives ``coeff`` back where it was made that way."""
+    nz, ny, nx = coeff.shape[1:]
+    c = np.asarray(coeff, np.float64).reshape(4, 4, 4, nz, ny, nx)          # [pz, py, px, z, y, x]
+    along_x = np.concatenate([c[:, :, 0], c[:, :, :, :, :, -1:].sum(axis=2)], axis=-1)
+    along_y = np.concatenate([along_x[:, 0], along_x[:, :, :, -1:, :].sum(axis=1)], axis=-2)
+    knots = np.concatenate([along_y[0], along_y[:, -1:].sum(axis=0)], axis=0)
+    return knots.astype(np.float32)
+
+
+def field_splines_of(group):
+    """A calibration group's field-dependent node splines (`write_field_splines`), or None: stored as
+    coefficients, or as each node's knots (a localization file's copy, `io.embedded`) and splined again."""
+    if 'field' not in group:
+        return None
+    from ..field_splines import FieldSplines
+    g = group['field']
+    if 'coeff' in g:
+        coeff = g['coeff'][...]
+    else:
+        from ..calibrate.core import spline_coefficients
+        coeff = np.stack([spline_coefficients(k) for k in g['knots'][...]])
+    return FieldSplines(coeff, g['xs'][...], g['ys'][...])
+
+
+def write_native(group, cal, diagnostics=None, knots_only=False):
+    """``cal`` into the open HDF5 ``group`` (a file's root, or a localization file's calibration group,
+    `io.embedded`) in the native layout.  ``knots_only``: the coefficients left out where the knots rebuild
+    them exactly (`knots_rebuild`), which `read_native` then does."""
+    import json
+    if cal.psf is not None and cal.psf.shape != tuple(n + 1 for n in cal.coeff.shape[1:]):
+        # a SMAP file's PSF is its averaged bead stack, not this spline's
+        # knots, and the format holds only the knots
+        cal = replace(cal, psf=None)
+    _validate_native_calibration(cal)
+    group.attrs.update(format='smappy-spline-calibration', version=1,
+                       coefficient_order='64,z,y,x;16*pz+4*py+px',
+                       lateral_unit='pixel', axial_unit='nm',
+                       dz=cal.dz, z0=cal.z0)
+    if cal.x0 is not None:
+        group.attrs['x0'] = cal.x0
+    if cal.em_on is not None:
+        group.attrs['em_on'] = bool(cal.em_on)
+    if knots_only and knots_rebuild(cal.coeff, cal.psf):
+        group.attrs['coeff_from'] = 'psf'
+    else:
+        group.create_dataset('coeff', data=cal.coeff, compression='gzip')
+    if cal.psf is not None:
+        group.create_dataset('psf', data=cal.psf, compression='gzip')
+    group.create_dataset('parameters_json',
+                         data=json.dumps(cal.parameters, default=_jsonable))
+    fs = getattr(cal, 'field_splines', None)
+    if fs is not None:
+        # optional, so the version stays: a reader that does not know it fits with ``coeff``,
+        # the grid's centre, as with any calibration of one spline
+        write_field_splines(group, fs)
+    if diagnostics is not None:      # a file always has the group, empty or not
+        g = group.create_group('diagnostics')
+        for key, value in diagnostics.items():
+            if key.endswith('_json'):
+                g.create_dataset(key, data=json.dumps(value))
+            else:
+                a = np.asarray(value)
+                g.create_dataset(key, data=a, compression='gzip' if a.ndim else None)
+
+
+def coefficients_of(group) -> np.ndarray:
+    """A native spline's coefficients from ``group``: stored, or rebuilt from its knots (`write_native`)."""
+    if 'coeff' in group:
+        return np.ascontiguousarray(group['coeff'][...], dtype=np.float32)
+    if group.attrs.get('coeff_from') == 'psf' and 'psf' in group:
+        from ..calibrate.core import spline_coefficients
+        return spline_coefficients(group['psf'][...])
+    raise ValueError('calibration has neither coefficients nor the knots they are made from')
+
+
+def write_field_splines(group, fs) -> None:
+    """A field-dependent calibration's node splines ``fs`` into ``group``'s ``field`` (a single calibration's
+    file, and each channel of a dual one, `calibrate.dual`)."""
+    g = group.create_group('field')
+    # half precision on disk, read back as float32: fits move by at most 0.06 nm in z and xy
+    # (noise-free spots over Zenodo's field, docs/uipsf/field-dependence.md §12), and a 13 × 13
+    # grid's file halves.  Only for coefficients of a normalised PSF, whose largest is ~0.01-1:
+    # far from float16's range at either end
+    big = float(np.abs(fs.coeff).max()) if fs.coeff.size else 0.0
+    half = 1e-3 < big < 1e3
+    g.create_dataset('coeff', data=fs.coeff.astype(np.float16) if half else fs.coeff,
+                     compression='gzip')
+    g.create_dataset('xs', data=fs.xs)
+    g.create_dataset('ys', data=fs.ys)
 
 
 def _jsonable(value):
@@ -435,28 +554,46 @@ def _jsonable(value):
 
 
 def _load_native_calibration(path):
-    import json
     import h5py
     with h5py.File(path, 'r') as f:
-        if f.attrs.get('format') == 'smappy-dual-color-calibration':
-            raise ValueError('Dual-color calibration: use load_dual_color_calibration() and select .main or .secondary')
-        if f.attrs.get('format') != 'smappy-spline-calibration' or f.attrs.get('version') != 1:
-            raise ValueError(f'{path}: unsupported HDF5 calibration format/version')
-        if f.attrs.get('coefficient_order') != '64,z,y,x;16*pz+4*py+px':
-            raise ValueError('unsupported calibration coefficient convention')
-        if f.attrs.get('lateral_unit') != 'pixel' or f.attrs.get('axial_unit') != 'nm':
-            raise ValueError('unsupported calibration coordinate units')
-        cal = SplineCalibration(
-            coeff=np.ascontiguousarray(f['coeff'][...], dtype=np.float32),
-            dz=float(f.attrs['dz']), z0=float(f.attrs['z0']),
-            x0=f.attrs.get('x0'), psf=f['psf'][...] if 'psf' in f else None,
-            source=Path(path),
-            em_on=bool(f.attrs['em_on']) if 'em_on' in f.attrs else None,
-            parameters=json.loads(f['parameters_json'][()]))
-        if 'field' in f:
-            from ..field_splines import FieldSplines
-            cal.field_splines = FieldSplines(f['field/coeff'][...], f['field/xs'][...], f['field/ys'][...])
-        # written by versions that kept a mirrored spline as it was
-        mirrored = bool(f.attrs.get('em_mirror', False))
+        if f.attrs.get('format') == 'smappy-localizations':
+            from .embedded import calibration_group
+            f = calibration_group(f, path)
+        return read_native(f, Path(path))
+
+
+def read_native(f, source):
+    """A native spline calibration from the open HDF5 group ``f`` (a file's root, or a localization file's
+    copy, `io.embedded`); ``source`` is the file it is in."""
+    import json
+    if f.attrs.get('format') == 'smappy-dual-color-calibration':
+        raise ValueError('Dual-color calibration: use load_dual_color_calibration() and select .main or .secondary')
+    if f.attrs.get('format') != 'smappy-spline-calibration' or f.attrs.get('version') != 1:
+        raise ValueError(f'{source}: unsupported HDF5 calibration format/version')
+    if f.attrs.get('coefficient_order') != '64,z,y,x;16*pz+4*py+px':
+        raise ValueError('unsupported calibration coefficient convention')
+    if f.attrs.get('lateral_unit') != 'pixel' or f.attrs.get('axial_unit') != 'nm':
+        raise ValueError('unsupported calibration coordinate units')
+    cal = SplineCalibration(
+        coeff=coefficients_of(f),
+        dz=float(f.attrs['dz']), z0=float(f.attrs['z0']),
+        x0=f.attrs.get('x0'), psf=f['psf'][...] if 'psf' in f else None,
+        source=Path(source),
+        em_on=bool(f.attrs['em_on']) if 'em_on' in f.attrs else None,
+        parameters=json.loads(f['parameters_json'][()]))
+    cal.field_splines = field_splines_of(f)
+    # written by versions that kept a mirrored spline as it was
+    mirrored = bool(f.attrs.get('em_mirror', False))
     _validate_native_calibration(cal)
     return _unmirror_x(cal) if mirrored else cal
+
+
+def light_at_focus(calibration) -> float:
+    """A spline's PSF summed over its pixels at focus (its z0), the mean of the planes 2 either side: what
+    one fitted photon of a channel is where its PSF carries the beads' split (`psf.signal_integral`).
+    Here, not in `psf`, so that the training on a host without SMAPpy's compiled fitter can take it
+    (`netfit.fit_two.biplane_total`)."""
+    psf = np.asarray(calibration.psf, float)
+    z = min(max(round(float(calibration.z0)), 0), psf.shape[0] - 1)     # z0 may lie outside (a deep focus)
+    value = float(psf[max(z - 2, 0):z + 3].sum(axis=(1, 2)).mean())
+    return value if np.isfinite(value) and value > 0 else 1.0

@@ -1,6 +1,6 @@
 ---
-version: "6"
-covers: [smappy.io.formats.reader_for, smappy.io.formats._is_smappy, smappy.io.formats._has_saveloc, smappy.session.read_localizations, smappy.io.formats._load_smappy, smappy.io.hdf5.load_localizations, smappy.io.formats._load_sml, smappy.io.formats.sml_sites_project, smappy.io.formats._sml_shape, smappy.io.mcos.Store, smappy.io.formats._load_minflux, smappy.io.minflux.records, smappy.io.minflux.from_json, smappy.io.minflux.table, smappy.io.minflux._fields, smappy.io.minflux._cfr_iteration, smappy.io.minflux._joined, smappy.io.minflux.crlb_xy, smappy.io.minflux.crlb_z, smappy.io.minflux.photon_split, smappy.io.minflux.pattern_sizes, smappy.io.minflux._bound, smappy.io.minflux.sequence, smappy.io.msr.contents, smappy.io.msr.load, smappy.io.msr.read_files, smappy.io.msr.read_measurement, smappy.io.msr.select, smappy.io.msr.merge, smappy.io.msr.bead_table, smappy.io.msr.mbm_key, smappy.io.msr.mbm_partner, smappy.io.msr.image, smappy.io.obf.stacks, smappy.io.obf.read_stack, smappy.io.zarr_lite.archive_files, smappy.io.zarr_lite.read_array, smappy.io.blosc.decode, smappy.io.blosc.lz4_block, smappy.session._saved_files, smappy.group.by_trace, smappy.io.formats._load_csv, smappy.io.formats.guess_csv_mapping, smappy.io.formats.csv_columns, smappy.io.formats.column_name, smappy.io.conversions.conversion_for, smappy.io.picasso.load, smappy.io.picasso.read_info, smappy.io.decode.load]
+version: "9"
+covers: [smappy.io.formats.load, smappy.io.formats.wanted_columns, smappy.io.formats.catalog, smappy.io.formats.estimate_bytes, smappy.io.column_types.narrow, smappy.io.column_types.is_time, smappy.io.column_types.offset_heavy, smappy.plugins.file.columns_of, smappy.io.formats.reader_for, smappy.io.formats._is_smappy, smappy.io.formats._has_saveloc, smappy.session.read_localizations, smappy.io.formats._load_smappy, smappy.io.hdf5.load_localizations, smappy.io.formats._load_sml, smappy.io.formats._sml_entries_h5, smappy.io.formats._sml_file, smappy.io.formats._in_files, smappy.io.formats.sml_sites_project, smappy.io.formats._sml_shape, smappy.io.mcos.Store, smappy.io.formats._load_minflux, smappy.io.minflux.records, smappy.io.minflux.from_json, smappy.io.minflux.table, smappy.io.minflux._fields, smappy.io.minflux._cfr_iteration, smappy.io.minflux._joined, smappy.io.minflux.crlb_xy, smappy.io.minflux.crlb_z, smappy.io.minflux.photon_split, smappy.io.minflux.pattern_sizes, smappy.io.minflux.iteration_patterns, smappy.io.minflux.leading_index, smappy.io.minflux._unnested, smappy.io.minflux.sequences, smappy.io.minflux.wavelength_nm, smappy.io.minflux.excitation_nm, smappy.io.minflux._bound, smappy.io.minflux.sequence, smappy.io.minflux.is_tracking, smappy.io.msr.contents, smappy.io.msr.load, smappy.io.msr.read_files, smappy.io.msr.read_measurement, smappy.io.msr.select, smappy.io.msr.merge, smappy.io.msr.bead_table, smappy.io.msr.mbm_key, smappy.io.msr.mbm_partner, smappy.io.msr.image, smappy.io.obf.stacks, smappy.io.obf.read_stack, smappy.io.zarr_lite.archive_files, smappy.io.zarr_lite.read_array, smappy.io.blosc.decode, smappy.io.blosc.lz4_block, smappy.session._saved_files, smappy.group.by_trace, smappy.io.formats._load_csv, smappy.io.formats.guess_csv_mapping, smappy.io.formats.csv_columns, smappy.io.formats.column_name, smappy.io.conversions.conversion_for, smappy.io.picasso.load, smappy.io.picasso.unwritten, smappy.io.picasso.read_info, smappy.io.decode.load, smappy.io.decode._per_channel]
 ---
 
 ## What it does
@@ -23,7 +23,11 @@ is inside.  It is what File > Open does.  The formats:
   setting.  File > Open lists what is in it and asks which to open; each
   measurement becomes a file of its own (or all of them one, with
   *merge into one file*), and its images are read, in the same
-  coordinates as the localizations, for an image layer to show;
+  coordinates as the localizations, for an image layer to show.  A
+  measurement that ran a tracking sequence -- its name holds *Trk* or
+  *track*, as Abberior's `TDs_Trk_2D_...` does -- opens drawn as its tracks
+  (the Render tab's *tracks*, ungrouped, each track its colour); an imaging
+  sequence opens as a picture;
 * **Picasso** -- `.hdf5`, `.h5` written by Picasso
   ([Schnitzbauer et al. 2017](https://doi.org/10.1038/nprot.2017.024)),
   told from this program's own HDF5 by what is inside;
@@ -37,9 +41,14 @@ is inside.  It is what File > Open does.  The formats:
   SMAP's names are recognised without being told -- or taken from a saved
   *conversion*.
 
-Every reader keeps every column of the file: the ones this program has a
-name for get that name, and the rest keep their own, so whatever the other
-program wrote can still be filtered on, coloured by or exported again.
+Every reader keeps the columns of the file as attributes: the ones this
+program has a name for get that name, and the rest keep their own, so
+whatever the other program wrote can still be filtered on, coloured by or
+exported again.  Only the columns a format writes and nothing here reads
+are left out, by *columns* on *standard* (under *more*): for a SMAP file, the
+pixel copies of positions in nm.  *all* reads those too, and *only those
+listed* reads the columns named in *read only*, for a file too large for
+the memory.
 
 A file whose name does not say what it is -- a SMAP file not called
 `_sml.mat` -- is read by choosing its *format* by hand (under *more*).
@@ -151,32 +160,55 @@ every `.csv`, `.txt` or `.tsv` for a table of localizations.  With a
 
 **What opening costs.**  Every reader holds the whole table in memory:
 $N \sum_c b_c$ bytes for $N$ localizations, $b_c$ the bytes per value of
-column $c$ -- 4 for most columns, 8 for `frame` -- so some 60 bytes per
-localization for a fitted 3D table, plus the merged blinks.  Reading is done
+attribute $c$ -- 4 for most attributes, 8 for `frame` -- so some 60 bytes per
+localization for a fitted 3D table, plus the merged blinks.
+
+**Single precision, with three exceptions.**  A decimal attribute is kept
+in single precision (32 bits, about seven significant digits): half the
+memory of double precision, and fine enough for any measured quantity -- a
+position of 1 mm is resolved to 0.06 nm.  What it cannot hold is an
+attribute whose values are large and whose small differences matter.  So:
+
+* **time** stays in double precision: every attribute with *time* in its
+  name (`time_s`, `on_time_s`), and MINFLUX's `tim` and `timestamp`.  In
+  single precision an hour would be resolved only to 0.24 ms.
+* **an offset** stays in double precision too: an attribute whose median
+  size is more than 1000 times the range of its values (1st to 99th
+  percentile) -- a clock counting from 1970, stage coordinates -- would
+  lose its differences.  This is measured on each attribute as it is read.
+* **integers** stay integers: `frame`, `channel` and the ids (`*_id`,
+  `tid`) that a format stores as decimals, as MATLAB does, become integers
+  when every value is a whole number.  Other whole-numbered attributes
+  (photons of a simulation) stay decimal.
+
+Each attribute is converted as it is read, before the next one is, so a
+file is never in memory in double precision as a whole: a 57 M
+localization SMAP file had needed twice its table's memory while opening.
+A file of this program's own is read exactly as it was saved.  Reading is done
 off the window's thread, so the window stays usable and says what it is
 doing.  Merging the blinks -- a few seconds for a few million
 localizations, some 25 s for 57 million -- follows in the background, after
 the file has opened.
 
-**smappy HDF5.**  The columns are read from `/locs`, one dataset each, with
+**smappy HDF5.**  The attributes are read from `/locs`, one dataset each, with
 the types they were saved with, and the file's metadata comes back with
 them: the **history** (the session's log continues from the file's own; an
 entry this version does not understand is dropped, and at most the last 500
-are kept), the **derived columns' recipes** (a column made with
+are kept), the **derived attributes' recipes** (an attribute made with
 [Math Parser](plugin:Analysis/Process/Math Parser) is still recomputed or
 reduced by its rule when blinks are merged), the **kept bounds**, which open
 on every layer, the drawn **ROI** and the ROI manager's project, the camera,
 the fit settings, and what a tool kept with the file -- a drift curve, say
 (`/results/saved`) -- so its figure can be shown again.  A table is opened
 as it was saved: a fit writes nanometres and the pixel size, and a file from
-an earlier version that also has camera-pixel columns (`x_pix`, ...) keeps
+an earlier version that also has camera-pixel attributes (`x_pix`, ...) keeps
 them.  The session that may be saved with the file (`/gui`: tabs, layers,
-views, windows) is left alone: File > Open and restore puts it back on
-request, File > Workspace > From data file the tabs alone.
+views, windows) is left alone: File > Restore saved session puts it back on
+request, View > Workspace > From data file the tabs alone.
 An HDF5 file from Picasso or DECODE is read by its own reader, below.
 
-**SMAP.**  SMAP keeps its table in `saveloc.loc`, one field per column.
-Each becomes a column, renamed to this program's name where there is one
+**SMAP.**  SMAP keeps its table in `saveloc.loc`, one field per attribute.
+Each becomes an attribute, renamed to this program's name where there is one
 (`SML_COLUMNS`) and kept under its own name where there is not:
 
 | SMAP | here | | SMAP | here |
@@ -188,24 +220,36 @@ Each becomes a column, renamed to this program's name where there is one
 | `PSFxnm`, `PSFynm` | `sigma_nm`, `sigma_y_nm` | | `photerr` | `photons_err` |
 | `xpix`, `ypix` | `x_pix`, `y_pix` | | `PSFxpix` | `sigma_pix` |
 
-`filenumber` is left behind (it is given again when the file is added), and
-so are the columns nothing here reads (`xnmf`, `ynmf`, `xpixf`, `ypixf`,
-`xpixerr`, `ypixerr`, `PSFypix`).  SMAP's `numberInGroup` comes across under
+Left behind with *columns* on *standard* are the attributes nothing here
+reads: `xnmf`, `ynmf`, `xpixf` and `ypixf`, where the peak finder put a spot
+before it was fitted, and `xpixerr`, `ypixerr` and `PSFypix`, which are
+attributes in nm given again in pixels.  *all* reads them as well.  SMAP's `numberInGroup` comes across under
 its own name: it is not this program's `n_in_group`, which merging blinks
 writes.  MATLAB counts from 1, so
 $\mathrm{frame} = \mathrm{frame}_{\mathrm{SMAP}} - 1$, as a 64-bit integer;
-`channel` and `iterations` become 32-bit integers and every other column
-single precision.  The pixel size (`cam_pixelsize_um`) is read from the
-first file's `info`, and from a `-v7.3` file also the frame count, the
-conversion, the offset and the EM gain, kept in the metadata under `smap`.
-A `.mat` without `saveloc` is refused; one that held several SMAP files is
-read as one table.
+`channel` and `iterations` become 32-bit integers and every other attribute
+single precision, by the rules above.  Each file's `info` gives its pixel size
+(`cam_pixelsize_um`), frame count, conversion, offset, EM gain, chip region,
+exposure and frame time, kept in its metadata under `smap` and, as this
+program keeps a camera, under `camera`.  A `.mat` without `saveloc` is
+refused.
+
+SMAP saves every file it has open in one `_sml.mat`: the positions of an
+experiment loaded together, and the image of averaged sites, which SMAP adds
+as a file of its own.  Each opens as a file of its own, as the files of a
+session saved together do, holding the localizations SMAP's `filenumber`
+gives it.  It is named by the last part of the path SMAP loaded it from,
+and keeps its own camera and frame time.  The positions of an experiment
+share the camera's coordinates, so read as one table they would lie on top
+of each other.  A localization whose `filenumber` names none of the files is
+left out: SMAP shows it nowhere, and those found were all zeros, the
+leftovers of a SMAP step.
 
 The sites of SMAP's ROI manager come along as the
 [ROI manager](plugin:Panels/ROI manager)'s ROIs, from a `-v7.3` file (SMAP's
 default) -- a `-v7` one keeps them where they are not read.  Each site is
-an ROI at its position, numbered by its SMAP ID, with its *use* and its
-comment.  Its lines become the ROI's named lines: the orientation line
+an ROI on its own file, at its position, numbered by its SMAP ID, with its
+*use* and its comment.  Its lines become the ROI's named lines: the orientation line
 (`rotationpos`, the one the site image is turned along) is `direction`,
 and `line1` and `line2` keep their names.  The shape drawn by hand inside a
 site (`line3`) becomes the ROI's own outline: a polygon or a free-hand
@@ -231,6 +275,37 @@ start at zero; z is multiplied by the *z scale*.  There are no frames, so
 the localizations are sorted by their time (`tim`, kept as `time_s`) and
 `frame` is the rank in that order; the trace -- the localizations of one
 molecule while it was on -- is `tid`.
+
+**Every iteration.**  With *every iteration* ticked (under *Abberior MSR*,
+which also serves the exports, or in File > Open's dialog), every
+iteration of every attempt is read instead, valid or not: the scouting
+iteration that found a molecule or not, the catching iterations that
+closed in on it, the final ones, and the iterations that ended an attempt.
+That is what the sequence's quality is read from (*Sequence QC*).  A row
+says which iteration it was (`iteration`), whether it is a localization
+(`final`: a valid final iteration), whether it was valid (`vld`) and why it
+ended (`sta`); an attempt that failed has no position.  `trace_index` is
+the number of the localization a row is or leads to, so a filter
+`trace_index > 20` means the same as without it.  The localizations
+themselves are exactly those read without the tick.  The layers start with
+a filter `final` = 1, so the picture and every plugin see the
+localizations until the filter is changed, and merging a trace merges its
+localizations only (`group_use`).  A real 2D measurement had 7369 rows for
+3817 localizations; a scouting-heavy one can have ten times as many rows.
+An m2205 record is unnested into its iterations.
+
+**Threads.**  A measurement can run several sequences at once, one per
+*thread* -- two colours, each with its own laser and sequence -- and every
+row says which (`thi`).  Every thread's sequence is kept, and each row's
+precision is computed with its own thread's pattern size and laser.  Where
+the file names each thread's MINFLUX laser, a row's colour is `channel`:
+its laser's place among the lasers of the file's measurements, the longest
+wavelength first -- 0 the 640 nm laser and 1 the 560 nm one in a file with
+both.  The colour is the laser and not the thread, because the order of the
+threads is not fixed: in one pair of measurements looked at, the bead
+measurement ran 560 nm first and the tracking measurement 640 nm first.
+What each channel is -- its laser, threads and detectors -- is kept with
+the measurement.  A file whose threads name no laser has no `channel`.
 
 The final iteration's `efo`, `efc`, `ecc`, `fbg`, the iteration number
 (`iteration`), why the iteration ended (`sta`), the grid point, thread and
@@ -258,8 +333,8 @@ the Cramér-Rao lower bound: the best precision any estimator can reach with
 these photons), so `xy_err_nm` is that bound worked out from the photons,
 as a camera fitter's is.  It is not the scatter of the localizations, which
 the precision plugins measure.  MINFLUX probes a molecule with the zero of a
-doughnut placed at K points on a circle of diameter L (the pattern size,
-`patGeoFactor` × 360 nm in the sequence) and counts the photons there:
+doughnut placed at K points on a circle of diameter L (the pattern size)
+and counts the photons there:
 $N_s$ from the molecule and $N_b$ from background.  Near the zero the
 intensity grows as the square of the distance, and for a molecule at the
 centre of the pattern the bound per axis is
@@ -272,8 +347,13 @@ equation for out-of-focus background.  It does not depend on K -- a
 triangle, a square or a hexagon -- nor on an exposure at the centre, which
 adds no information there.  A molecule away from the centre is localized
 worse than this, and the records do not say where it was.  L is the
-sequence's last lateral iteration's: 101 nm for the common 2D sequence
-(`patGeoFactor` 0.28), where 25 photons without background give 7 nm.
+sequence's last lateral iteration's, `patGeoFactor` × 360 nm × λ / 642 nm:
+the pattern scales with the excitation wavelength λ, 642 nm being the
+reference (abberior's definition).  λ is the iteration's excitation laser,
+else the measurement's MINFLUX laser, else 642 nm when the file names none
+(an `.npy` or `.json` export).  For the common 2D sequence (`patGeoFactor`
+0.28) L is 101 nm at 642 nm and 88 nm at 561 nm; 25 photons without
+background give 7 nm at 642 nm.
 
 The background is Imspector's: `eco` is split into $N_s$ and $N_b$ in the
 ratio `fbg`/`efo`, its background rate over its photon rate.  This assumes
@@ -309,7 +389,7 @@ recorded, and Imspector's precision for each.  The measurements chosen are a fil
 file* they are one table, one after another in time: each one's `time_s`
 is moved by when it started after the first one did (to the second, from
 its date), its traces are numbered after the last one's so that every `tid`
-is one trace, and a `measurement` column says which it was.  **Images** --
+is one trace, and a `measurement` attribute says which it was.  **Images** --
 confocal and STED channels -- are read and kept in the session's list of
 images, placed in nanometres by the stack's own offset and pixel size, in
 the frame the localizations are in: no registration is needed to lay one on
@@ -326,7 +406,7 @@ corrected, `x_nc_nm` is not).  With *MBM beads as a file* the beads' tracks
 become a file of their own beside the measurement, on the same clock
 (`time_s`, moved with the measurement when merged), so that they can be
 drawn in a layer, measured like any tracks, and used to correct the drift
-again without a bead that went wrong.  The file has no column the
+again without a bead that went wrong.  The file has no attribute the
 localizations do not have: a bead's id is `tid`, its brightness `photons`,
 Imspector's precision for it `xy_err_nm`; z is scaled by *z scale* like the
 localizations'.  A bead keeps one id within its measurement and a new one
@@ -336,11 +416,16 @@ used it and how often it lost it are kept with the file.  The bead file
 knows which measurement it belongs to by the `.msr`'s path and the
 measurements' ids, which survive saving the session and opening it again.
 Some files keep the beads only from before the measurement starts; their
-bead file has just those few points.  Stacks Imspector writes in
+bead file has just those few points.  A two-colour measurement can measure
+its beads in both colours, a grid of beads per colour each corrected thread
+by thread: every bead is then in the bead file once per colour, an id each,
+named after its colour (`R0@638`, `R0@560`), with the colour as `channel`
+-- a bead seen in two colours is two tracks, apart by a bias of their own,
+which in the file looked at differed between beads by tens of nanometres.  Stacks Imspector writes in
 chunks, for very large acquisitions, are not read yet, and say so.
 
 **Picasso.**  Picasso keeps its table as one dataset of records, `/locs`,
-where this program keeps a column per dataset; that is how the two are told
+where this program keeps an attribute per dataset; that is how the two are told
 apart.  Positions, widths and precisions (`x`, `y`, `sx`, `sy`, `lpx`,
 `lpy`) are in camera pixels and become nanometres with the file's
 `Pixelsize`; `z` and `lpz` are in nanometres already:
@@ -352,14 +437,21 @@ apart.  Positions, widths and precisions (`x`, `y`, `sx`, `sy`, `lpx`,
 | `sx`, `sy` | `sigma_nm`, `sigma_y_nm` | | `group` | `pick_id` |
 
 `xy_err_nm` is worked out from `x_err_nm` and `y_err_nm`, and the pixel
-columns are kept beside the nanometre ones.  `group` is Picasso's *pick*,
+attributes are kept beside the nanometre ones.  `group` is Picasso's *pick*,
 read as `pick_id` so it is not taken for merged blinks (`group_id`); like
-any id column it can be measured per region.  Everything else
+any id attribute it can be measured per region.  Everything else
 (`photons`, `frame`, `net_gradient`, `ellipticity`, a linked table's `len`
 and `n`, ...) keeps its name; frames count from 0 in both programs.  The
 metadata is read from the `/metadata` dataset recent Picasso versions
-embed, or else from the `.yaml` file beside the `.hdf5`.  Without a pixel
-size there, the default one is assumed and the table says so.
+embed, or else from the `.yaml` file beside the `.hdf5`.  It is a list, an
+entry per step that made the file; the pixel size is taken from the last
+entry that gives one, as Picasso reads it.  Without a pixel size there, the
+default one is assumed and the table says so.  The list is kept with the
+table, and [Save localizations](plugin:File/Export/Localizations) writes it
+back into a Picasso file with this program's steps appended.  A file whose
+`/locs` declares its rows but was never written -- a converter that stopped
+before its data -- is refused with the number it declares, rather than read
+as that many localizations at frame 0 and (0, 0).
 
 **DECODE.**  DECODE writes `/data`: `xyz`, `phot`, `bg`, `frame_ix`,
 `prob`, `id`, and where it predicted them the uncertainties `xyz_sig`,
@@ -371,9 +463,15 @@ precision DECODE reports for each localization -- and the bounds are kept
 beside it as standard deviations (`x_crlb_nm`, ...; DECODE stores
 variances).  `phot` is `photons`, `bg` `background`, `frame_ix` `frame`
 (from 0 in both), and `prob`, the probability DECODE gives a detection, is
-kept under its name: it is the column to filter DECODE's localizations by.
+kept under its name: it is the attribute to filter DECODE's localizations by.
 A quantity DECODE did not predict is an empty dataset in the file and
-becomes no column.
+becomes no attribute.  DECODE-Plex, which fits two channels, writes `phot`,
+`bg`, their uncertainties and bounds and `prob_code` with a value per
+channel; each becomes an attribute per channel -- `photons_ch0` and
+`photons_ch1`, `photons_ch0_err`, `background_ch1`, `prob_code_ch0`, ... --
+as SMAPpy's own fit with a DECODE-Plex model names them, so *Assign colours*
+reads them.  `photons` is then the two channels' sum (its error theirs in
+quadrature) and `background` the first channel's.
 
 **csv.**  The first line is the header if any of its cells is not a
 number; otherwise the columns are called *column 1*, *column 2*, ...  Cells
@@ -383,7 +481,7 @@ something to this program are found by their header -- cleaned to lower
 case, the unit in square brackets taken off, spaces made underscores, and
 looked up (`CSV_NAMES`):
 
-| column | headers |
+| attribute | headers |
 | --- | --- |
 | `x_nm`, `y_nm`, `z_nm` | `x`, `y`, `z`; `xnm`, ...; `x_nm`, ... |
 | `frame` | `frame`, `t` |
@@ -396,7 +494,7 @@ looked up (`CSV_NAMES`):
 | `channel`, `logl_rel`, `id` | `channel`; `llrel`; `id` |
 
 -- and every other column keeps its header as its name, cleaned the same
-way (`chi2`, `cluster_id`).  When two headers mean the same column the
+way (`chi2`, `cluster_id`).  When two headers mean the same attribute the
 first wins; x and y must be found.  `frame`, `channel` and `id` are read as
 whole numbers, the rest as single precision, and a row whose x or y is
 missing is left out.
@@ -408,7 +506,7 @@ micrometres, millimetres (multiplied by $10^3$ or $10^6$) or camera pixels
 $x_{\mathrm{nm}} = x_{\mathrm{px}}\, p$; z is left in nanometres, as the
 programs that write pixels do).  Frames are made to count from 0: a file
 whose first frame is 1, as ThunderSTORM's and SMAP's are, has 1 taken off.
-Only the columns this program has a name for are converted; a column kept
+Only the attributes this program has a name for are converted; an attribute kept
 under its own name is read as it is.
 
 **Conversions.**  How one program's export is read -- which header is
@@ -422,6 +520,20 @@ dialog (*save as...*) goes to the configuration folder and is offered in
 *conversion* from then on.
 
 ## Parameters
+
+### columns
+*standard* is what File > Open reads too.  A file whose standard columns
+would not fit the memory is opened in the window with a dialog listing its
+columns (*Load*'s *columns*); in a chain or a batch, choose *only those
+listed* instead.  The format's own columns can be listed before reading for
+this program's HDF5 and SMAP's `-v7.3` files; for the others the columns are
+cut after reading, which frees the memory but does not lower what reading
+needed.
+
+### only
+Names as the table calls them (`photons`, `xy_err_nm`), not as the file
+does (`phot`).  `x_nm`, `y_nm` and `frame` are always read.  A name the file
+does not have is passed over.
 
 ### format
 Leave it on *auto*.  Choose a format for a file whose name does not say
@@ -440,6 +552,12 @@ each, say -- to analyse them as one, keeping `measurement` to tell them
 apart.  Leave it off to compare measurements, or when they were taken with
 different sequences.
 
+### msr.every_iteration
+Tick it to look at the sequence's quality -- how many attempts each
+iteration passed, why the rest failed, the photons and background per
+iteration -- with *Sequence QC*.  Leave it off otherwise: the table holds
+two to ten times the rows, most without a position.
+
 ### msr.z_scale
 The positions in z are those Imspector computed, which do not correct for
 the refractive index mismatch between the immersion oil and the sample: an
@@ -455,7 +573,7 @@ at the beads or correct the drift with them.
 
 ### csv.mapping
 Needed only when the headers are not recognised and no saved conversion
-fits.  Each pair is *header in the file* = *column in the table*; the
+fits.  Each pair is *header in the file* = *attribute in the table*; the
 headers not named are still read, under their own names.  Opening such a
 file from the File menu asks in a dialog instead, which can also save what
 was chosen as a conversion.
@@ -469,7 +587,7 @@ channel -- by a frame.
 ## Output
 
 The table, added to the session as a file of its own, or joined to the open
-ones with *add to the open files* (a `filenumber` column tells them apart).
+ones with *add to the open files* (a `filenumber` attribute tells them apart).
 An `.msr` gives a file per measurement (or one, merged), each followed by
 its MBM beads' file where asked for, and its images for the image layers to
 choose from.  Each file keeps its own metadata -- its
@@ -490,14 +608,15 @@ changes:
   manager's sites are read.  SMAP also restores the file's history, the
   sites' evaluations, its cells and the GUI parameters; those describe
   SMAP's own windows and plugins.
-* Frames count from 0, and the columns are renamed to this program's names.
+* Frames count from 0, and the attributes are renamed to this program's names.
 * A csv is read by `Loader_csvAndMore`'s idea -- the mapping, the units and
-  a saved conversion per program -- with two changes: every column is read,
+  a saved conversion per program -- with two changes: every attribute is read,
   not only the ones mapped, and a conversion is found by the file's headers
   rather than chosen from a list each time.
 * A MINFLUX `.npy` or `.zip` export is read, and Imspector's `.msr` with
   its images; the MATLAB `.mat` export is not.  Only the last iteration
-  is read and, unless *keep invalid* is ticked, only valid localizations;
+  is read, unless *every iteration* is ticked, and, unless *keep invalid*
+  is, only valid localizations;
   `cfr` is taken from the iteration that measures it, and
   the positions are not moved to start at zero.  The precision is the
   Cramér-Rao bound from the photons, the pattern size of the sequence and

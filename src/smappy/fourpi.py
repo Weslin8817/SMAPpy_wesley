@@ -106,6 +106,22 @@ class FourPiCalibration:
         return None
 
     @property
+    def fit_coeff(self) -> np.ndarray:
+        """The coefficients as the fitter reads them, voxel by voxel: (C, nz, ny, nx, 3, 64).
+
+        Each pixel's I, A and B in one run of 192 floats, where ``coeff`` has them
+        nz ny nx floats apart, so that a pixel's value is read in one run (docs/4pi.md §28).
+        Made on first use and kept while ``coeff`` is the same array; it is as large as
+        ``coeff`` (74 MB for a 60-plane grid of 20 x 20 in four channels).
+        """
+        kept = self.__dict__.get("_fit_coeff")
+        if kept is None or kept[0] is not self.coeff:
+            packed = np.ascontiguousarray(self.coeff.transpose(0, 3, 4, 5, 1, 2), np.float32)
+            kept = (self.coeff, packed)
+            self.__dict__["_fit_coeff"] = kept
+        return kept[1]
+
+    @property
     def shape(self) -> tuple:
         """The spline grid, (nz, ny, nx)."""
         return self.coeff.shape[3:]
@@ -380,7 +396,6 @@ def save_fourpi_calibration(path, cal: FourPiCalibration, overwrite: bool = Fals
 
     import h5py
 
-    from .io.calibration import _jsonable
     path = Path(path)
     if cal.volumes is None:
         raise ValueError("only a calibration made from its knots (from_volumes) can be saved")
@@ -390,51 +405,76 @@ def save_fourpi_calibration(path, cal: FourPiCalibration, overwrite: bool = Fals
     os.close(fd)
     try:
         with h5py.File(tmp, "w") as f:
-            f.attrs.update(format=FORMAT, version=VERSION,
-                           knots="C,IAB,z,y,x", lateral_unit="pixel", axial_unit="nm", dz=cal.dz, z0=cal.z0,
-                           period_nm=cal.period_nm, phase_per_nm=cal.phase_per_nm)
-            if cal.pixelsize_nm is not None:
-                f.attrs["pixelsize_nm"] = np.asarray(cal.pixelsize_nm, float)
-            f.create_dataset("volumes", data=cal.volumes, compression="gzip")
-            if cal.transforms is not None:
-                f.create_dataset("transforms", data=np.asarray(cal.transforms, float))
-            if cal.layout is not None:
-                f.create_dataset("layout_json", data=json.dumps(cal.layout))
-            f.create_dataset("parameters_json", data=json.dumps(cal.parameters,
-                                                                default=_jsonable))
+            write_fourpi(f, cal)
         os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
 
 
+def write_fourpi(f, cal) -> None:
+    """``cal``, made from its knots, into the open HDF5 group ``f`` (a file's root, or a localization file's
+    copy, `io.embedded`)."""
+    from .io.calibration import _jsonable
+    if cal.volumes is None:
+        raise ValueError("only a calibration made from its knots (from_volumes) can be saved")
+    f.attrs.update(format=FORMAT, version=VERSION,
+                   knots="C,IAB,z,y,x", lateral_unit="pixel", axial_unit="nm", dz=cal.dz, z0=cal.z0,
+                   period_nm=cal.period_nm, phase_per_nm=cal.phase_per_nm)
+    if cal.pixelsize_nm is not None:
+        f.attrs["pixelsize_nm"] = np.asarray(cal.pixelsize_nm, float)
+    f.create_dataset("volumes", data=cal.volumes, compression="gzip")
+    if cal.transforms is not None:
+        f.create_dataset("transforms", data=np.asarray(cal.transforms, float))
+    if cal.layout is not None:
+        f.create_dataset("layout_json", data=json.dumps(cal.layout))
+    f.create_dataset("parameters_json", data=json.dumps(cal.parameters, default=_jsonable))
+
+
 def load_fourpi_calibration(path) -> FourPiCalibration:
-    """Read a native 4Pi calibration, or a uiPSF v1 4Pi model (`load_uipsf_v1`)."""
+    """Read a native 4Pi calibration, a uiPSF v1 4Pi model (`load_uipsf_v1`), or the one a localization file
+    was fitted with (`io.embedded`)."""
     import h5py
     path = Path(path)
     with h5py.File(path, "r") as f:
+        if f.attrs.get("format") == "smappy-localizations":
+            from .io.embedded import calibration_group
+            return read_fourpi(calibration_group(f, path), path)
         if f.attrs.get("format") != FORMAT:
             if "res" in f and "channel0" in f["res"] and "A_model" in f["res/channel0"]:
                 return load_uipsf_v1(path)
             raise ValueError(f"{path.name} is not a 4Pi calibration")
-        if f.attrs.get("version") != VERSION:
-            raise ValueError(f"{path.name}: unsupported 4Pi calibration version")
-        volumes = f["volumes"][...]
-        return from_volumes(
-            volumes[:, 0], volumes[:, 1], volumes[:, 2],
-            dz=float(f.attrs["dz"]), z0=float(f.attrs["z0"]),
-            period_nm=float(f.attrs["period_nm"]),
-            phase_per_nm=float(f.attrs["phase_per_nm"]),
-            transforms=f["transforms"][...] if "transforms" in f else None,
-            layout=json.loads(f["layout_json"][()]) if "layout_json" in f else None,
-            pixelsize_nm=tuple(f.attrs["pixelsize_nm"]) if "pixelsize_nm" in f.attrs else None,
-            source=path, parameters=json.loads(f["parameters_json"][()]))
+        return read_fourpi(f, path)
+
+
+def read_fourpi(f, path) -> FourPiCalibration:
+    """A native 4Pi calibration from the open HDF5 group ``f``; ``path`` is the file it is in."""
+    path = Path(path)
+    if f.attrs.get("format") != FORMAT:
+        raise ValueError(f"{path.name} holds no 4Pi calibration")
+    if f.attrs.get("version") != VERSION:
+        raise ValueError(f"{path.name}: unsupported 4Pi calibration version")
+    volumes = f["volumes"][...]
+    return from_volumes(
+        volumes[:, 0], volumes[:, 1], volumes[:, 2],
+        dz=float(f.attrs["dz"]), z0=float(f.attrs["z0"]),
+        period_nm=float(f.attrs["period_nm"]),
+        phase_per_nm=float(f.attrs["phase_per_nm"]),
+        transforms=f["transforms"][...] if "transforms" in f else None,
+        layout=json.loads(f["layout_json"][()]) if "layout_json" in f else None,
+        pixelsize_nm=tuple(f.attrs["pixelsize_nm"]) if "pixelsize_nm" in f.attrs else None,
+        source=path, parameters=json.loads(f["parameters_json"][()]))
 
 
 def is_fourpi_calibration(path) -> bool:
+    """Whether ``path`` is a 4Pi calibration: native, uiPSF v1's, or carried by a localization file fitted
+    with one (`io.embedded`)."""
     import h5py
     try:
         with h5py.File(path, "r") as f:
+            if f.attrs.get("format") == "smappy-localizations":
+                group = f.get("calibration")
+                return isinstance(group, h5py.Group) and group.attrs.get("format") == FORMAT
             return (f.attrs.get("format") == FORMAT or
                     ("res" in f and "channel0" in f["res"] and "A_model" in f["res/channel0"]))
     except OSError:
@@ -711,6 +751,130 @@ def refine_period(phase, phase_err, z_env_nm, z_env_err_nm, frame, phase_per_nm:
     return float(trials[best])
 
 
+def molecule_model(cal: FourPiCalibration, model, theta, link, roisize: int) -> np.ndarray:
+    """What a 4Pi fit says molecules' ROIs hold: (n, C, roisize, roisize), N times each channel's spot
+    plus its background, every channel evaluated where the link puts it (``factor * value + offset``,
+    in its own ROI's pixels, as the fitter does) -- to set beside the data and see the residual.
+    ``model`` is the `psf.Global4PiPSF` that fitted ``theta`` (n, values) with ``link`` (n, 2, C, P);
+    one molecule's (values,) and (2, C, P) give (C, roisize, roisize)."""
+    theta, link = np.asarray(theta, float), np.asarray(link, float)
+    single = theta.ndim == 1
+    theta, link = np.atleast_2d(theta), (link[None] if single else link)
+    out = np.empty((len(theta), cal.n_channels, roisize, roisize))
+    for c in range(cal.n_channels):
+        x, y, n, bg, z, phase = (link[:, 1, c, p] * theta[:, model.slot(p, c)] + link[:, 0, c, p]
+                                 for p in range(6))
+        out[:, c] = n[:, None, None] * spots(cal, x, y, z, phase, roisize)[:, c] + bg[:, None, None]
+    return out[0] if single else out
+
+
+def fringe_risk(z_env_nm, probability, bins: int = 30, min_count: int = 20):
+    """How sure the fringes are along the envelope's z: in each of ``bins`` bins of z_env between its 1st
+    and 99th percentile, the expected share of wrong fringes (the mean of 1 - probability) and the share
+    below 90 % sure.  Bins with fewer than ``min_count`` localizations are NaN.  Returns (centres,
+    expected, unsure, counts); the risk grows where the envelope's z is poor, at its ends."""
+    z, p = np.asarray(z_env_nm, float), np.asarray(probability, float)
+    ok = np.isfinite(z) & np.isfinite(p)
+    z, p = z[ok], p[ok]
+    if not len(z):
+        empty = np.zeros(0)
+        return empty, empty, empty, np.zeros(0, int)
+    lo, hi = np.percentile(z, [1, 99])
+    edges = np.linspace(lo, hi if hi > lo else lo + 1, bins + 1)
+    index = np.clip(np.searchsorted(edges, z, side="right") - 1, 0, bins - 1)
+    inside = (z >= edges[0]) & (z <= edges[-1])
+    counts = np.bincount(index[inside], minlength=bins)
+    wrong = np.bincount(index[inside], 1 - p[inside], minlength=bins)
+    unsure = np.bincount(index[inside], (p[inside] < 0.9).astype(float), minlength=bins)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        expected = np.where(counts >= min_count, wrong / counts, np.nan)
+        below = np.where(counts >= min_count, unsure / counts, np.nan)
+    return 0.5 * (edges[1:] + edges[:-1]), expected, below, counts
+
+
+def roi_photons(images, background) -> np.ndarray:
+    """Each channel's photons as its ROI holds them: the sum of the ROI less the fitted background on each
+    of its pixels, (n, C), from ``images`` (n, C, h, w) and ``background`` one array of n per channel.
+
+    Not a fit: a fit with photons free per channel absorbs the interference into them and leaves the phase
+    undetermined (`psf.Global4PiPSF`), and one with the phase held is a second fit of every molecule.  The
+    sum is the data as they are, which is what a check of the model wants; it is the model's split only
+    within the ROI, so `model_channel_sums` sums the model over the same pixels."""
+    images = np.asarray(images, float)
+    area = images.shape[-1] * images.shape[-2]
+    bg = np.stack([np.asarray(b, float) for b in background], 1)
+    return images.sum(axis=(-2, -1)) - area * bg
+
+
+def model_channel_sums(cal: FourPiCalibration, roisize: int, z_nm=None, points: int = 61):
+    """The model's I, A and B of every channel summed over a ``roisize`` ROI centred on the molecule, on a
+    grid of z: (z_nm, sums) with sums (3, C, len(z)).  A molecule at height z and phase phi puts
+    I + A cos phi + B sin phi of its light into a channel (one photon in all at the focus)."""
+    nz = cal.shape[0]
+    if z_nm is None:
+        z_nm = cal.z_index_to_nm(np.linspace(0.5, nz - 1.5, points))
+    z_nm = np.sort(np.atleast_1d(np.asarray(z_nm, float)))
+    zi = cal.z_nm_to_index(z_nm)
+    centre = np.full(len(zi), roisize / 2.0 - 0.5)
+    sums = {}
+    for name, phase in (("0", 0.0), ("pi", np.pi), ("half", np.pi / 2)):
+        sums[name] = spots(cal, centre, centre, zi, np.full(len(zi), phase), roisize).sum(axis=(-2, -1)).T
+    I = 0.5 * (sums["0"] + sums["pi"])
+    A = 0.5 * (sums["0"] - sums["pi"])
+    B = sums["half"] - I
+    return z_nm, np.stack([I, A, B]).astype(float)
+
+
+def model_shares(cal: FourPiCalibration, z_nm, phase, roisize: int) -> np.ndarray:
+    """Each channel's share of the ROIs' photons the model predicts for a molecule at ``z_nm`` with phase
+    ``phase``: (n, C), summing to one -- what `roi_photons` over their sum measures."""
+    grid, (I, A, B) = model_channel_sums(cal, roisize)
+    z, phase = np.asarray(z_nm, float), np.asarray(phase, float)
+    zc = np.clip(np.nan_to_num(z, nan=0.0), grid[0], grid[-1])
+    parts = [np.stack([np.interp(zc, grid, v[c]) for c in range(len(v))], 1) for v in (I, A, B)]
+    light = parts[0] + parts[1] * np.cos(phase)[:, None] + parts[2] * np.sin(phase)[:, None]
+    total = light.sum(axis=1, keepdims=True)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return light / total
+
+
+def channel_shares(sums, phase, bins: int = 24, min_count: int = 10, model=None):
+    """The channels' split of the light against the phase, binned: in each of ``bins`` bins of the phase
+    over (-pi, pi], the median share of every channel (each ROI's `roi_photons` over their sum) and its
+    quartiles, and -- given ``model``, the predicted shares of the same localizations (`model_shares`) --
+    the model's median in the same bins.  Localizations whose ROIs hold too little light to split (a sum
+    at or below zero) are left out.  Returns a dict of centres, median, lower, upper, model (bins, C)
+    and counts.
+
+    The model's statistic is the data's, the median: a bin holds molecules at every z, whose swing with
+    the phase is large near the focus and small away from it, so the shares are skewed within a bin and
+    their mean swings less than their median.  The mean set against the data's median made noise-free
+    data equal to the model swing 1.2 times its line on the 2017 tubulin's model, and drew a misfit of
+    0.01 near +-pi that was the figure's own (docs/4pi.md §34)."""
+    sums, phase = np.asarray(sums, float), np.asarray(phase, float)
+    total = sums.sum(axis=1)
+    ok = np.isfinite(phase) & np.isfinite(total) & (total > 0)
+    share = sums[ok] / total[ok, None]
+    edges = np.linspace(-np.pi, np.pi, bins + 1)
+    index = np.clip(np.searchsorted(edges, np.angle(np.exp(1j * phase[ok])), side="right") - 1, 0, bins - 1)
+    C = sums.shape[1]
+    median, lower, upper = (np.full((bins, C), np.nan) for _ in range(3))
+    predicted = np.full((bins, C), np.nan)
+    counts = np.bincount(index, minlength=bins)
+    order = np.argsort(index, kind="stable")
+    starts = np.r_[0, np.cumsum(counts)]
+    m = None if model is None else np.asarray(model, float)[ok]
+    for b in range(bins):
+        if counts[b] < min_count:
+            continue
+        rows = order[starts[b]:starts[b + 1]]
+        lower[b], median[b], upper[b] = np.percentile(share[rows], [25, 50, 75], axis=0)
+        if m is not None:
+            predicted[b] = np.nanmedian(m[rows], axis=0)
+    return {"centres": 0.5 * (edges[1:] + edges[:-1]), "median": median, "lower": lower,
+            "upper": upper, "model": predicted if m is not None else None, "counts": counts}
+
+
 def modulation(cal: FourPiCalibration, z_nm: float = 0.0, radius_px: float = 4.0) -> np.ndarray:
     """Each channel's modulation at height ``z_nm``: Σ|A, B| / Σ I over the pixels within ``radius_px`` of
     the spot's centre, the photon-weighted fraction of the light that swings with the phase.  Of a bead
@@ -820,7 +984,9 @@ def load_smap_4pi(path, dz_sign: float = 1.0) -> FourPiCalibration:
     channels_I, channels_A, channels_B = [], [], []
     for c in range(len(phases)):
         move = (dz_sign * dz[c], 0, 0)
-        i, a, b = (shift(v, move, order=3, mode="nearest") for v in (I, A, B))
+        # along z alone, y and x flattened into one: a 3D shift pads and spline-filters them too
+        i, a, b = (shift(v.reshape(len(v), -1), move[:1] + (0,), order=3, mode="nearest").reshape(v.shape)
+                   for v in (I, A, B))
         cos, sin = np.cos(phases[c]), np.sin(phases[c])
         channels_I.append(normf[c] * i)
         channels_A.append(normf[c] * (a * cos + b * sin))
@@ -885,6 +1051,12 @@ class ScanPhases:
     offsets: np.ndarray         # phi_c, rad, channel 0 = 0
     bead_phases: np.ndarray     # phi_b, rad
     modulation: np.ndarray      # (beads, C)
+    #: each bead's own phase per slice, rad: ``w`` and the cavity's drift through that bead's scan
+    #: (`iab_from_beads`'s ``scan_of``); None where not measured
+    rates: Optional[np.ndarray] = None
+    #: the slice about which the rates were fitted, the middle of the fit's window: each bead's phase
+    #: there, ``rates * centre + bead_phases``, is what its fit fixes best whatever the rate
+    centre: float = 0.0
 
 
 def scan_phases(centre: np.ndarray, window=None) -> ScanPhases:
@@ -940,7 +1112,8 @@ def scan_phases(centre: np.ndarray, window=None) -> ScanPhases:
     offsets = np.asarray(offsets)
     return ScanPhases(float(np.median(ws)), np.median(gains, axis=0),
                       np.angle(np.exp(1j * offsets).mean(axis=0)),
-                      np.angle(np.exp(1j * np.asarray(phases))), np.asarray(mods))
+                      np.angle(np.exp(1j * np.asarray(phases))), np.asarray(mods), np.asarray(ws, float),
+                      float(z.mean()))
 
 
 def _fringe_rates(data: np.ndarray, z: np.ndarray) -> tuple:
@@ -977,7 +1150,7 @@ def _focus(stack: np.ndarray) -> float:
 
 def iab_from_beads(stacks: np.ndarray, dz: float, smooth_nm: float = 60.0,
                    phases: Optional[ScanPhases] = None, steps=None, channels: str = "auto",
-                   max_condition: float = 10.0, **kwargs) -> FourPiCalibration:
+                   max_condition: float = 10.0, scan_of=None, **kwargs) -> FourPiCalibration:
     """A 4Pi model from bead scans.
 
     ``stacks`` is (beads, C, Z, h, w), or (beads, C, Z, M, h, w) with the
@@ -996,6 +1169,14 @@ def iab_from_beads(stacks: np.ndarray, dz: float, smooth_nm: float = 60.0,
     model reaches as far as a quarter of them do (and two, without mirror
     steps).  ``smooth_nm`` is the sigma of a Gaussian along z
     that takes the beads' noise out of the model.
+
+    ``scan_of``: which scan each bead is from (a number per bead), for the rate at which its phase
+    advances through the scan: the fringe's plus the cavity's drift through that scan.  The beads of
+    one scan share a drift and take their median rate (`ScanPhases.rates`); None takes all beads as
+    one scan, at the beads' median.  Three one-bead scans of the 2017 tubulin data advanced 0.427,
+    0.431 and 0.451 rad per 20 nm slice, each to 0.002, so one rate put the last 0.6 rad off at the
+    scan's ends (docs/4pi.md §26).  Each bead's phase is held where its fit fixes it, at the fit
+    window's middle (`ScanPhases.centre`).  The model's period is the median's either way.
     """
     from scipy.ndimage import gaussian_filter1d, shift
     stacks = np.asarray(stacks, float)
@@ -1019,11 +1200,23 @@ def iab_from_beads(stacks: np.ndarray, dz: float, smooth_nm: float = 60.0,
     first = stacks[:, :, :, 0]
     centre = first[..., h // 2 - 2:h // 2 + 3, w // 2 - 2:w // 2 + 3].sum(axis=(3, 4))
     ph = phases or scan_phases(centre)
+    own_rates = np.full(nb, ph.w)
+    if scan_of is not None and ph.rates is not None:
+        scans = np.asarray(scan_of)[used]
+        for k in np.unique(scans):
+            own_rates[scans == k] = np.median(np.asarray(ph.rates)[scans == k])
+    # each bead's phase at the middle of the window its rate was fitted over: what the fit fixes, and
+    # what a phase at slice 0 extrapolated at another rate would miss by the difference times the middle
+    middle_phase = ph.bead_phases + (ph.rates if ph.rates is not None else ph.w) * ph.centre
     target = float(np.median(foci))
     # every bead moved onto the grid where its focus is the median's
     aligned = np.empty_like(stacks)
     for b in range(nb):
-        aligned[b] = shift(stacks[b], (0, target - foci[b], 0, 0, 0), order=3, mode="nearest")
+        # along z alone, the other axes flattened into one: a 5D shift pads and spline-filters every axis,
+        # many times the data of a bead's box; the same numbers, far faster
+        along = np.moveaxis(stacks[b], 1, 0)
+        moved = shift(along.reshape(len(along), -1), (target - foci[b], 0), order=3, mode="nearest")
+        aligned[b] = np.moveaxis(moved.reshape(along.shape), 0, 1)
     # which beads were scanned through each slice of that grid: a slice is
     # solved with the beads that cover it, so the model reaches as far as a
     # quarter of them do, not only where all do -- 110 beads of uiPSF's
@@ -1050,7 +1243,7 @@ def iab_from_beads(stacks: np.ndarray, dz: float, smooth_nm: float = 60.0,
         the fitter's phase is for a molecule: A and B multiply it, and come
         out demodulated."""
         z_b = z - (target - foci)
-        return (ph.w * z_b + ph.bead_phases)[:, None] + sign * steps[None, :]
+        return (own_rates * (z_b - ph.centre) + middle_phase)[:, None] + sign * steps[None, :]
 
     def design(theta):
         theta = theta.ravel()
@@ -1102,7 +1295,8 @@ def iab_from_beads(stacks: np.ndarray, dz: float, smooth_nm: float = 60.0,
     parameters = {"method": "IAB from a bead scan", "channels": solved,
                   "condition": float(conditions[each].max() if each.any() else conditions.max()),
                   "smooth_nm": float(smooth_nm),
-                  "w_per_slice": ph.w, "gains": ph.gains.tolist(), "offsets_rad": ph.offsets.tolist(),
+                  "w_per_slice": ph.w, "w_per_bead": own_rates.tolist(),
+                  "gains": ph.gains.tolist(), "offsets_rad": ph.offsets.tolist(),
                   "steps_rad": (sign * steps).tolist(), "beads": int(nb), "foci_slices": foci.tolist(),
                   "dropped_beads": dropped}
     parameters.update(kwargs.pop("parameters", {}))

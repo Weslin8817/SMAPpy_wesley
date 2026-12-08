@@ -12,6 +12,9 @@ papers and in other software.
 
 * **localization** (also called a spot, an event or a detection): one
   molecule's position, fitted in one camera frame -- one row of the table.
+* **attribute** (also called a column, or a field in SMAP): one value every
+  localization carries -- its x, its photons, its track id, a value derived
+  from others -- what the localization table stores in one column of a file.
 * **frame**: one camera image of the movie.
 * **blink** (also called an on-event): the consecutive frames in which one
   fluorophore stays on.
@@ -24,6 +27,10 @@ papers and in other software.
   fluorescent imager strand in solution binds to and unbinds from a docking
   strand on the target, so each binding site blinks again and again, without
   bleaching.
+* **DNA origami**: DNA folded into a chosen shape -- a flat rectangle of
+  about 100 × 70 nm, say -- with docking strands for DNA-PAINT where they
+  are wanted, so the sites' arrangement is known to a nanometre: the test
+  sample of DNA-PAINT.
 * **binding event** (in Picasso, a linked localization): the localizations
   of one binding of an imager to a site -- in a region, every localization
   joined across gaps of a few frames.
@@ -41,7 +48,7 @@ papers and in other software.
   rather than camera counts.
 * **background**: the photons per pixel that do not come from the molecule.
 * **localization precision** (also called localization uncertainty, or the
-  CRLB, Cramér-Rao lower bound; the column `xy_err_nm`): how far a fitted
+  CRLB, Cramér-Rao lower bound; the attribute `xy_err_nm`): how far a fitted
   position is expected to lie from the true one, as one standard deviation,
   computed by the fitter from the photons, the background and the PSF.
 * **NeNA** (nearest-neighbour analysis): the precision measured on the data
@@ -72,9 +79,47 @@ papers and in other software.
   aberration): immersion oil and a watery sample bend light differently, so
   the PSF of a molecule deep in the sample gains a spherical aberration, and
   its focus moves less than the objective does.
+* **sample index** (also called the medium's or the sample's refractive
+  index, n_med): the refractive index of what the molecules sit in -- water
+  1.33, a dSTORM blinking buffer about 1.345, a mounting medium up to the
+  oil's 1.52.  It sets the index mismatch and the SAF.
 * **SAF** (supercritical-angle fluorescence): light that only a molecule
   within about a wavelength of the coverslip sends into the objective, at
   angles beyond the critical one; it makes those molecules brighter.
+* **neural network** (also called a deep-learning model): a function with
+  millions of adjustable numbers, adjusted -- **trained** -- on examples
+  whose answer is known, here frames simulated with the microscope's PSF,
+  until it gives that answer; then applied to data, it localizes without a
+  fit.
+* **U-Net**: a network for images that shrinks a frame step by step to see
+  large structures and grows it back to full size to say something about
+  every pixel, the full-size steps joined to the small ones so fine detail
+  survives.  DECODE's localizes this way: an answer for every pixel.
+* **mixture model** (also called a Gaussian mixture): a probability
+  distribution that is a sum of several bell curves, each with its weight;
+  DECODE describes where the molecules of a frame are as such a sum, one
+  bell curve a pixel, weighted by the pixel's detection probability.
+* **pixelation** (also called pixel locking, or a sub-pixel bias): the
+  localizations crowding toward the centres (or the edges) of the camera's
+  pixels instead of lying evenly within them, which draws the camera's grid
+  into a rendered image; networks do it most where they are least sure.
+* **Jaccard index** (also called the Jaccard score): how well a fit finds the
+  molecules of a simulation, the molecules found divided by those found,
+  missed and invented together -- 1 when every molecule is found and nothing
+  else, 0 when none is.
+* **4Pi** (also called 4Pi-SMS, or interferometric SMLM): two objectives
+  around the sample whose two images of a molecule interfere, so that the
+  brightness of the phase images tells z to a few nanometres -- the
+  interference phase -- but only within one fringe.
+* **fringe** (its length the fringe period, about 260 -- 300 nm): the z
+  range over which a 4Pi phase runs once round; z on the right fringe is
+  told by the spot's shape, the *envelope*, which is much coarser.
+* **ghost** (also called a wrong fringe, or a phase wrap): a 4Pi
+  localization put on a neighbouring fringe, a whole period above or below
+  where it is.
+* **cavity phase**: the phase the 4Pi microscope's two arms add on their
+  own, which wanders as the instrument warms and settles; *4Pi z* follows it
+  over time and takes it out.
 
 ## Camera
 
@@ -102,7 +147,7 @@ papers and in other software.
 
 * **layer**: one picture of the localizations with its own filter, colours
   and render mode; layers are drawn on top of each other.
-* **filter** (also called bounds): the lowest and highest values of columns
+* **filter** (also called bounds): the lowest and highest values of attributes
   -- photons, precision, frame -- that a localization must lie between to be
   shown and measured.
 * **selection**: what a plugin measures -- the localizations that pass the
@@ -166,10 +211,12 @@ papers and in other software.
 * **ROI** (region of interest): a shape -- rectangle, circle, polygon or line
   -- drawn in the view, or found or drawn in the ROI manager.
 * **region**: a set of localizations measured together -- an ROI, or a
-  cluster that an id column such as `cluster_id` names.
-* **id column**: a column of whole numbers that names regions, the
-  localizations sharing a value above 0 being one region -- `cluster_id`,
-  `tid`, `track_id`.
+  cluster that an id attribute such as `cluster_id` names.
+* **id attribute** (also called an id column): an attribute of whole
+  numbers that names regions, the
+  localizations sharing a value being one region -- `cluster_id`,
+  `tid`, `track_id`.  Every value is an id, 0 included; -1 is "in none".
+  The Render tab's *ids* colour table gives each id its own colour.
 * **region table**: what was measured in a set of regions, a row per region
   and a column per number.
 * **per-region steps**: plugins run once in every region, what each measures
@@ -203,6 +250,20 @@ papers and in other software.
 * **labelling efficiency** (also called degree of labelling, or effective
   labelling efficiency): the fraction of the target proteins that carry a
   label which is detected.
+* **label uncertainty** (also called the linkage error): how far a detected
+  label sits from the centre of its protein -- the size of the antibody or
+  nanobody and the error of the position together, as a standard deviation.
+* **oligomer** (its **oligomeric state**, or stoichiometry): a complex of a
+  few copies of one protein -- a dimer of two, a trimer of three; a monomer
+  is a protein on its own.
+* **nearest-neighbour distance** (NND; the k-th NND): the distance from a
+  molecule to the closest other molecule (or to the k-th closest).
+* **Kolmogorov-Smirnov statistic** (KS, D): the largest gap between two
+  cumulative distributions -- 0 when two sets of numbers are spread alike,
+  1 when they do not overlap at all.
+* **bootstrap**: an error found by repeating the analysis on data made
+  again -- resampled from the data, or simulated from the answer (a
+  parametric bootstrap) -- and taking the spread of the answers.
 
 ## Tracking
 
@@ -225,6 +286,31 @@ papers and in other software.
   above 1 for directed motion.
 * **diffusive state**: a population of particles, or a phase of one
   particle's track, with one diffusion coefficient -- bound and free, say.
+* **hidden Markov model** (HMM): a model in which the particle is in one
+  of a few states at any moment, which cannot be seen directly, and jumps
+  between them at fixed rates; what is seen -- here, how far it moves --
+  depends on the state.  Fitting it gives the states and the rates of
+  switching.
+* **static layer** and **dynamic layer**: what stays put in a movie -- each
+  pixel's running median over time: stuck molecules, the cell -- and the
+  frames less it, what moves or comes and goes; *Fit moving spots* fits the
+  second.
+* **motion filter** (also called a velocity filter or track-before-detect):
+  frames summed after shifting them back along a velocity, so a dim spot
+  that moves at that velocity adds up in one place over several frames.
+* **motion blur**: a molecule that moves during the camera's exposure is
+  smeared along its path rather than drawn as one sharp spot -- wider and
+  dimmer at its peak the faster it moves.
+* **walker** (also called a processive motor, or a run): a motor protein
+  such as kinesin stepping along a microtubule in one direction, a track
+  that moves steadily rather than diffusing or sitting still.
+* **run length**: how far a motor walks along its track before it lets go;
+  from a movie, how far it was seen to walk, cut short where it left the
+  focus or the field.
+* **kymograph**: an image of a line through the movie against time -- one
+  row per frame, the pixels along the line across -- in which a spot that
+  moves along the line draws a slanted streak, its slope the speed, and a
+  pause a vertical stretch.
 
 ## Two colours
 
@@ -233,6 +319,12 @@ papers and in other software.
   chip -- the two halves of a split frame.
 * **ratiometric**: telling dyes apart by how their photons divide between
   the two halves, rather than by exciting them one at a time.
+* **alternating excitation** (also called ALEX, or frame-interleaved
+  excitation): the lasers switched on in turn, one per frame, so that each
+  dye is lit in every other frame -- its *own frames* -- and the two colours
+  are seen one after the other rather than at once.
+* **crosstalk** (also called bleed-through or spectral leakage): the part of
+  one dye's light that reaches the channel meant for the other.
 * **registration** (also called channel alignment, mapping or chromatic
   correction): the transformation -- shift, rotation, scale and distortion --
   that takes a position in one half to the same place in the other.

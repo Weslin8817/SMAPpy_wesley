@@ -36,7 +36,15 @@ the ones that shape this module:
   far) -- are the chain's result, which says ``stopped``.  A step that
   raises `Stopped` keeps nothing and the chain ends before it.
 
-* **Linear.**  SMAP's workflows were graphs; `NOTES.md` ("No module chain")
+* **An interface, when it has one.**  A chain's file may name the few settings
+  a user is meant to set (``interface:``, a dotted name in the chain's
+  settings and a label each).  Its form then shows those at the top
+  (`FormState.keys`), and the chain panel folds the steps into one section,
+  *steps* (`gui.chain_panel`): the steps are how the chain is made, and what
+  it asks is these.  Nothing is lost -- every step's settings are still
+  there, saved and run, and unfolding *steps* shows them.
+
+* **Linear.**  SMAP's workflows were graphs; `docs/NOTES.md` ("No module chain")
   records why the fitting pipeline is not, and the same reasons hold here --
   a chain does what a person clicking through the tabs would do, in order.
 
@@ -128,7 +136,10 @@ class Step:
         values = raw.get("values") or {}
         if not isinstance(values, dict):
             raise ChainError(f"step {raw['plugin']!r}: `values` must be a mapping")
-        return cls(plugin=str(raw["plugin"]), label=str(raw.get("label") or ""),
+        # a plugin merged into another is read as it is now (`plugins.MOVED`)
+        from .plugins import moved
+        plugin, values = moved(str(raw["plugin"]), dict(values))
+        return cls(plugin=plugin, label=str(raw.get("label") or ""),
                    values=dict(values), version=str(raw.get("version") or ""),
                    grouping=grouping, enabled=bool(raw.get("enabled", True)))
 
@@ -218,6 +229,8 @@ class ChainSpec:
     description: str = ""
     grouping: str = "layer"           # layer | grouped | ungrouped
     origin: Optional[Path] = None     # the file it was read from; not written
+    # the settings the chain asks, {dotted name in its settings: label}; empty: every step's
+    interface: Dict[str, str] = field(default_factory=dict)
 
     @property
     def name(self) -> str:
@@ -238,6 +251,8 @@ class ChainSpec:
         if self.description:
             out["description"] = self.description
         out["grouping"] = self.grouping
+        if self.interface:
+            out["interface"] = dict(self.interface)
         out["steps"] = [s.to_dict() for s in self.steps]
         return out
 
@@ -256,10 +271,16 @@ class ChainSpec:
         steps = raw.get("steps") or []
         if not isinstance(steps, list):
             raise ChainError("`steps` must be a list")
+        interface = raw.get("interface") or {}
+        if isinstance(interface, list):            # names alone: the fields' own labels
+            interface = {str(name): "" for name in interface}
+        if not isinstance(interface, dict):
+            raise ChainError("`interface` must map a setting's dotted name to its label")
         return cls(steps=[step_from_dict(s) for s in steps],
                    path=str(raw.get("path") or ""),
                    description=str(raw.get("description") or ""),
-                   grouping=grouping, origin=origin)
+                   grouping=grouping, origin=origin,
+                   interface={str(k): str(v or "") for k, v in interface.items()})
 
 
 def identifier(text: str) -> str:
@@ -455,6 +476,9 @@ class ChainPlugin(Plugin):
     """A chain, as a plugin.  Made by `chain_class`; not registered itself."""
     spec: ChainSpec = None
     steps: List[tuple] = []           # (key, Step, plugin class) of enabled steps
+    # the steps switched off: in the settings, so the panel shows each as a
+    # section with its tick off and its values kept, but never run
+    off: List[tuple] = []
     logged = True                     # a chain's record is the point of it
     # whether a step changes the table: `chain_class` answers for the
     # chain's own values, `changes_locs_for` for the form's
@@ -565,6 +589,10 @@ class ChainPlugin(Plugin):
                 break
             sub = getattr(settings, key)
             plugin = cls()
+            if hasattr(plugin, "chain_name"):
+                # a block logs its run on the ROIs under the chain's name, so
+                # the Regions tab can say which chain measured them
+                plugin.chain_name = self.name
             own = plugin_settings(cls, sub)
             grouping = (None if not hasattr(sub, GROUPING_FIELD) else effective_grouping(
                 cls.grouping, getattr(sub, GROUPING_FIELD), settings.grouping))
@@ -691,7 +719,8 @@ class ChainPlugin(Plugin):
         its lists -- told, as in `preflight`, which evaluations the steps
         before it will have made -- and its notice, saying whose it is and
         opening its window on the step's settings.  A step whose grouping
-        is fixed by its plugin has none to choose."""
+        is fixed by its plugin has none to choose, and its *merge blinks* is
+        not shown."""
         state = FormState()
         made: List[Tuple[str, str]] = []
         for key, step, cls in self.steps:
@@ -707,8 +736,26 @@ class ChainPlugin(Plugin):
             except Exception:
                 pass                       # best effort, like the panel's
             if cls.grouping and hasattr(sub, GROUPING_FIELD):
-                state.active[f"{key}.{GROUPING_FIELD}"] = False
+                state.shown[f"{key}.{GROUPING_FIELD}"] = False
+        interface = self.interface()
+        if interface:
+            state.keys = interface
         return state
+
+    @classmethod
+    def interface(cls) -> Dict[str, str]:
+        """The settings the chain asks, ``{dotted name: label}``: the file's, those that name a
+        setting of the chain as it is (a step renamed or removed takes its own with it), each
+        labelled as the file says or else as the field is."""
+        from .plugins import param_specs
+        out: Dict[str, str] = {}
+        # a block (`blocks.BlockPlugin`) is a chain whose spec is a `Block`, with no interface
+        for path, label in (getattr(cls.spec, "interface", None) or {}).items():
+            spec = _spec_at(param_specs(cls.Settings), path)
+            if spec is None or spec.children is not None or spec.items is not None:
+                continue
+            out[path] = label or spec.info.label or path.rsplit(".", 1)[-1]
+        return out
 
     @classmethod
     def current_spec(cls, settings=None) -> ChainSpec:
@@ -718,7 +765,7 @@ class ChainPlugin(Plugin):
         values in the form and the version of the plugin that is installed.
         """
         steps = []
-        by_key = {k: (step, plugin) for k, step, plugin in cls.steps}
+        by_key = {k: (step, plugin) for k, step, plugin in list(cls.steps) + list(cls.off)}
         keys = cls.spec.keys()
         for key, step in zip(keys, cls.spec.steps):
             step = copy.deepcopy(step)
@@ -736,7 +783,24 @@ class ChainPlugin(Plugin):
         grouping = settings.grouping if settings is not None else cls.spec.grouping
         return ChainSpec(steps=steps, path=cls.spec.path,
                          description=cls.spec.description, grouping=grouping,
-                         origin=cls.spec.origin)
+                         origin=cls.spec.origin,
+                         interface=dict(getattr(cls.spec, "interface", None) or {}))
+
+
+def _step_column(key: str, step) -> Tuple[tuple, type]:
+    """The settings column a step (or block) adds to its chain's, and the
+    plugin class that runs it."""
+    if isinstance(step, Block):
+        from .blocks import block_class
+        cls = block_class(step)
+        return (key, cls.Settings, param(
+            default_factory=cls.Settings, label=step.title(), collapsed=True,
+            help=cls.description)), cls
+    cls = step_plugin(step)
+    step_cls = step_settings_class(key, cls, step)
+    return (key, step_cls, param(
+        default_factory=step_cls, label=step.title(), collapsed=True,
+        help=cls.description or step.plugin)), cls
 
 
 def chain_class(spec: ChainSpec, path: Optional[str] = None) -> type:
@@ -754,34 +818,44 @@ def chain_class(spec: ChainSpec, path: Optional[str] = None) -> type:
         help="whether every step reads merged blinks, unless the step says "
              "otherwise: as each layer has it in the Render tab, or not"))]
     extras: Dict[str, ParamInfo] = {}
+    off: List[tuple] = []
     for key, step in zip(keys, spec.steps):
         if not step.enabled:
+            # its section stays, ticked off, with its values: a step switched
+            # off is still in the chain.  One whose plugin cannot be had is
+            # left out of the form rather than failing a chain it does not run in.
+            try:
+                built = _step_column(key, step)
+            except ChainError:
+                continue
+            columns.append(built[0])
+            off.append((key, step, built[1]))
             continue
-        if isinstance(step, Block):
-            from .blocks import block_class
-            cls = block_class(step)
-            columns.append((key, cls.Settings, param(
-                default_factory=cls.Settings, label=step.title(), collapsed=True,
-                help=cls.description)))
-            extras.update(_flat_infos(cls.specs(), f"{key}."))
-            steps.append((key, step, cls))
-            continue
-        cls = step_plugin(step)
-        step_cls = step_settings_class(key, cls, step)
-        columns.append((key, step_cls, param(
-            default_factory=step_cls, label=step.title(), collapsed=True,
-            help=cls.description or step.plugin)))
+        column, cls = _step_column(key, step)
+        columns.append(column)
         extras.update(_flat_infos(cls.specs(), f"{key}."))
         steps.append((key, step, cls))
     settings_cls = make_dataclass("ChainSettings", columns,
                                   namespace={"__module__": __name__})
     name = spec.name
     attrs = {
-        "spec": spec, "steps": steps, "Settings": settings_cls, "params": extras,
+        "spec": spec, "steps": steps, "off": off, "Settings": settings_cls, "params": extras,
         "name": name, "path": path or spec.path or f"{DEFAULT_GROUP}/{name}",
         "description": spec.description or " -> ".join(s.title() for _, s, _ in steps),
         "version": "1",
+        # the steps' buttons at the foot of a part (`Plugin.part_windows`), under the step's key: the tracking
+        # fitter's *Train a model...* in a workflow that fits with it, handed that step's settings
+        "part_windows": tuple((f"{key}.{part}", label, window) for key, _, cls in steps
+                              for part, label, window in getattr(cls, "part_windows", ())),
+        # the steps' *limit resources* tick (`Plugin.share_switch`): a workflow that fits has it
+        "share_switch": tuple(f"{key}.{part}" for key, _, cls in steps
+                              for part in getattr(cls, "share_switch", ())),
     }
+    if spec.grouping == "ungrouped":
+        # a chain that reads the localizations says so as a plugin does: a
+        # table change from merged blinks is refused, and this is what the
+        # session (and `test_plugin_grouping`) read
+        attrs["grouping"] = "ungrouped"
     chain = type(f"Chain_{identifier(name)}", (ChainPlugin,), attrs)
     # the answer for the chain's own values, as a plugin's class says it for
     # its defaults; `changes_locs_for` answers for the form's
@@ -790,6 +864,53 @@ def chain_class(spec: ChainSpec, path: Optional[str] = None) -> type:
     except Exception:
         chain.changes_locs = any(cls.changes_locs for _, _, cls in steps)
     return chain
+
+
+def interface_choices(chain_cls) -> List[Tuple[str, str, List[Tuple[str, str]]]]:
+    """What a chain's interface can name: ``(step key, step title, [(dotted name, label)])`` per
+    step, every field of its settings down through its parts -- what the chain panel's
+    *interface...* lists."""
+    from .plugins import param_specs
+    specs = param_specs(chain_cls.Settings)
+    out = []
+    for key, step, _ in chain_cls.steps:
+        rows: List[Tuple[str, str]] = []
+
+        def walk(children, prefix, part=""):
+            for name, spec in children.items():
+                if spec.info.hidden or name == GROUPING_FIELD or spec.items is not None:
+                    continue
+                label = spec.info.label or name
+                if spec.children is not None:
+                    walk(spec.children, f"{prefix}{name}.", f"{part}{label}: ")
+                else:
+                    rows.append((f"{prefix}{name}", f"{part}{label}"))
+        walk(specs[key].children or {}, f"{key}.")
+        out.append((key, step.title(), rows))
+    return out
+
+
+def renamed_interface(interface: Dict[str, str], before: List[str],
+                      after: List[str]) -> Dict[str, str]:
+    """``interface`` with its names following the steps' keys from ``before`` to ``after`` (a
+    step renamed): a setting is named by its step's key, which its label makes."""
+    moved = dict(zip(before, after))
+    out = {}
+    for path, label in interface.items():
+        key, _, rest = path.partition(".")
+        out[f"{moved.get(key, key)}.{rest}" if rest else moved.get(key, key)] = label
+    return out
+
+
+def _spec_at(specs, path: str):
+    """The `ParamSpec` at a dotted ``path`` of nested specs, or None."""
+    spec = None
+    for part in path.split("."):
+        if specs is None or part not in specs:
+            return None
+        spec = specs[part]
+        specs = spec.children
+    return spec
 
 
 # the chain files being built, innermost last: a chain that contains itself,

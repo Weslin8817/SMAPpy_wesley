@@ -26,6 +26,18 @@ the session, does not.
 Hiding is also the safer half of the pair: a removal lasts only as long as the
 undo history behind it, and is one save away from being permanent, so a run
 that would leave nothing behind is refused rather than performed.
+
+**Binding-event edges** are a region of another kind, in time: the first
+and last frame of each DNA-PAINT binding event, where the imager bound or
+left during the exposure (Steen et al. 2024, Picasso's
+``select_binding_event_cores``; the work is `group.event_cores`).  The plan
+had it as a tick of *merge blinks*; it is here instead because what it
+makes is a table of localizations -- the cores -- not of merged blinks, its
+linking (a tenth of a pixel, no dark frame) is its own and not the layer's
+merge, and *remove* and *hide* are the two things one wants of it: a new
+table, or a flag to filter on.  Hidden edges are flagged with the rule
+*any* for merging, not *all*: every merged blink has edges, and *all*
+would hide every one.
 """
 from __future__ import annotations
 
@@ -38,7 +50,8 @@ from ..locs import KEPT_BOUNDS, Localizations
 from ..mathparse import remember
 from ..regions import Region
 from ..render import positions
-from . import Context, FormState, Plugin, Result, param, register
+from . import layer_param, Context, FormState, Plugin, Result, param, register
+from .mark_region import ImageMaskSettings
 
 # What the flag means, and the bound a run opens the filter at.  0 and 1
 # rather than True/False: the table is numeric throughout, and a range filter
@@ -87,7 +100,8 @@ def drop(locs: Localizations, keep: np.ndarray) -> Localizations:
     return locs[np.asarray(keep, dtype=bool)]
 
 
-def hide(locs: Localizations, keep: np.ndarray, field: str = "use") -> Localizations:
+def hide(locs: Localizations, keep: np.ndarray, field: str = "use",
+         grouped: str = "all") -> Localizations:
     """The table with ``field`` cleared where ``keep`` is false.
 
     Combined with whatever the column already said, never overwriting it: two
@@ -103,8 +117,9 @@ def hide(locs: Localizations, keep: np.ndarray, field: str = "use") -> Localizat
     out = Localizations(columns, dict(locs.metadata))
     # Once the localizations are linked, a blink is visible only if all of its
     # localizations are: hiding a region and then grouping should not bring
-    # half of it back as blinks that straddle the edge.
-    remember(out, field, "", grouped="all")
+    # half of it back as blinks that straddle the edge.  ``grouped`` is
+    # "any" for binding-event edges, which every blink has.
+    remember(out, field, "", grouped=grouped)
     # and the bound that hides them travels with the table, so a reopened file
     # hides them again: a filter belongs to the session, the flag to the file,
     # and the docstring's "survives a reload" was true of the flag only
@@ -124,7 +139,7 @@ def check_field(field: str, locs: Optional[Localizations] = None) -> str:
     """
     name = (field or "").strip()
     if not name.isidentifier():
-        raise ValueError(f"{name!r} is not usable as a column name: a word of "
+        raise ValueError(f"{name!r} is not usable as an attribute name: a word of "
                          "letters, digits and underscores, not starting with "
                          "a digit")
     if name in ("group_id", "n_in_group"):
@@ -135,7 +150,7 @@ def check_field(field: str, locs: Optional[Localizations] = None) -> str:
         flag = any(r["field"] == name and not r.get("expression")
                    for r in recipes(locs))
         if not flag:
-            raise ValueError(f"{name!r} is a column of the table; hiding would "
+            raise ValueError(f"{name!r} is an attribute of the table; hiding would "
                              "write 0 and 1 over it.  Choose another flag name")
     return name
 
@@ -157,10 +172,49 @@ def included_rois_mask(ctx: Context) -> Tuple[np.ndarray, str]:
     return project.rows_of(used), f"the {len(used)} included ROIs"
 
 
+def edges_mask(locs: Localizations, settings: "EdgeSettings") -> Tuple[np.ndarray, str]:
+    """Which localizations are binding-event edges -- in the first or last
+    frame of their event, or in an event of fewer than *min localizations*
+    (`group.event_cores`) -- and how to name them.  Linked per file and
+    channel, as merging blinks is."""
+    from ..group import CORE_RADIUS_PIX, event_cores
+    from ..locs import table_pixel_sizes
+    if "frame" not in locs:
+        raise ValueError("binding events need a 'frame' attribute")
+    radius = settings.within_nm
+    if radius is None:
+        try:
+            radius = CORE_RADIUS_PIX * float(np.mean(table_pixel_sizes(locs)))
+        except ValueError:
+            raise ValueError("the table does not record its pixel size, so a "
+                             "tenth of a pixel is not known: set within") from None
+    x, y = positions(locs)
+    present = [np.asarray(locs[n]) for n in ("filenumber", "channel") if n in locs]
+    blocks = np.stack(present, axis=1) if present else None
+    core, event = event_cores(x, y, locs["frame"], radius, settings.dark_frames,
+                              settings.min_locs, blocks)
+    n_events = len(np.unique(event))
+    return ~core, (f"the first and last frames of {n_events} binding events "
+                   f"(linked within {radius:.3g} nm)")
+
+
 # --------------------------------------------------------------- the plugin
 
 @dataclass
+class EdgeSettings:
+    within_nm: Optional[float] = param(None, label="within", unit="nm", min=0.0,
+                                       help="how far a localization may be from "
+                                            "the event's position in the frame "
+                                            "before; auto: a tenth of a pixel")
+    dark_frames: int = param(0, label="dark frames", unit="frames", min=0,
+                             help="frames an event may miss and continue")
+    min_locs: int = param(3, label="min localizations", min=1,
+                          help="an event with fewer is all edges")
+
+
+@dataclass
 class RemoveSettings:
+    use_layer: str = layer_param("together")
     which: str = param("inside", label="remove",
                        choices=(("inside", "the localizations inside"),
                                 ("outside", "the localizations outside")),
@@ -168,17 +222,25 @@ class RemoveSettings:
     region: str = param("roi", label="region",
                         choices=(("roi", "the drawn ROI"),
                                  ("selection", "the selection (filter, ROI, slab)"),
-                                 ("rois", "all included ROIs")),
+                                 ("rois", "all included ROIs"),
+                                 ("image", "an image above a threshold"),
+                                 ("edges", "binding-event edges")),
                         help="the drawn ROI on its own, everything that decides "
-                             "what is on screen, or the ROI manager's used ROIs")
+                             "what is on screen, the ROI manager's used ROIs, an "
+                             "image layer as a mask, or the first and last frame "
+                             "of each binding event")
     action: str = param("remove", label="action",
                         choices=(("remove", "remove them from the table"),
                                  ("hide", "keep them, flagged and filtered out")),
-                        help="hiding writes a column and sets the filter on "
+                        help="hiding writes an attribute and sets the filter on "
                              "it, so the decision is reversible and is saved "
                              "with the file")
     field: str = param("use", label="flag", advanced=True,
-                       help="the column hiding writes: 1 visible, 0 hidden")
+                       help="the attribute hiding writes: 1 visible, 0 hidden")
+    edges: EdgeSettings = param(default_factory=EdgeSettings, label="binding events",
+                                help="how localizations are linked into events")
+    image: ImageMaskSettings = param(default_factory=ImageMaskSettings, label="image mask",
+                                     help="the image and its threshold")
 
 
 @register("Analysis/Process/Remove Localizations")
@@ -189,10 +251,19 @@ class RemoveLocalizations(Plugin):
     changes_locs = True
     # it removes or flags localizations, not blinks
     grouping = "ungrouped"
-    version = "1"
+    version = "2"
+    # 2: from all visible layers together, or the one *layer* names, where it read layer 1
 
     def describe(self, ctx, settings: RemoveSettings) -> FormState:
-        return FormState(active={"field": settings.action == "hide"})
+        state = FormState(active={"field": settings.action == "hide",
+                                  "image.level": settings.image.threshold == "typed"},
+                          shown={"edges": settings.region == "edges",
+                                 "image": settings.region == "image"})
+        session = None if ctx is None else ctx.session
+        if session is not None:
+            from ..images import shown_images
+            state.choices["image.image"] = [(im.name, im.name) for im in shown_images(session)]
+        return state
 
     def _keep(self, ctx: Context, settings: RemoveSettings) -> Tuple[np.ndarray, str]:
         """Which localizations survive, and how to say what was done."""
@@ -204,6 +275,11 @@ class RemoveLocalizations(Plugin):
             where = str(ctx.selection)
         elif settings.region == "rois":
             inside, where = included_rois_mask(ctx)
+        elif settings.region == "edges":
+            inside, where = edges_mask(locs, settings.edges)
+        elif settings.region == "image":
+            from .mark_region import image_region
+            inside, where = image_region(ctx, settings.image, locs)
         else:
             roi = current_roi(ctx)
             if roi is None:
@@ -235,7 +311,8 @@ class RemoveLocalizations(Plugin):
         going = int((~keep).sum())
         if settings.action == "hide":
             field = check_field(settings.field, ctx.locs)
-            locs = hide(ctx.locs, keep, field)
+            locs = hide(ctx.locs, keep, field,
+                        grouped="any" if settings.region == "edges" else "all")
             hidden = int((np.asarray(locs[field]) < 0.5).sum())
             text = (f"hid {going} of {len(ctx.locs)} localizations "
                     f"{settings.which} {where}; {hidden} hidden in all, "

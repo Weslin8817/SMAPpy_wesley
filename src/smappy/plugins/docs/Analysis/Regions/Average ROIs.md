@@ -1,5 +1,5 @@
 ---
-version: "1"
+version: "2"
 covers: [smappy.plugins.average_rois.AverageROIs.run, smappy.plugins.average_rois.superimpose, smappy.plugins.average_rois.placement, smappy.plugins.average_rois.line_point, smappy.plugins.average_rois.average, smappy.plugins.average_rois.draw_average]
 ---
 
@@ -16,15 +16,16 @@ points one way, and writes all of them, superimposed, into one new table.
 
 The centre is the ROI's own centre, a centre that was measured in it (by
 [Cluster shape](plugin:Analysis/Measure/Cluster shape), say), or a point of
-a line drawn on it in the ROI manager.  The orientation is none, a line drawn
-on it, or an angle that was measured.  For a structure without a direction,
-such as a pore seen from the top, a centre is enough.  For one with a
-direction, draw a line along it on each ROI (*Draw line* in the ROI
-manager), and turn by that line.
+a line drawn on it in the ROI manager.  The orientation is none, the ROI's
+own angle, a line drawn on it, or an angle that was measured.  For a
+structure without a direction, such as a pore seen from the top, a centre
+is enough.  For one with a direction, turn each ROI in the ROI manager
+(*rotate*, then its handle) or draw a line along it (*Line*), and turn
+by that.
 
 The new table is added to the session as a file of its own, beside the data,
 and can be rendered, filtered and measured like any other.  It holds the
-localizations themselves, not merged blinks, with every column they had.
+localizations themselves, not merged blinks, with every attribute they had.
 
 ## How it works
 
@@ -74,12 +75,12 @@ the centre lies at (0, 0), and turned about it by minus the angle.  A line
 at 30° then lies along +x, so every ROI ends up pointing the same way.  The
 localizations are all those inside the ROI's shape, not only those a layer's
 [filter](plugin:Panels/Glossary) (the lowest and highest values a
-localization's columns may have) shows -- unless *only what the layers show*
+localization's attributes may have) shows -- unless *only what the layers show*
 is ticked.
 
 **3. One table.**  The moved localizations of all ROIs go into one table,
 each with `roi_id`, the number of the ROI it came from.  The table keeps
-every other column, so a layer that filters on `channel` still shows one
+every other attribute, so a layer that filters on `channel` still shows one
 colour of a two-colour average.
 
 ```figure Twenty-five copies of an arrow of three labels (circles), each turned at random.  Left: four of them in their ROIs (green), with the line drawn along each (magenta).  Middle: superimposed on their centres only, the arrow is smeared into rings.  Right: turned by their lines as well, the three labels come back where they are.
@@ -156,7 +157,10 @@ guessed, measure the centre first and use *measured values*: `x_nm` and
 
 ### orientation.by
 *as it is* averages without turning: right for a structure without a
-direction, or one imaged always the same way round.
+direction, or one imaged always the same way round.  *the ROI's angle* is
+the angle each ROI was turned to in the ROI manager, whether or not
+*rotate* is ticked there -- the same turn that shows its structure along
+$x$ there puts it along $x$ in the average.
 
 ### filtered
 Off, as SMAP: every localization in the ROI, whatever the layers' filters.
@@ -171,7 +175,7 @@ session's table with the average; *Edit > Undo* brings the data back.
 ## Output
 
 A new file, *average of N ROIs*, holding the superimposed localizations
-with `roi_id` and `frame_in_file` beside their own columns.  The figure
+with `roi_id` and `frame_in_file` beside their own attributes.  The figure
 shows the average as a 2D histogram, with $x$ along the orientation, and
 its profiles along $x$ and $y$.  A sharp average with the structure's
 features in place is good; rings or a smear where the structure has
@@ -184,7 +188,8 @@ Based on SMAP's *AverageSites* and its variants *AverageSites_kinetochore*,
 *_window* and *_NPC* ([Ries 2020](https://doi.org/10.1038/s41592-020-0938-1)).
 
 * **One plugin, the centre and the turn as choices.**  *AverageSites* only
-  centres; *_window* and *_NPC* turn by the site's own rotation and a
+  centres; *_window* and *_NPC* turn by the site's own rotation (here *the
+  ROI's angle*, which a SMAP file's rotation line becomes) and a
   LocMoFit model; *_kinetochore* centres on a point of one annotation line
   and turns by the other, and draws images rather than writing a table.
   Here any of the centres goes with any of the turns.  LocMoFit's model is

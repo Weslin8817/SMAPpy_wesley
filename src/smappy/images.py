@@ -5,13 +5,13 @@ An `ImageData` sits at ``(x0, y0)`` in the coordinates of the table with a
 pixel of ``pixelsize`` (nm), and can be resampled onto any `FieldOfView`, so
 a viewer treats it like a rendered layer: the same LUT, contrast and gamma.
 
-Its **placement** moves it further: an affine map (3x3, nm) applied after
-that grid, which *Transform* sets (`smappy.transformation`) when an image
-rather than the localizations should move -- rotated, scaled, mirrored or
-shifted.  The pixels are never resampled for it: the view looks each of its
-pixels up through the inverse, so a move is lossless and undone exactly.
-``x0``, ``y0`` and the pixel size stay what the file says, and the Render
-tab's fields still set them.
+``x0``, ``y0`` and the pixel size are what the file says, and the Render
+tab's fields set them.  Anything more -- a turn, a mirror, a channel map --
+is *Transform*'s, which resamples the image into a new one
+(`transformation.transform_image`).  An image once carried an affine
+*placement* for that, looked up through without resampling; it could not
+follow a projective bead map and was removed in 2026-11 (a file saved with
+one is resampled as it is read, `io.hdf5.load_images`).
 
 A stack says what its planes are -- ``axis`` "z" (a z-stack, with ``z0_nm``
 and ``z_step_nm``), "t" (a time series, ``frame_time_s``) or "" (not known,
@@ -54,9 +54,6 @@ class ImageData:
     kind: str = "image"
     # per plane: its camera frame number, -1 for an average; None for a file
     frames: Optional[np.ndarray] = None
-    # an affine map of the table's x, y (3x3, nm) after the grid above; None
-    # is where the grid puts it.  Set by Transform, never by resampling.
-    placement: Optional[np.ndarray] = None
 
     @classmethod
     def empty(cls) -> "ImageData":
@@ -251,29 +248,16 @@ class ImageData:
     @property
     def grid(self) -> np.ndarray:
         """Pixel (column, row) -- the outer edge of pixel (0, 0) at (0, 0) --
-        to table x, y: the grid and then the placement, as one 3x3."""
+        to table x, y, as a 3x3."""
         px, py = self.pixelsize_xy
-        m = np.array([[px, 0.0, self.x0], [0.0, py, self.y0], [0.0, 0.0, 1.0]])
-        return m if self.placement is None else np.asarray(self.placement) @ m
-
-    def place(self, matrix: np.ndarray) -> None:
-        """Move the image by ``matrix`` (3x3 affine, nm) after where it is."""
-        current = np.eye(3) if self.placement is None else np.asarray(self.placement)
-        moved = np.asarray(matrix, float) @ current
-        self.placement = None if np.allclose(moved, np.eye(3), atol=1e-12) else moved
+        return np.array([[px, 0.0, self.x0], [0.0, py, self.y0], [0.0, 0.0, 1.0]])
 
     @property
     def bounds(self) -> Tuple[float, float, float, float]:
-        """(x0, y0, x1, y1) covered by the pixels -- of the placed corners,
-        when the placement turns the image."""
+        """(x0, y0, x1, y1) covered by the pixels."""
         ny, nx = self.shape
         px, py = self.pixelsize_xy
-        if self.placement is None:
-            return (self.x0, self.y0, self.x0 + nx * px, self.y0 + ny * py)
-        corners = self.grid @ np.array([[0, nx, 0, nx], [0, 0, ny, ny], [1, 1, 1, 1]],
-                                       float)
-        return (float(corners[0].min()), float(corners[1].min()),
-                float(corners[0].max()), float(corners[1].max()))
+        return (self.x0, self.y0, self.x0 + nx * px, self.y0 + ny * py)
 
     def resample(self, fov: FieldOfView, frame: Optional[int] = None,
                  plane: Optional[np.ndarray] = None) -> RenderedImage:
@@ -293,9 +277,6 @@ class ImageData:
         px, py = self.pixelsize_xy
         xs = fov.x0 + (np.arange(fov.nx) + 0.5) * fov.pixelsize
         ys = fov.y0 + (np.arange(fov.ny) + 0.5) * fov.pixelsize
-        if self.placement is not None:
-            return RenderedImage(fov, self._placed(plane, xs, ys), None, n_locs=0,
-                                 count_area=PER_UM2)
         ix = np.floor((xs - self.x0) / px).astype(np.int64)
         iy = np.floor((ys - self.y0) / py).astype(np.int64)
         okx, oky = (ix >= 0) & (ix < nx), (iy >= 0) & (iy < ny)
@@ -306,11 +287,6 @@ class ImageData:
         # a camera's values are as they are at every zoom: an absolute
         # maximum is one of them, not a density (`render.absolute_imax`)
         return RenderedImage(fov, out, None, n_locs=0, count_area=PER_UM2)
-
-    def _placed(self, plane: np.ndarray, xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
-        """Nearest neighbour through the placement: each view pixel's centre
-        taken back to the image's pixels, the grid no longer separable."""
-        return self.values_at(xs[None, :], ys[:, None], plane=plane)
 
     def values_at(self, x, y, frame: Optional[int] = None,
                   plane: Optional[np.ndarray] = None) -> np.ndarray:
@@ -336,6 +312,69 @@ class ImageData:
             sub = np.asarray(plane[rows.min():rows.max() + 1], np.float32)
             out[ok] = sub[iy[ok] - rows.min(), ix[ok]]
         return out
+
+
+def shown_images(session) -> List["ImageData"]:
+    """The session's images a plugin can be pointed at by name: every source
+    but a layer's placeholder (`ImageData.empty`)."""
+    return [im for im in (getattr(session, "images", None) or []) if not im.is_empty]
+
+
+def find_image(session, name: str = "") -> Optional["ImageData"]:
+    """The image called ``name``; "" is the one the first image layer shows,
+    else the first image.  None when the session has none; a name it does
+    not have is refused, naming those it has."""
+    images = shown_images(session)
+    if name:
+        for im in images:
+            if im.name == name:
+                return im
+        raise ValueError(f"no image called {name!r}; the session has "
+                         + (", ".join(repr(im.name) for im in images) or "none"))
+    for layer in getattr(session, "layers", None) or []:
+        if layer.is_image and layer.image is not None and not layer.image.is_empty:
+            return layer.image
+    return images[0] if images else None
+
+
+def save_tiff(image: "ImageData", path, plane: Optional[int] = None) -> Path:
+    """``image`` as a 32-bit float TIFF that ImageJ and `load_images` read
+    back as it was: the pixel size in the resolution tags (µm, ImageJ's
+    unit), where it lies (``x0``, ``y0`` in nm, which `load_images` reads),
+    and a stack's planes as z (with the step) or time when it knows which.
+
+    ``plane`` writes that one plane; None writes every plane.  Float, never
+    scaled to 8 or 16 bits: an error map or a camera frame is a measurement,
+    and *Save image* is there for a picture.
+    """
+    import tifffile
+
+    path = Path(path)
+    if path.suffix.lower() not in (".tif", ".tiff"):
+        path = path.with_suffix(".tif")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if plane is None:
+        data = image.volume() if image.n_frames > 1 else np.asarray(image.plane_at(0))
+    else:
+        data = np.asarray(image.plane_at(plane))
+    data = np.ascontiguousarray(data, np.float32)
+    px, py = image.pixelsize_xy
+    metadata = {"unit": "um", "x0": float(image.x0), "y0": float(image.y0)}
+    if data.ndim == 3:
+        if image.is_zstack:
+            metadata["axes"] = "ZYX"
+            metadata["spacing"] = float(image.z_step_nm) / 1000.0
+        elif image.axis == "t":
+            metadata["axes"] = "TYX"
+            if image.frame_time_s:
+                metadata["finterval"] = float(image.frame_time_s)
+        else:
+            metadata["axes"] = "ZYX"
+    else:
+        metadata["axes"] = "YX"
+    tifffile.imwrite(str(path), data, imagej=True,
+                     resolution=(1000.0 / px, 1000.0 / py), metadata=metadata)
+    return path
 
 
 def load_image(path, pixelsize: Optional[float] = None, x0: float = 0.0,

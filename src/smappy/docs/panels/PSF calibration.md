@@ -1,26 +1,33 @@
 ---
 title: PSF calibration
-summary: Makes the PSF calibration the Spline 3D fitters read, by one of three methods -- the bead average or a physical model of the microscope's pupil learnt with uiPSF v2 from bead z-stacks, or that model learnt in situ from the blinking molecules of a measurement -- or, as a fourth, the curves of an elliptical Gaussian's widths in z that Astigmatic z reads, or, in the 4Pi mode, a 4Pi model for Spline 4Pi from 4Pi bead scans, and shows what each found and how well it fits.
+summary: Makes the PSF calibration the Spline 3D fitters read, from beads in a z stack, from single molecules on the coverslip in a z stack, or in situ from the blinking molecules of a measurement -- the bead average or a physical model of the microscope's pupil learnt with uiPSF v2 -- or, as a fourth, the curves of an elliptical Gaussian's widths in z that Astigmatic z reads, or, in the 4Pi mode, a 4Pi model for Spline 4Pi from 4Pi bead scans or in situ from a 4Pi movie, and shows what each found and how well it fits.
 widget: smappy.calibrate.psf_window.PSFCalibrationWindow
-covers: [smappy.calibrate.pupil.half_split_uncertainty, smappy.calibrate.pupil.fit_quality, smappy.calibrate.plots.draw_pupil_fit_quality, smappy.torch_install.command, smappy.calibrate.psf_methods.BeadAverage, smappy.calibrate.psf_methods.PupilModel, smappy.calibrate.pupil.run_calibration, smappy.calibrate.pupil.bead_rois, smappy.calibrate.pupil.single_rois, smappy.calibrate.pupil.dual_rois, smappy.calibrate.pupil.spline_calibration, smappy.calibrate.pupil.dual_calibration, smappy.calibrate.pupil.save, smappy.calibrate.pupil.OpticsSettings, smappy.calibrate.pupil.BeadSettings, smappy.calibrate.pupil.learns_tilt, uipsf.diagnostics.figures.coverslip_tilt, smappy.calibrate.core.find_stack_beads, smappy.calibrate.psf_window.PSFCalibrationWindow, smappy.calibrate.pupil.estimate_seconds, smappy.calibrate.psf_methods.LearningProgress, smappy.calibrate.model_views.average_views, smappy.calibrate.model_views.pupil_views, smappy.calibrate.model_views.draw_model_vs_data, smappy.calibrate.model_views.planes, smappy.calibrate.stack_browser.StackBrowser, smappy.calibrate.stack_view.StackViewer, smappy.calibrate.pupil.covered_z_nm, smappy.calibrate.psf_methods.InSitu, smappy.calibrate.psf_methods.EllipticalGaussian, smappy.calibrate.elliptical.bead_widths, smappy.calibrate.elliptical.align_beads, smappy.calibrate.elliptical.calibrate_widths, smappy.calibrate.elliptical.save_path, smappy.calibrate.elliptical.EllipticalCalibrationSettings, smappy.calibrate.insitu_run.run_insitu, smappy.calibrate.insitu_run.movie_rois, smappy.calibrate.insitu_run.block_order, smappy.calibrate.insitu_run.enough, smappy.calibrate.insitu_run.start_astigmatism, smappy.calibrate.insitu_run.held_pupil, smappy.microscope_db.gamma_of, smappy.calibrate.insitu.quotas, smappy.calibrate.insitu_run.insitu_spline, smappy.calibrate.insitu_run.InSituModelSettings, smappy.calibrate.insitu.InSituSettings, smappy.calibrate.insitu.select, smappy.calibrate.insitu_views.draw_z_bins, smappy.calibrate.insitu_views.draw_rounds, smappy.calibrate.insitu_views.model_vs_data, uipsf.workflows.insitu_rounds.calibrate_insitu, uipsf.workflows.insitu_rounds.coverslip_edge, uipsf.workflows.insitu_rounds.focus_from_data, uipsf.workflows.insitu.twin, smappy.calibrate.psf_methods.FourPiPupil, smappy.calibrate.psf_methods.FourPiAverage, smappy.calibrate.psf_methods.for_mode, smappy.calibrate.fourpi_beads.average_model, smappy.fourpi.iab_from_beads, smappy.calibrate.fourpi_beads.scan_beads, smappy.calibrate.fourpi_beads.read_scan, smappy.calibrate.fourpi_beads.scan_layout, smappy.calibrate.fourpi_beads.scan_step_nm, smappy.calibrate.fourpi_beads.bead_fits, smappy.calibrate.fourpi_beads.FourPiBeadSettings]
+covers: [smappy.drawn_region.keep, smappy.gui.region_editor.RegionEditor, smappy.calibrate.psf_run.with_region, smappy.calibrate.pupil.half_split_uncertainty, smappy.calibrate.pupil.fit_quality, smappy.calibrate.plots.draw_pupil_fit_quality, smappy.torch_install.command, smappy.torch_install.cpu_build_on_nvidia, uipsf.device.describe, smappy.calibrate.psf_methods.BeadAverage, smappy.calibrate.psf_methods.PupilModel, smappy.calibrate.pupil.run_calibration, smappy.calibrate.pupil.bead_rois, smappy.calibrate.pupil.single_rois, smappy.calibrate.pupil.dual_rois, smappy.calibrate.pupil.spline_calibration, smappy.calibrate.pupil.dual_calibration, smappy.calibrate.pupil.save, smappy.calibrate.saved_run.write, smappy.calibrate.saved_run.load, smappy.calibrate.saved_run.find_sources, smappy.calibrate.pupil.bead_size_warning, smappy.calibrate.pupil.OpticsSettings, smappy.calibrate.pupil.BeadSettings, smappy.calibrate.pupil.learns_tilt, uipsf.diagnostics.figures.coverslip_tilt, smappy.calibrate.core.find_stack_beads, smappy.calibrate.psf_window.PSFCalibrationWindow, smappy.calibrate.pupil.estimate_seconds, smappy.calibrate.psf_methods.LearningProgress, smappy.calibrate.model_views.average_views, smappy.calibrate.model_views.pupil_views, smappy.calibrate.model_views.draw_model_vs_data, smappy.calibrate.model_views.planes, smappy.calibrate.stack_browser.StackBrowser, smappy.calibrate.stack_view.StackViewer, smappy.calibrate.pupil.covered_z_nm, smappy.calibrate.psf_methods.InSitu, smappy.calibrate.psf_methods.EllipticalGaussian, smappy.calibrate.elliptical.bead_widths, smappy.calibrate.elliptical.align_beads, smappy.calibrate.elliptical.calibrate_widths, smappy.calibrate.elliptical.save_path, smappy.calibrate.elliptical.EllipticalCalibrationSettings, smappy.calibrate.insitu_run.run_insitu, smappy.calibrate.insitu_run.movie_rois, smappy.calibrate.insitu_run.block_order, smappy.calibrate.insitu_run.enough, smappy.calibrate.insitu_run.start_astigmatism, smappy.calibrate.insitu_run.held_pupil, smappy.microscope_db.gamma_of, smappy.calibrate.insitu.quotas, smappy.calibrate.insitu_run.insitu_spline, smappy.calibrate.insitu_run.InSituModelSettings, smappy.calibrate.insitu.InSituSettings, smappy.calibrate.insitu.select, smappy.calibrate.insitu_views.draw_z_bins, smappy.calibrate.insitu_views.draw_rounds, smappy.calibrate.insitu_views.model_vs_data, uipsf.workflows.insitu_rounds.calibrate_insitu, uipsf.workflows.insitu_rounds.coverslip_edge, uipsf.workflows.insitu_rounds.focus_from_data, uipsf.workflows.insitu.twin, smappy.calibrate.psf_methods.FourPiPupil, smappy.calibrate.psf_methods.FourPiAverage, smappy.calibrate.psf_methods.FourPiInSitu, smappy.calibrate.fourpi_insitu.run_insitu, smappy.calibrate.fourpi_insitu.choose, smappy.calibrate.fourpi_insitu.cut, uipsf.workflows.fourpi_insitu.learn_insitu, uipsf.workflows.fourpi_insitu.localise, uipsf.workflows.fourpi_insitu.outliers, smappy.calibrate.psf_methods.for_mode, smappy.calibrate.fourpi_beads.average_model, smappy.fourpi.iab_from_beads, smappy.calibrate.fourpi_beads.scan_beads, smappy.calibrate.fourpi_beads.read_scan, smappy.calibrate.fourpi_beads.scan_layout, smappy.calibrate.fourpi_beads.scan_step_nm, smappy.calibrate.fourpi_beads.bead_fits, smappy.calibrate.fourpi_beads.FourPiBeadSettings, smappy.calibrate.psf_methods.MoleculeStack, smappy.calibrate.psf_methods.MoleculeElliptical, smappy.calibrate.psf_methods.methods_of, smappy.calibrate.molecule_stack.molecule_rois, smappy.calibrate.molecule_stack.read_file, smappy.calibrate.molecule_stack.stage_z_um, smappy.calibrate.molecule_stack.split_sweeps, smappy.calibrate.molecule_stack.width_curve, smappy.calibrate.molecule_stack.focus_of, smappy.calibrate.molecule_stack.detect, smappy.calibrate.molecule_stack.select, smappy.calibrate.molecule_stack.draw, smappy.calibrate.molecule_stack.illumination_radius, smappy.calibrate.molecule_stack.molecule_widths, smappy.calibrate.molecule_stack.MoleculeStackSettings, smappy.calibrate.molecule_dual.dual_molecule_rois, smappy.calibrate.molecule_dual.registration_from_molecules, smappy.calibrate.molecule_stack_run.run_molecule_stack, smappy.calibrate.molecule_stack_run.spline_range, smappy.calibrate.molecule_stack_run.estimate_seconds, smappy.calibrate.molecule_views.draw_selection, smappy.calibrate.molecule_views.draw_z_check, smappy.calibrate.molecule_views.draw_foci, smappy.calibrate.molecule_views.model_vs_data, smappy.calibrate.focal_planes.focal_planes, smappy.calibrate.focal_planes.widths_px, uipsf.diagnostics.field.field_maps, uipsf.diagnostics.field.map_items, uipsf.diagnostics.field.pair_vector, uipsf.diagnostics.figures.draw_field_maps, smappy.calibrate.pupil.hold_gamma, uipsf.model.build.spec_held, uipsf.workflows.molecule_stack.learn_molecule_stack, uipsf.workflows.molecule_stack.z_check, uipsf.workflows.molecule_stack.molecule_chunk, uipsf.model.geometry.CoverslipStackGeometry]
 ---
 
 ## What it does
 
 A 3D fit needs to know what one molecule looks like at every height, the
-*point spread function* (PSF).  This window makes that calibration by one of
-three methods (*method*):
+*point spread function* (PSF).  This window makes that calibration from one of
+three samples (*sample*), each offering the methods that fit it (*method*):
 
-* **bead average**: the beads are aligned onto one another, averaged and
-  smoothed -- the [bead calibration](plugin:Panels/Bead calibration)'s
-  method, with its settings, pages and fit quality, explained on its page;
-* **pupil model (uiPSF)**: the PSF is learnt as a **model of the optics**,
-  explained here;
-* **in situ (blinking molecules)**: the same model learnt from the blinking
-  molecules of a measurement itself, with no beads (*In situ*, below).
+* **beads in a z stack**: fluorescent beads on the coverslip, imaged while the
+  objective steps through focus.  Methods: the **bead average** -- the beads
+  aligned onto one another, averaged and smoothed, the
+  the old bead calibration's method, explained on
+  [its page](plugin:Panels/Bead average) -- the **pupil model (uiPSF)**, the PSF learnt as a **model of
+  the optics**, explained here, and the elliptical Gaussian;
+* **molecules on the coverslip in a z stack**: single dye molecules stuck to
+  the coverslip in blinking buffer, imaged through repeated z sweeps.  The
+  pupil model learnt from them, and the elliptical Gaussian (*Molecules on the
+  coverslip*, below);
+* **blinking molecules in the sample (in situ)**: the pupil model learnt from
+  the blinking molecules of a measurement itself, at one focus
+  (*pupil model (in situ)*: *In situ*, below).
 
-All three write the same kind of file and hand it to the same fitter, so they
-can be compared.  A fourth method makes no PSF at all:
+The pupil model writes the same kind of file from all three and hands it to
+the same fitter, so they can be compared; the in situ one is valid at the
+focus the data were imaged at.  One method makes no PSF at all:
 
 * **elliptical Gaussian**: how the two widths of an elliptical Gaussian fit
   change with z, for [Astigmatic z](plugin:Analysis/After fit/Astigmatic z),
@@ -52,8 +59,22 @@ data disagree.  Untick *save model* to only look.
 
 A calibration goes in two steps.  *Detect beads* finds the beads, rings them
 on the *Stacks* page and says how many there are and, for the pupil model,
-about how long learning them will take -- so a run of an afternoon is never
-started by accident.  *Calibrate* then learns from them; pressed first, it
+about how long learning them will take and how much memory it will hold at
+most -- so a run of an afternoon is never started by accident.  The memory is
+measured, not guessed: the model's work for one bead is run once and what it
+held is read from the system (the graphics card's own count on a Mac's GPU
+or a CUDA card), and learning then takes as many beads at a time as fit in
+80 % of the memory free at that moment -- half of the graphics card's free
+memory on a CUDA card -- counting each at 1.25 times what one bead held.
+Where even one bead does not fit, it is computed in smaller pieces (fewer
+Jacobian columns at once) until it does, and the line says so if it never
+does.  On a CUDA card the memory said is the card's own.  After a run the
+summary says when the card's memory ran out and its driver used system
+memory instead, which Windows does rather than fail, and which makes
+learning many times slower.  More memory only lets more beads go at once, which is hardly
+faster: 19 beads of 100 slices of 27 × 27 pixels on a laptop's GPU took 40 s
+in fours, about 2 GB a bead, where all at once had filled 32 GB and swapped.
+When a run ends, the memory it used is handed back to the computer.  *Calibrate* then learns from them; pressed first, it
 detects too.  Pressed again after a change, it calibrates with the settings
 as they are then.  A bar shows how far the run is and about how long it has left.
 
@@ -62,19 +83,50 @@ with one too old, *Install PyTorch* installs the right build for the computer
 (for Apple's GPU, an NVIDIA card or the CPU) into the Python running SMAPpy;
 the window also shows the command to type instead.  The bead average works
 without it.  It uses the
-GPU where PyTorch finds one (NVIDIA, or Apple's).
+GPU where PyTorch finds one (NVIDIA, or Apple's), and the line *Detect* writes
+says where: *learnt on the graphics card*, *on Apple's GPU* or *on the CPU*.
+A PyTorch built for the CPU only on a computer with an NVIDIA card -- a plain
+`pip install torch` on Windows brings that one -- works, several times
+slower; the window says so and offers *Install PyTorch* to replace it with
+the card's build.
 
 ## How it works
 
 This section and the next describe the pupil model from beads; in situ
-learning has its own section after them, and the bead average's are on the
-[bead calibration's page](plugin:Panels/Bead calibration).
+learning has its own section after them, and the bead average's are on
+[its own page](plugin:Panels/Bead average).
 
 **Looking at the stacks.**  The *Stacks* page shows each added file as it was
 recorded, one plane at a time, with a slider for the file and one for the
 plane.  After *Detect beads* each bead found is ringed and numbered with its
-row in the table; after a calibration the ring's colour says whether it was
-used (blue) or rejected (red).  Clicking a ring selects the bead.
+row in the table: cyan, or red for one *too dim* or a *double?*; after a
+calibration the ring's colour says whether it was used (blue), excluded
+(grey) or rejected (red).  A mark made in the table and not yet applied by
+*Calibrate* dashes the ring, in the colour it will take.  Clicking a ring
+selects the bead.  Molecules' z sweeps and in situ's movies are shown frame
+by frame instead: every frame until the molecules are detected, then only
+the frames they were found on, each ringed on its own frame.  A z sweep's
+frame also shows its sweep and the stage's z, read from the file's
+metadata.  Each plane has its own contrast, unless *same contrast in
+every plane* is ticked: then one contrast for the whole stack shows how the
+beads dim away from focus.
+
+**Where to look.**  Dim beads at the edge of the field, a clump, scattered
+light along a split chip's seam: a *fit region* drawn on the *Stacks* page
+keeps them out, as the fitters' fit region does on their Preview, and in the
+same way.  Press *fit in: rectangle* or *leave out: rectangle* above the
+plane and drag; a right-click on a button chooses an ellipse or a polygon
+instead.  Drawn shapes stay editable -- drag a handle or the inside, or
+right-click one to change it or delete it -- and a right-click on empty space
+offers *clear all regions*.  Spots are found over the whole image, then only
+those inside a shape to fit in (anywhere, when there is none) and in no
+shape left out are used.  The region holds for every method -- the beads,
+the molecules on the coverslip, in situ and the 4Pi scans -- and for every
+file, in the files' pixels.  On a split chip a shape drawn on one channel is
+copied onto the other, where the same part of the sample lies.  Drawn after
+*Detect beads*, it marks the beads it leaves out at once (dashed, *exclude on
+Calibrate*) and lets them in again when it is changed, so *Calibrate* uses it
+without detecting again; in situ, which marks nothing, says to detect again.
 
 **Finding the beads** is the bead calibration's own: the same detection, the
 same settings under *beads*, the same verdict on each bead's brightness.  Of
@@ -84,8 +136,12 @@ fainter than the typical bead (below it divided by the square root of
 light, so a crowd of specks does not pull it down) is a speck, not a bead,
 and its fit would be noise.  A pair of two channels is judged by its light
 in both together.  Specks do not cost a bead its isolation either, so a lower
-*threshold* finds more beads rather than fewer.  A *too bright* bead is kept and judged by its fit, which
-shows a doublet.  The camera's numbers come from the camera database, as a fit of
+*threshold* finds more beads rather than fewer.  A second bead the detection's
+smoothing merged into the first costs it its isolation, and a bead whose shape
+is far from the others' -- two beads closer than any search can split -- is
+marked *double?* and excluded on Calibrate, a dashed red ring, where space
+lets it in again -- in two channels a pair, when either channel's bead is one (the bead calibration's page says how both are found).  A
+*too bright* bead is kept and judged by its fit, which shows a doublet.  The camera's numbers come from the camera database, as a fit of
 the same files would take them.
 
 **Cutting** one box of raw pixels around each bead, converted to photons, with
@@ -157,8 +213,25 @@ point on the central pixel is computed on a grid through the z range every
 used bead covers,
 each pixel as the model saw it when it learnt, and normalised as the bead
 average is.
-The calibration and the model file go beside the stacks, named as the bead
-calibration names them, and the calibration goes to the fitter.
+The calibration goes beside the stacks, named as the bead calibration names
+it, with the model inside the same file, and goes to the fitter.  One file:
+the spline cannot be copied without the model it was drawn from, which
+Spline 3D's *focus* and in situ read, and *start from* starts from.  A calibration
+saved before November 2026 has its model in a `.uipsf.h5` file beside it;
+that is still read.
+
+**What the file keeps of the run.**  For the pupil model and the bead average,
+one channel or two, the calibration also keeps what this window showed of it,
+so that *Open calibration...* can show it again when its beads are long gone:
+the settings of every section the method read, where each bead stack was
+(its path, its path from the calibration's folder, its size), the bead table
+and where each bead was, the averaged data and model of *Model vs data*, the
+fit quality, where the spline is narrowest in x and in y (*CRLB*), and, for
+the pupil model, its bead map and the *start from* model it began with; a
+field-dependent model's *Aberration map* is drawn again from the model and
+the bead positions the file holds anyway.  A few hundred kB, written after every save, *Save
+as...* and *Uncertainty from halves...*.  A single bead's own volume is not
+kept: it is the stacks', and comes back with them.
 
 ## In detail
 
@@ -214,7 +287,8 @@ rather than reading without the tilt.
 
 The likelihood is Poisson with the camera's read noise added as a shifted
 Poisson, SMAPpy's own fitters' likelihood; with EM gain, the excess noise
-factor 2.  Slices closer than 50 nm are thinned for learning.  The first
+factor 2.  Slices closer than *largest z step* (50 nm) are thinned for learning,
+and with *learn z range* only the slices that near the focus are kept.  The first
 stage frees the modes up to radial order 4 and stops early; the second frees
 all of them up to *Zernike order* (auto: 6).
 
@@ -233,6 +307,19 @@ in both colours, both media and with and without the 3D lens.  An asymmetric
 magnitude is left out: learnt freely it gains likelihood on every set, but
 held at what the other sets learnt it costs as much as it gained -- it
 follows the acquisition, not the objective.
+
+*minimal, γ held* is the same pupil with γ not learnt but held, as in situ
+holds it: from *start from* when that is a minimal model (with the NA it
+learnt, if it learnt one), else from the pupil kept with the beads'
+microscope, else from the microscope's entry (its *gamma*).  With none of
+these the run stops and says so: a γ chosen to be held is never guessed, and
+*minimal* learns it.  It is for beads that do not determine γ well -- few or
+dim beads, a short stack -- or to compare calibrations of one objective at one
+γ; γ is the objective's, the same over days and colours (on M5's beads
+0.32–0.41).  The ring's h is still learnt; *learn NA* still learns the NA,
+now against the held γ, which a held NA with a learnt γ never does
+(γ and the aperture trade).  The molecules on the coverslip offer it too; 4Pi
+does not.
 
 The magnitude can instead be 1 plus Zernike modes: all of them up to the
 order (*Zernike*), only the rotationally symmetric ones (*symmetric Zernike*:
@@ -272,6 +359,24 @@ that each channel's share of the light is the learnt one.  The pixels are not
 integrated again: the model's blur already holds them, and integrating once more
 widened the spline's PSF, which pulled Spline 3D's z in by 1 % and bent it by
 up to 7 nm against the model's own localisation of the same beads.
+
+**The focal separation** is read from the saved spline, at its planes (all
+but the outermost), as the fitter evaluates it in its 13 px box: the PSF
+summed onto x and onto y, a Gaussian with an offset fitted to each profile
+(the offset takes the defocused rings and wings a second moment would count
+as width), the plane of the least σ refined by a parabola through it and its
+neighbours on a fifth of the plane spacing.  A minimum at an end of the range
+is none.  On simulated beads with the focal lines 600 nm apart it found 612 nm.
+
+**The aberration map** evaluates the field's polynomial on a grid of up to
+25 points along the longer side of the used beads' span, adds it to the
+centre's coefficients and draws each place's pupil phase, held modes
+included; the RMS is the phase's spread over the aperture.  A pair of modes
+of one radial order n and azimuthal order m (cos mφ, sin mφ, coefficients
+c and s) is one aberration of size A = √(c² + s²) turned to θ = atan2(s, c)/m:
+for astigmatism (m = 2) the axis along which the wavefront is advanced, for
+coma (m = 1) its direction.  A family's variation is its largest departure
+over the grid from its mean.
 
 In *Model vs data* the beads' images come from the learning itself: the used
 beads' fitted positions, photons and backgrounds, and the other beads
@@ -378,8 +483,12 @@ threshold* of the brightest one, both of any two closer than *isolation*.
 A bead brighter or dimmer than the median one by more than *outlier factor*
 is marked excluded in the table, where it can be let in again.  The channels are
 registered from the same images (an affine map from a few beads, a
-projective one from eight or more), and every channel's box (*box*) is cut
-where the registration puts the bead.
+projective one from eight or more, a shift where the beads all sit in one
+place), or, by *registration*, from a field of beads or a saved
+registration; every channel's box (*box*) is cut where the registration
+puts the bead.  A file in a scan's folder that the channels do not fit (a
+crop of one channel saved beside the scan) is left out, and the progress
+says so.
 
 **3. The model,** by the method:
 - **pupil model (uiPSF):** uiPSF's 4Pi pupil model.  One pupil per objective,
@@ -457,6 +566,206 @@ the 4Pi-SMS example's microscope (660 nm, 100 nm pixels, against 600 nm and
 with its own, a coherence of 0.77–0.83.
 The bead average needs no check: its period is the beads'.
 
+## 4Pi in situ
+
+With the sample set to *blinking molecules in the sample (in situ)* and the
+mode to *4Pi*, the window learns the 4Pi pupil model from the movie's own
+molecules, starting from a pupil model learnt from beads.  A bead model is the
+instrument on the day of the beads, through a bead sample; in situ adapts it
+to the sample and the day of the movie: the aberrations a sample adds, the
+coherence, the channels' maps and phase offsets, the objectives' axial
+misalignment.
+
+**1. The molecules** come from a fit of the movie with the bead model: the
+*localizations* given (a [Spline 4Pi](plugin:Localize/Spline 4Pi) fit of
+these movies with that model), or, if none, a fit made here of the first
+*frames fitted* frames with the section's *channels*.  Of these, molecules
+brighter than *min photons* (the brighter half on 0), inside the model's z
+range less *z margin*, and alone -- no other localization within *alone within*
+boxes, in their frame and *alone over* frames beside it -- are taken, spread evenly over
+z in *z bins* bins, up to *molecules*.  Each is cut in every channel where the
+fit's layout puts it, in boxes of *box* pixels.
+
+**2. *held out*** of them are put aside.  The rest are learnt from: each
+molecule localised on the bead model (x, y, z, its own cavity phase, photons,
+backgrounds) from its fitted z and from a fringe period above and below, since
+a molecule's z has an optimum on every fringe; those whose fit is poor are
+left out; then the channels' maps, the objectives' misalignment and each
+channel's coherence, balance, share and phase offset are learnt together with
+every molecule -- with *learn* on *everything* also both objectives' pupils
+and the blur, the lateral misalignment then held by a tight prior.  This is
+done *rounds* times.  The objectives' apodisation and the buffer's index are
+kept from the bead model.  While learning, each
+molecule's interference phase is held near the cavity's -- the phase all
+molecules of a frame share, found from the molecules themselves in windows of
+1000 frames, with a tilt over the field -- within *cavity tie* (0: each its
+own).  Without it a molecule's phase and its z trade freely, and nothing holds
+the model's z axis: on a tubulin movie the envelope's z warped and the share of
+uncertain fringes doubled.
+
+**3. The held-out molecules judge the result**: each is localised on the bead
+model and on the in-situ model, and the summary says how many nats per
+molecule the in-situ model explains them better, and how many of them it puts
+on another fringe than the bead model does.  A line says to keep the bead
+model when it explains them no better, and warns when more than 5 % change
+fringe or the fringe period moved by more than 2 %: a better likelihood alone
+is no proof of better z.  The model is saved for Spline 4Pi as
+`<name>_insitu_4pi.h5`.
+
+The pages are *Pupils* (the learnt objectives) beside *Bead model's pupils*,
+*Model* as for beads, *Molecules* -- their z from the bead model's fit and as
+in situ localises them -- and *Parameters*, the bead model's numbers and the
+in-situ model's side by side.
+
+**What to expect** (docs/4pi.md §27).  On the Ries-lab Nup96 movie, index-matched
+and near the coverslip, in situ explained held-out molecules better by 4 nats
+each, but measured the pores no better than a good bead model of the same
+instrument: the rings' separation, the share of uncertain fringes and the
+agreement of the envelope's and the phase's z were all the same.  Its
+coherence rose from 0.8 to 0.96, which makes the precisions it claims smaller
+than its scatter shows; check *4Pi z*'s line, the envelope's scatter against
+its error, before taking them at their word.  In situ should matter more where
+the bead model is wrong: a buffer of another index, a deep sample, beads from
+another day, or only a few.  On a dense tubulin movie with a bead model from
+three one-bead scans (docs/4pi.md §29), in situ explained held-out molecules
+better by 97 nats each and still measured no better than the beads: it widened
+the PSF and lowered the coherence to take up neighbours' light in the boxes.
+Fit the movie with both models and compare *4Pi z*'s uncertain fringes before
+keeping it.  Learnt from molecules alone within 1.5 boxes and a frame either side,
+with *learn* set to *maps, misalignment, channels* (§34), the same movie's misfits
+in *4Pi z*'s *channels* figure and Spline 4Pi's Preview mostly went, and z
+measured as well as with the beads.
+
+## Molecules on the coverslip
+
+Beads are not single molecules.  A bead's dye sits in polystyrene up to its
+diameter above the glass, the bead's size blurs the PSF along z, and the
+light a molecule right at the glass sends beyond the critical angle -- the
+supercritical-angle fluorescence (SAF), part of a high-NA objective's
+image -- is a bead's only in part.  Molecules stuck to the coverslip have
+none of this: they are what a single-molecule fit sees.  With the sample
+*molecules on the coverslip in a z stack*, the pupil model is learnt from
+them: dye molecules (AF647 on M5, for instance) on a clean coverslip in
+blinking buffer, imaged while the stage sweeps through focus again and again
+-- 41 frames at 50 nm over ±1 µm, 10 to 15 sweeps per file, one frame per
+step.  A molecule blinks on for a frame or a few, so each detection is its
+own emitter, as in situ; but its height is known, as a bead's: it is on the
+glass, and the stage says where the focus was.
+
+**Reading.**  The stage's z of every frame comes from the files themselves:
+Micro-Manager's `ZPositionUm` (NDTiff, MMStack) or an OME-TIFF's
+`PositionZ`.  The frames are cut into sweeps where z turns back or jumps, so
+sweeps upwards, downwards or both in turn are each a sweep.  A file without
+a recorded z needs *z step* and *frames per sweep*.
+
+**What a molecule should look like.**  Every frame is searched with a
+difference of Gaussians and each spot fitted with an elliptical Gaussian.
+Each file's focus is where the spots are round (σx = σy, behind a
+cylindrical lens) or smallest (without one), and the median widths of the
+brighter half of each z step, against the distance from that focus, are the
+*width curve*: the spot each frame should show.
+
+**Finding them.**  Each frame is filtered with the spot of its own defocus --
+an elliptical Gaussian of the curve's widths, its mean subtracted so that a
+flat background cancels -- and a peak above *significance* robust standard
+deviations of the filtered frame is a candidate.  A spot 1 µm out of focus,
+dim at its peak, is found at its own size.  Only molecules inside the
+illuminated circle count (*illumination radius*): the illumination is a
+circle a little larger than the image's inscribed circle, and the corners
+are dark and full of false detections.
+
+**Choosing them**, stringently, since free and loosely bound dye images too:
+the spot's Gaussian centred in its region (within 1.5 pixels, or the
+curve's width where that is wider), its widths within 30 % of the curve's
+on both axes (*shape*; twice that beyond 400 nm of defocus), no neighbour
+within reach with a fifth of its light (weaker ones are masked), its photons
+in one window for every z, set by the spots within 300 nm of focus: from
+half their median (a quarter beyond 400 nm, where the Gaussian counts a
+defocused spot's photons short) up to their bulk, since the brightest are
+overlaps.  Then at most *molecules* are drawn evenly over 100 nm bins of
+defocus, so that the far defocus, where fewer are found, keeps its share.
+
+Out of focus a spot is broader and its Gaussian less sure of its centre
+and widths, so those limits widen with it; and the molecules on the glass
+are one population at every z, so the brightness window is the in-focus
+spots'.  A window per defocus bin, as before, took its median from what
+that bin held, and far out of focus that was mostly overlaps and the
+brightest blinks, several times the in-focus median.  On M2's sweeps of
+November 2026 the defaults (with *significance* 3.5) found twice as many
+molecules beyond ±600 nm, and the model learnt from them described those
+molecules better.  The table counts
+them by state and rule; the *Stacks* page rings each on its frame.
+
+**The geometry.**  A molecule found in frame k of sweep s, at (u, v) on the
+field, is at defocus
+
+$$d = z_k - f_s - (a u + b v)$$
+
+with z_k the stage's z, f_s a **focus per sweep** (the stage drifts between
+sweeps, about ten seconds apart) and (a, b) the **focal plane's slope** --
+the coverslip's tilt, shared by all sweeps.  All molecules sit at one
+**height** h above the glass, their z in the sample: the dye's linker and
+whatever holds it.  It is held at 5 nm by default; *auto* under *more*
+(*height*) learns it from 0.  It is the sample's, never the
+microscope's, and it is the only thing the supercritical (SAF) light sees:
+that light decays as $e^{-2\pi\kappa h}$ above the glass, κ its decay
+rate, so the height is told by how bright the outermost ring of the pupil
+is.  The focus, the plane's slope and a molecule's own offset only defocus
+it.  The phase a molecule at h carries is the same for all of them, so the
+pupil and the foci take it up rather than the height.
+
+The model saved is the objective's: the learnt pupil with that phase taken
+out, kept as its Zernikes and h.  A fit then draws each molecule with the
+whole physics of its own z -- its SAF and its phase -- and needs only one
+height per molecule.  Learnt, the height is told by the ring's brightness
+alone, which the pupil's magnitude can trade with: if it runs off, hold it.
+
+**Learning, in rounds.**  The pupil, the foci, the plane and the height are
+learnt as from beads -- the low orders first, molecules judged by how well
+they fit, then every mode.  Then each molecule is localised again on the
+learnt model with its z free, the **z check**: how far it lands from where
+the plane puts it, against the precision the model promises (the
+[CRLB](plugin:Panels/Glossary)).  A molecule more than three CRLBs and
+100 nm off is not on the glass, or not one molecule, and the next round learns
+without it, from the last model.  The rounds stop when the pupil no longer
+moves by more than its noise, or after three.
+
+**What it gives.**  A spline as the pupil model's from beads -- the PSF of a
+molecule at the learnt height against defocus, z = 0 in focus -- for
+[Spline 3D](plugin:Localize/Spline 3D) on *auto*, with its model inside the
+same file, which Spline 3D's focus model reads for data deeper in the sample.  The
+pages: *Selection* (the molecules by defocus and state), *z check* (the bend
+-- the median offset per 100 nm of defocus -- and the scatter, in CRLBs),
+*Foci and plane*, the pupil's pages as for beads (*CRLB* among them, the
+spline drawn at the molecules' height), and *Model vs data* per
+defocus bin.  On M5's AF647 (November 2026) the bend was about 5 nm rms over
+±600 nm and the scatter 1.75 CRLB; the bins at +900 and +1000 nm break away,
+which the spline's range on *auto* leaves out (it reaches to the 2nd and 98th
+percentiles of the molecules' defocus).
+
+**Dual colour.**  On a chip split into two channels, each gets its own width
+curve and detection, and the molecules are paired through the map between
+the channels: a dual bead calibration or a registration file
+(*registration*), or, left empty, measured from the molecules themselves, as
+a movie's registration is -- the chip cut into its channels as *channels*
+says (the microscope's entry, the arms' sides or regions in the
+[Microscope manager](plugin:Panels/Microscope manager), or a layout chosen
+by hand), each spot in the channel it lies in.  A
+molecule seen in one channel only keeps the region the map puts in the
+other.  One focus per sweep is shared by both channels; each
+channel learns its own pupil, and the map is refined.  It saves as a dual
+bead calibration does, for [Spline 3D 2C](plugin:Localize/Spline 3D 2C).
+
+**The elliptical Gaussian**, with this sample, fits each chosen molecule in
+the *fit box* with the elliptical Gaussian the data will be fitted with, its
+z the stage's from its file's focus, and fits the curves to all of them, for
+[Astigmatic z](plugin:Analysis/After fit/Astigmatic z).
+
+**Time.**  About 13 minutes for 4000 molecules over three rounds on a laptop's
+GPU (the first round most of it); *Detect molecules* says how long, from a
+timed pass of the model.  The memory a chunk of molecules takes is set from
+what the computer has free: about 120 MB per molecule of a 25-pixel region.
+
 ## In situ
 
 A PSF measured with beads on the coverslip is not quite the PSF of molecules
@@ -510,7 +819,7 @@ eight bead calibrations of different days, cameras and colours, and it is what
 keeps a bead's z straight through focus.  Learnt from molecules, it trades
 with the focus, so that two starts end a hundred nanometres apart.  And the
 finest aberrations, above the *Zernike order*, gain little over a bead
-model's.  So with *hold* on *the start's*, in situ takes the magnitude and the
+model's.  So with *learn* on *phase*, in situ takes the magnitude and the
 phase above the order from *start from*, or else from the objective's pupil
 kept with the microscope (*Add to microscope...*), and learns the rest: the
 phase up to the order, the blur, the focus.  From a *minimal* bead model the
@@ -529,7 +838,7 @@ the microscope has none is a nominal γ (0.36, from M5's beads) held, and the
 window warns: it matters.  On M2's January clathrin movie the beads' γ, 0.08,
 gave in situ the beads' astigmatism, and 0.36 gave a quarter of a radian more
 (and fitted the molecules a little better); on another M2 movie 0.36 cost 2
-nats per molecule.  With *hold* on *nothing*, γ is learnt from the molecules,
+nats per molecule.  With *learn* on *phase and apodisation*, γ is learnt from the molecules,
 and the focus is then pinned (*focus fit*), since the two cannot both be
 learnt.
 
@@ -560,23 +869,25 @@ status bar warns: the start's sign may have been wrong.
 ### bead stacks
 The files or folders of bead z-stacks, all learnt from together; for *in situ*
 the section is *movies*, the measurements' movies.  Several at once -- the
-folders of a few z-stacks, say -- with *Add folder...* (Cmd- or
-Ctrl-click), by dropping files or folders from the Finder or Explorer on the
-window, or on a Mac with *Add files...*, which takes files and folders
-together.  A blinking movie added for a bead method, or a bead z-stack for
-*in situ*, is said at once -- told apart by what Micro-Manager wrote, z
-slices or time points, else by length -- with the method that reads it
-offered, or the file removed.
+folders of a few z-stacks, say -- with *Add...* on a Mac, with *Select
+several folders...* (Cmd- or Ctrl-click), or by dropping files or folders
+from the Finder or Explorer on the window.  A folder gives every
+acquisition in it, as the batch finds them (a Micro-Manager series once, an
+NDTiff folder as one).  A blinking movie added for a bead method, or a bead
+z-stack for *in situ*, is said at once -- told apart by what Micro-Manager
+wrote, z slices or time points, else by length -- with the method that
+reads it offered, or the file removed.
 
-### Add files...
+### Add...
 Adds stacks.  On a Mac the system's open panel takes files and folders
 together, several at once (Cmd- or Shift-click), so the folders of a few
-z-stacks are added in one go, each searched as *Add folder...* searches it.
-On Windows and Linux it takes files only; drop folders on the window instead.
+z-stacks are added in one go.  On Windows and Linux it takes files only;
+add folders with the arrow beside it, or drop them on the window.
 
-### Add folder...
-Adds folders, several at once; with *search subdirectories* ticked, every
-acquisition inside them.
+### Select several folders...
+In the arrow beside *Add...*: adds folders, several at once (Cmd- or
+Ctrl-click); with *search subdirectories* ticked, every acquisition inside
+them.
 
 ### Remove
 Removes the selected entries.  Delete (or Backspace) on the list does the
@@ -587,31 +898,38 @@ list from there.
 Empties the list.
 
 ### search subdirectories
-Whether *Add folder...*, and a folder dropped on the window, looks inside the
-folder's subfolders.
+Whether a folder added -- by *Add...*, *Select several folders...* or a
+drop -- is searched in its subfolders too.
+
+### sample
+What the files show: *beads in a z stack*, *molecules on the coverslip in a z
+stack*, or *blinking molecules in the sample (in situ)*.  It decides which
+methods *method* offers.  Switching keeps the files and settings and clears
+the result.
 
 ### method
-*bead average*, *pupil model (uiPSF)*, *in situ (blinking molecules)* or
-*elliptical Gaussian*.  In the *4Pi* mode, the bead average and the pupil
-model.  The
-window shows only what the method reads.  Switching keeps the files and
-settings and clears the result.
+What the sample offers: for beads the *pupil model (uiPSF)*, the default,
+which models the PSF rather than averaging the beads' noise, the *bead
+average* and the *elliptical Gaussian*; for molecules on the coverslip the
+pupil model and the elliptical Gaussian; in situ, the *pupil model (in situ)*.
+The window shows only what the method reads.
 
 ### mode
 *Single channel*; *Dual colour* for a camera split into two halves, a PSF
 per half and the transformation between them; or *4Pi*, four phase images
 of a 4Pi microscope (*4Pi*).  The pupil model learns a pupil per channel,
-with the photon share and the focus offset.  In situ and the elliptical
-Gaussian are single-channel only: choosing them goes back to it.
+with the photon share and the focus offset.  Only the modes the method has
+are offered: in situ and the elliptical Gaussian are single-channel; the
+molecules on the coverslip single channel and dual colour.
 
 ### start from
-Pupil model only, under *model*.  A previous model of this microscope: its `.uipsf.h5` file, or the calibration
-saved beside it.  It starts the learning and is drawn beside the new
+Pupil model only, under *model*.  A previous model of this microscope: its calibration, which carries
+the model, or for an older one its `.uipsf.h5` file.  It starts the learning and is drawn beside the new
 Zernikes, so a change in the microscope shows.  Empty, the learning starts
 from the beads alone.
 
 ### save model
-On: the calibration (and for the pupil model, the model file) is saved beside
+On: the calibration (for the pupil model with the model inside it) is saved beside
 the stacks, named as the bead calibration names it and never over another
 file, and handed to the fitter.  Off: the figures only; *Save as...* still
 saves.
@@ -654,13 +972,36 @@ The immersion oil's refractive index; auto: the microscope's, else 1.518 (the
 standard oils of Olympus, Leica and Zeiss).
 
 ### sample index
-The refractive index of the medium the beads sit in: water or PBS 1.33, a
-mounting medium up to the immersion's.  On *auto* each mode keeps its own
-assumption: water for one objective, and for *4Pi* the immersion's, the
-buffer taken as index-matched.  Typed, it is the sample's in every mode --
-in *4Pi* the buffer between the two coverslips -- and *learn sample index*
-starts from it.  A buffer is often measured only when it is matched, so
-when it may not be, type the best guess and learn it.
+At the head of *model*, not under *microscope*: it is the sample's, and it
+often needs changing.  The refractive index of the medium the emitters sit
+in -- the beads' or the molecules' -- which decides how much light beyond
+the critical angle reaches the objective (supercritical-angle fluorescence,
+SAF) and the spherical aberration that grows with depth when it differs from
+the immersion's:
+
+* *water, 1.33*: beads in water or PBS, live cells in medium.
+* *blinking buffer, 1.345*: fixed cells or molecules on glass in a dSTORM
+  buffer -- a GLOX buffer with about 10 % w/v glucose measures 1.345 at
+  690 nm, 1.340 with 5 %; PFA-fixed cells in PBS are about 1.340 on average,
+  nucleoli 1.35.  On AF647 molecules on glass in such a buffer a model learnt
+  at 1.345 fitted better than at 1.33 and its astigmatism and coma came
+  closer to the same day's beads.
+* *index matched*: the immersion's, for a mounting medium matched to the oil.
+* *typed*: the number beside it, *n*, which on the others shows the index
+  they stand for in grey.
+
+On *auto* each mode keeps its own assumption: water for one objective, and
+for *4Pi* the immersion's, the buffer taken as index-matched; the box says
+which.  The index is saved with the calibration, and a fitter that draws the
+PSF for another one says so.  Choose what the *calibration's* emitters sat
+in: beads in water are water, even when the cells will be in buffer -- the
+fitter's own *sample index* draws the PSF for the sample.  Learning the index
+(*learn sample index*) is no substitute: in situ, learnt freely, it ran to
+1.41.
+
+### n
+In grey, the index the choice stands for; typing over it makes the choice
+*typed*, and ↺ gives it back.  *learn sample index* starts from it.
 
 ### coverslip index
 The coverslip's refractive index.  Leave it on *auto* with an oil objective;
@@ -696,8 +1037,9 @@ aberrations and cost more time and more beads.
 
 ### pupil magnitude
 *minimal* (cos θ^γ, the ring beyond the critical angle and the aperture),
-*Zernike*, *symmetric Zernike* or *fixed* (the apodisation only); *In detail*
-says what each is.  Not shown for *in situ*, which decides it by its *hold*.
+*minimal, γ held* (the same, γ held from *start from* or the microscope, the
+summary saying where from), *Zernike*, *symmetric Zernike* or *fixed* (the
+apodisation only); *In detail* says what each is.  Not shown for *in situ*, which decides it by its *learn*.
 With two channels each learns its own γ: two colours pass the objective's
 edge differently.  Should the two come out alike on real pairs, one shared γ
 would be fewer numbers to learn; that is to be revisited.
@@ -734,7 +1076,7 @@ the physics of their own depth, and in situ never learns it.  Shown only for
 the *minimal* magnitude over a sample whose index is below the NA.
 
 ### learn NA
-Off by default, for *minimal* only, in every method: the aperture then cuts
+Off by default, for *minimal* (and *γ held*) only, in every method: the aperture then cuts
 at the NA under *microscope*.  On, the NA is learnt -- an effective NA,
 started at the typed one and kept between 0.8 of it and 5 % above it -- and
 saved with the model; an in situ model that holds the beads' γ holds their
@@ -747,7 +1089,7 @@ the aperture comes out smaller is not understood; the sample's index does
 not explain it.
 
 ### learn sample index
-Off by default: the sample's index is *sample index* under *microscope*.
+Off by default: the sample's index is *sample index* at the head of *model*.
 On, it is learnt from that value, one index for every channel and for both
 objectives of a 4Pi, and saved with the model -- a diagnostic, for when the
 buffer's index is not known.  The index decides where the critical angle
@@ -765,7 +1107,10 @@ drift.  Offered for beads, not in situ.
 
 ### bead diameter
 The beads' size, so that it is taken out of the model: a 100 nm bead is not a
-point.  0 for beads much smaller than the resolution.
+point.  0 for beads much smaller than the resolution.  It is 0 by default --
+the beads in use are 40 or 100 nm, and neither would be right for the other --
+but 0 is rarely right, so with beads its label is red while it is 0, and a
+run says so in the warning line under the buttons.
 
 ### learn coverslip tilt
 Learns the coverslip's tilt beside the pupil (*In detail*): always offered in
@@ -781,26 +1126,128 @@ the chip, astigmatism up to the square of the distance, coma in proportion to
 it, as nodal aberration theory says an objective's aberrations vary.  The
 spline is then one per point of a grid over the beads' span, as fine as the
 learnt field needs (one spline when it is flat), and Spline 3D fits each spot
-with the splines around it blended.  Offered for beads of one channel.  Tick
+with the splines around it blended.  Offered for beads and for molecules on
+the coverslip in z sweeps, in one channel or two.  With two channels of a split
+chip each channel learns its own field -- the two colours cross the objective
+at different wavelengths and then each half passes its own optics -- and keeps
+its own grid of splines over its half of the chip; Spline 3D 2C blends each
+channel's where its spot is.  In situ, from the blinking molecules of the data
+(one channel), the molecules are drawn evenly from 4 × 4 regions of the field,
+so its dimmer edges count as much as its centre.  Each molecule's height is
+learnt anyway, so a focus tilted or curved against the coverslip is taken up
+by the heights and changes the PSF only through the depth; the coverslip's
+edge measured in 3 × 3 regions says how much the focus moves over the field,
+with a warning beyond 150 nm.  The sign of the field's astigmatism is the
+data's: after the first round its mirror is fitted too and kept if it fits
+better, as the twin test does for the whole pupil.  On Zenodo's Nup96 movie the
+field learnt in situ came within 0.05-0.07 rad of the beads' over 177 µm, once
+the start's astigmatism had the sign the twin test agreed with.  Over a field of less than 20 µm the field is
+not judged and no grid of splines is made: there a polynomial of the position
+takes up the model's own misfit.  Molecules are thousands of points
+spread over the chip, so they sample the field more densely than tens of beads;
+but each molecule's z is the stage's, held to the focal plane, so with the
+field the plane learns its curvature too (field curvature: the focus a few
+hundred nm lower or higher at the edges), which would otherwise be read as
+astigmatism.  The *Foci and plane* page shows it.  Tick
 it for a field of view of more than about 50 µm, or when beads at the edges
 fit worse than in the middle.  After the run the summary says whether the
 field is real -- a test of its coefficients against none, in nats beside its
 threshold -- and the largest change of each mode across the beads; when it is
-not significant, calibrate without it.  The grid has at most 9 × 9 splines; when the
+not significant, calibrate without it.  The grid has at most 13 × 13 splines.  Beyond
+9 × 9 each spline keeps only the middle of the bead box, so that the grid
+takes no more memory than 9 × 9 did (about 2 GB): with the default 27 px box
+a fit box of at most 18 px at 11 × 11 and 16 px at 13 × 13.  When the
 field changes faster than that follows (the blend more than 0.5 % of the
 PSF's peak from the model between the nodes) the summary says so: spots far
-from the centre may then be fitted slightly less well.  Over a 177 µm field
-that still cost nothing measurable.  On M5's fields of about 25 µm the
+from the centre may then be fitted slightly less well.  On M5's fields of about 25 µm the
 astigmatism changed by 0.09 rad from the centre to the edge, and a spline
 for the whole field put spots there 4–13 nm off in z
 ([the study](https://github.com/ries-lab/SMAPpy/blob/main/docs/uipsf/field-dependence.md)).
 
+### largest z step
+Learning takes every n-th slice, n the largest whole number whose step stays
+within this: stacks at 20 nm learn from every 2nd slice at 50 nm (40 nm
+apart), every 3rd at 60 nm.  The slice at the stack's middle, its focus, is
+always kept.  On dim beads at 10 nm, learning at 50 nm lost phase precision
+only as the fewer photons say (0.0047 rad against 0.0077), in a sixth of the
+time; the memory a run takes falls with the slices too.  Lower it for stacks
+whose PSF changes fast in z (an engineered PSF); the spline is still sampled
+at *spline z step*.
+
+### learn z range
+±1.5 µm by default: the slices within that of the focus are learnt from, and
+a shorter stack is used whole; on *auto* the whole stack always.  On a ±2 µm
+stack the far slices are mostly background.  The model is drawn over the range it learnt; *spline z range*
+on *auto* then stays within it.  A narrower range also needs a smaller pupil
+grid, so the run takes less memory and time.
+
 ### beads
 How beads are found, and for the bead average how they are aligned and
-averaged: the bead calibration's settings, which its
-[page](plugin:Panels/Bead calibration) explains.  The pupil model reads only
+averaged: the bead average's settings, which its
+[page](plugin:Panels/Bead average) explains.  The pupil model reads only
 the finding; *bead box* is also the size of the boxes it learns from and of
 its spline.
+
+### 4Pi in situ
+4Pi in situ's own settings (*4Pi in situ*): the bead model it starts from, the
+movie's fit with it, and which molecules it learns from.
+
+### bead model
+A 4Pi pupil model saved by this window from beads; it keeps the model itself,
+which in situ starts from.  A bead average or uiPSF v1's model does not: it
+is refused, with the reason.
+
+### localizations
+A Spline 4Pi fit of these same movies with the bead model, if you have one:
+it saves the fit made here, and every localization of it can be chosen from.
+
+### frames fitted
+Without *localizations*: the frames, from the first, fitted with the bead
+model to find the molecules.  At a few thousand molecules a frame, 20 000
+frames give many times the molecules needed; more costs fitting time only.
+
+### min photons
+Dim molecules carry little of the PSF's shape; the brighter half (0) worked
+on mMaple's ~500 photons.  Raise it for a bright dye.
+
+### z margin
+Molecules at the very ends of the model's z range are where the bead model is
+least sure; leave them out.
+
+### z bins
+Equal numbers per bin keep the many molecules near focus from deciding the
+model alone.
+
+### held out
+0.2 of 3000 is 600 molecules, enough to tell a few nats per molecule apart;
+0 learns from all and says nothing of whether in situ helped.
+
+### seed
+Draws other molecules where there are more than *molecules*: two seeds that
+learn different models say the molecules were too few.
+
+### alone within
+1 box keeps a neighbour's spot half inside a box.  On a dense sample (filaments)
+1.5 boxes with *alone over* 1 frame is better: of the 2017 tubulin's 2 million
+localizations it left 30 000 bright ones to choose from, against 300 000 at 1
+box in the frame alone -- still ten times *molecules*.
+
+### alone over
+A molecule blinking beside this one in the frame before or after is often
+there in this frame too, too dim to be found.  The molecule's own blink
+going on (within a pixel) does not count.  0 looks at the frame alone.
+
+### learn
+*maps, misalignment, channels* by default: in situ learns only the channels'
+maps, where the two objectives' foci sit against each other, and each
+channel's coherence, balance, phase offset and share; the pupils, the blur and
+the index stay the bead model's.  On the 2017 tubulin this set explained
+held-out molecules better than learning everything, and on dense samples the
+pupils and the blur take up neighbours' light.  *everything* also learns the
+pupils and the blur: choose it where the sample changes the spot itself --
+molecules deep in the sample, a buffer whose index differs from the beads'.
+The model saved keeps its learnt maps: fit with Spline 4Pi's *registration*
+set to the model's.
 
 ### elliptical Gaussian
 The elliptical Gaussian method's own settings (*Elliptical Gaussian*).
@@ -809,12 +1256,30 @@ The elliptical Gaussian method's own settings (*Elliptical Gaussian*).
 The 4Pi mode's own settings (*4Pi*).
 
 ### channels
-*the microscope's* reads the rectangles from the microscope database entry
-of the stacks' microscope (each channel's `region` and `mirror`).  The
-shipped *4Pi-SMS example* is one.
+Where the channels lie on the chip, as the fitters' *channels* part says it
+-- in dual colour for beads and molecules alike, and in the *4Pi* mode,
+whose part is Spline 4Pi's own.  On *the microscope's* it is one line, the
+microscope's entry as the
+[Microscope manager](plugin:Panels/Microscope manager) keeps it: the arms'
+sides or regions for dual colour, each channel's `region` and `mirror` for
+4Pi (the shipped *4Pi-SMS example* is one).  *main channel* is shown in dual
+colour on the microscope's layout too: the entry's (its transmitted arm), or
+the other half for a calibration with the dyes the other way round.  Choose
+the layout by hand for a microscope without an entry; only then is the
+*split position* shown.  On *auto*, 4Pi takes the layout quadrant files give
+themselves, else the microscope's.
 
 ### x corners
 On the chip, as SMAP's 4Pi settings give them (`x4pi`).
+
+### registration
+*from the scans* registers the channels on the scans' own beads, which is
+right for scans of many beads spread over the field.  Scans of one bead
+each, or of a few in one place, fix where the channels lie there and
+nothing of how they are turned or scaled: then choose *from beads* -- a
+field of many beads taken in the same layout, measured once and kept
+beside it -- or *from a registration file*.  The pupil model then keeps
+the maps as given instead of learning them.
 
 ### mirror steps
 As set on the deformable mirrors.  Which way round they act is found from
@@ -822,7 +1287,8 @@ the data.
 
 ### box
 Large enough for a defocused bead, small enough that beads near the edge of
-a channel are kept: 21 pixels for 100-130 nm pixels.
+a channel are kept: 21 pixels for 100-130 nm pixels.  In *4Pi in situ*, each
+molecule's box per channel: the fitter's 13 pixels.
 
 ### peak threshold
 0.2 finds beads down to a fifth of the brightest's peak.  Lower it when dim
@@ -895,17 +1361,21 @@ from the coverslip's focus.  A rough value is enough: the rounds learn it.
 *auto*: estimated from the molecules on the coverslip before learning.  With
 *focus fit* on *typed* it is the focus, held.
 
-### hold
-*the start's*: the symmetric magnitude and the phase above the *Zernike
-order* held from *start from*, or else from the microscope's kept pupil (the
-default; see *What is held*), and without either the microscope's γ.  *every aberration*: the whole pupil of
-*start from* (or the kept one) held, every mode of phase and magnitude, and
-only the focus and the blur learnt, with no twin test -- the beads' pupil
-taken as the objective's, for a sample whose depth is the question (Spline
-3D's *focus* *in situ* runs this).  *nothing*: the symmetric magnitude learnt from
-the molecules, for a microscope with no pupil kept and no model to start
-from; the focus is then pinned to the coverslip unless *focus fit* says
-*typed*.
+### learn
+What the molecules teach, in the words of Spline 3D's *learn*.  *phase* (the
+default): the phase up to the *Zernike order*, the blur and the focus, with
+the symmetric magnitude and the phase above the order held from *start from*,
+or else from the microscope's kept pupil (see *What is held*), and without
+either the microscope's γ.  *focus and blur*: the whole pupil of *start from*
+(or the kept one) held, every mode of phase and magnitude, and only the focus
+and the blur learnt, with no twin test -- the beads' pupil taken as the
+objective's, for a sample whose depth is the question (Spline 3D's *learn*
+*focus and blur* runs this).  *phase and apodisation*: the symmetric magnitude
+learnt from the molecules too, for a microscope with no pupil kept and no
+model to start from; the focus is then pinned to the coverslip unless *focus
+fit* says *typed*.  A run saved before November 2026 with *hold* reads back
+as the same choice: *the start's* is *phase*, *every aberration* *focus and
+blur*, *nothing* *phase and apodisation*.
 
 ### focus fit
 *learnt*: with the pupil, the lowest molecules' edge as its guide (the
@@ -930,7 +1400,8 @@ Tick when the sample touches the coverslip, so that its lowest molecules lie
 on it: their edge pins the focus.  Untick for a sample that floats above it.
 
 ### rounds
-At most this many rounds; most stop earlier, when nothing moves any more.
+At most this many rounds; most stop earlier, when nothing moves any more.  In
+*4Pi in situ* exactly this many: the second changed little on Nup96.
 
 ### spline z
 What the spline's z means: the height above the plane in focus (z = 0 where
@@ -938,7 +1409,8 @@ the spot is sharpest, as for beads), or the height above the coverslip, so
 that Spline 3D reports where the molecule is in the sample.
 
 ### molecules
-Each frame of a blink counts as one: it is fitted as one.  About 2000 is
+4Pi in situ: 3000 learnt the Nup96 model in 21 minutes on a Mac's GPU.
+In situ: each frame of a blink counts as one: it is fitted as one.  About 2000 is
 enough for the Zernikes up to the default order; more costs learning time in
 proportion.  Reading and finding them took about ten seconds per thousand
 frames of 128 × 128 pixels on a laptop.
@@ -960,7 +1432,44 @@ very small pixels (65 nm makes 47 px, which costs memory and time).
 
 ### significance
 How far above the background's noise a spot must be.  Lower finds dimmer
-molecules, and more noise.
+molecules, and more noise.  For molecules on the coverslip it is the peak of
+the filter matched to the frame's defocus, in robust standard deviations of
+the filtered frame: 5 on M5's AF647.
+
+### height
+Molecules on the coverslip: one height for all of them, held at 5 nm by
+default -- a dye on its linker a few nm above the glass.  On *auto* it is
+learnt; then it trades with the pupil's apodisation (γ), the two damping
+the outer pupil alike, so hold it again if the learnt one runs to its bound
+(200 nm) or is unlikely for the sample.  Learnt on M5's AF647 it came to
+11 ± 1 nm with γ 0.448.  Molecules that are not all at one height, or off
+the focal plane, make it come out higher.
+
+### PSF
+How each file's focus is found: where σx = σy behind a cylindrical lens
+(*astigmatic*), or where the spot is smallest (*round*).  On *auto*, from
+how much the spots' elongation changes over the sweep.
+
+### illumination radius
+On *auto* the circle inscribed in the image.  Set it smaller for an
+illumination smaller than the image, larger when the whole image is lit.
+
+### z step
+For bead stacks on *auto* the step is the files' own; after *Detect beads*
+the field shows it (several if the files differ).  For molecules: only for files that do not record the stage's z for each frame; with
+*frames per sweep*, every sweep upwards from the first frame.
+
+### frames per sweep
+With a typed *z step*: how many frames one sweep has.
+
+### registration
+Dual colour: the file holding the map between the channels, a dual bead
+calibration or a registration from a movie.  Empty, it is measured from the
+molecules' own detections, on the channels *channels* cuts the chip into;
+the learning refines it either way.  Dual-colour beads have a *registration*
+too, folded: how they are paired and their map fitted, always from the beads
+themselves (the [bead average](plugin:Panels/Bead average)'s
+*registration*).
 
 ### z proxy
 *astigmatism* for an astigmatic PSF; *size* for one without astigmatism,
@@ -981,8 +1490,8 @@ bead covers (*The ends of the stacks*).
 frames and counts them by state in the table; the *Stacks* page then steps
 through the frames molecules were found on, and before it shows a movie's
 first frame only.  For beads: finds the beads, lists them in the table, rings them on the *Stacks* page and
-says how many there are and how long calibrating them will take (*How it
-works*).  A new detection drops an earlier calibration from the window; its
+says how many there are, how long calibrating them will take and how much
+memory it will hold at most, of how much is free (*How it works*).  A new detection drops an earlier calibration from the window; its
 files stay.  Changing the files,
 the *mode*, the *method* or a setting under *beads* drops the detection.
 
@@ -999,16 +1508,37 @@ the data follow at once.  The bar under the buttons shows the fraction done
 and the time left; the status line counts the iterations.
 
 ### Stop
-Pupil model: stops the learning after the current iteration.  Nothing is
-saved.
+Pupil model: stops the learning within a few seconds -- before the next bead's
+share of the iteration it is in, not at the iteration's end, which on many
+beads can be minutes away.  Nothing is saved, and the beads are neither
+scored nor drawn against the model.
 
 ### Install PyTorch
-Shown with the pupil model while PyTorch is missing or too old: installs it
-into the Python running SMAPpy, with pip's progress in the status line;
-pressed again, it stops.  The pupil model can be used as soon as it is done.
+Shown with the pupil model while PyTorch is missing or too old, or built for
+the CPU only beside an NVIDIA card: installs it into the Python running
+SMAPpy, with pip's progress in the status line; pressed again, it stops.  The
+pupil model can be used as soon as it is done -- after replacing a CPU build
+once SMAPpy is started again, if a calibration had already loaded the old one.
 
 ### Save as...
 Saves the calibration under another name, or one made with *save model* off.
+
+### Open calibration...
+Shows a saved calibration again, as it was shown when it was made: its pages
+-- *Model vs data*, *Fit quality*, *CRLB* and, for the pupil model, the
+pupil, the Zernikes, the aberration map, the residual atlas and the bead map -- and its bead
+table, all from the file; its sample, method, mode and settings set in the
+window.  Its bead stacks go back into the file list where they are found:
+where they were, or at the same place beside the calibration when the folder
+was moved whole.  Where they are not, it asks for the folder they are in now
+and finds them there, in its subfolders too, by name and size; *Cancel*
+shows the calibration from its file alone, with no stacks.  Some found and
+some not, none are added: *Calibrate* would make another calibration from a
+part of them.  With the stacks, *Calibrate* makes the calibration again
+(marks start afresh after its detection); *Browse stacks...* shows the
+average.  For the pupil model and the bead average, and files saved from
+November 2026 on (*Saving*); an older file, or another method's, says that
+only its spline can be used.
 
 ### Browse stacks...
 Under the table.  The beads, slice by slice in any direction (XY, XZ, YZ), in
@@ -1032,7 +1562,7 @@ fits of half the beads); 3 splits give the error bar to about ±40 %, 5 to
 about ±30 %, and more add little when the beads are few, since the splits
 then overlap.  *Stop* stops it.  The result goes into the *Pupil and
 Zernikes* pages and the *Zernike table*, and, when the calibration was
-saved, into its model file.
+saved, into the model the calibration carries.
 
 Against the CRLB it shows what the CRLB leaves out: beads that differ from
 one another, and a learning that does not end in one place from one start.
@@ -1052,12 +1582,47 @@ button ([Spline 3D](plugin:Localize/Spline 3D)).
 ### Add to microscope...
 After a pupil model or an in situ run: keeps the learnt pupil -- every
 Zernike of phase, in nm of wavefront, and of magnitude, with the blur -- in
-the microscope's entry, for the state its 3D lens was in, in your
-`microscopes.json` (the entry before is kept as a dated version).  It
-describes the objective, and in situ learning starts from it when there is
-no *start from*; its vertical astigmatism stands in for the entry's
-*astigmatism*.  Asks first, saying what it replaces.  Only for beads taken
-on a recognised microscope in its current setup.
+the microscope's entry, for the state its 3D lens was in, its colour and
+its camera, in your `microscopes.json`.  It describes the objective, so it
+holds for that camera's files of every day, older ones too.  In situ learning
+starts from it when there is no *start from*, its vertical astigmatism
+standing in for the entry's *astigmatism*; Spline 3D fits with it where there
+is no bead calibration, and *Simulate* draws with it (*calibration*'s
+menu).  Asks first, saying what it replaces.  Only for beads taken on a
+recognised microscope in its current setup.
+
+### log contrast
+For faint beads and the rings around bright ones; with *same contrast in
+every plane* the logarithm too is the whole stack's.
+
+### same contrast in every plane
+Off by default, when each plane is scaled to its own range so that a bead
+far out of focus can still be seen.  Ticked, the whole stack is shown on one
+range, from the darkest plane's 1st percentile to the brightest plane's
+99.95th, so scrolling through the planes shows the intensity fall away from
+focus.  The stack is read whole once, when it is first shown this way; not
+for movies.
+
+### fit region
+The shapes drawn on the *Stacks* page, kept with the settings: a run of the
+plugin, a chain or a saved calibration take them as they are.  Folded, its
+title says how many shapes fit in and how many leave out.
+
+### drawn
+How many shapes there are; *clear* takes them all away, as *clear all
+regions* on the plane does.
+
+### use the region
+Unticked, the whole image is used and the shapes are kept for later: a quick
+way to see what the region leaves out.
+
+### fit in: rectangle
+Press, then drag on the plane: a part of the image whose spots are used.
+Several add up.  Right-click the button for an ellipse or a polygon.
+
+### leave out: rectangle
+Press, then drag on the plane: a part whose spots are never used, even
+inside a shape to fit in -- a clump, a bright aggregate, a dirty corner.
 
 ### Exclude / include
 Marks the selected beads for the next *Calibrate*: a bead to be left out,
@@ -1086,13 +1651,16 @@ calibration.  Both methods have:
 
 The bead average's other pages are the bead calibration's (*Overview*,
 *Transformation* for dual colour, *Fit quality*, *Field diagnostics*, *Bead
-diagnostics*), explained on its page.  The pupil model's:
+diagnostics*, *CRLB*), explained on its page.  The pupil model's:
 
-- **Pupil and Zernikes**: above, the model's few numbers with their CRLBs, each
+- **Pupil and Zernikes**: above, the model's numbers with their CRLBs, each
   where it was learnt -- the minimal pupil's γ and ring height h, the blur σ (beyond
   the pixel's), the stage's drift (*linear per stack*: the rate
-  per stack, nm per µm; *free per slice*: its rms) and the coverslip's tilt; the
-  summary line under the run says the same.  On the left the learnt phase and magnitude over the
+  per stack, nm per µm; *free per slice*: its rms) and the coverslip's tilt,
+  then every other value learnt: the sample index, the z scale, the
+  molecules' height (held too, marked so), the focal plane's slope, the
+  sweeps' foci (their range), a second channel's photon share and z offset.
+  The summary line under the run says the same.  On the left the learnt phase and magnitude over the
   pupil, the phase in the *units* chosen above the page: nm of wavefront,
   the first and the one shown, waves times the *emission* wavelength; waves,
   radians / 2π; or radians, as the model is fitted.  An aberration's size in
@@ -1132,8 +1700,41 @@ diagnostics*), explained on its page.  The pupil model's:
   *Uncertainty from halves...* also the halves' uncertainty (*± halves*, in
   nm, and for the magnitude) and *halves / CRLB*, above 1 where the
   CRLB is optimistic.  The key
-  aberrations' rows in their colours; *Copy* puts the table on the
+  aberrations' rows in their colours.  Below the modes, one row for every
+  other number of the model, learnt or held, in four columns of their own
+  (*value*, its CRLB, *unit*, *learnt or held*): γ, the ring height, the
+  NA, the blur, the sample index, the z scale, the coverslip's tilt, the
+  drift, the molecules' height, the focal plane's slope, each sweep's focus,
+  a second channel's registration, share and z offset -- the whole model
+  in one table.  A held value has no CRLB.  *Copy* puts the table on the
   clipboard, tab-separated, for a spreadsheet.
+- **CRLB**: how precisely a fit with the saved spline could localize a
+  molecule at each height, x, y and z in nm, as on the bead average's
+  page ([Bead average](plugin:Panels/Bead average), *CRLB*).  The
+  pupil model's, in situ's and the molecules' too: before the calibration is
+  saved, the spline is sampled for the page as saving would, with the
+  default *spline* settings.  Its title, the line under it and the run's
+  summary give the **focal separation**: the z at which the spline's PSF is
+  narrowest in x and the z at which it is narrowest in y, and their distance
+  -- for an astigmatic PSF the two focal lines of the cylindrical lens, for
+  dual colour per channel.  It belongs to the instrument, not the beads, so
+  compare it between calibrations of one microscope: a change of more than a
+  few tens of nm says the cylindrical lens or the camera moved.  The file
+  keeps it.  *beyond the spline* where a width has no minimum inside the
+  calibrated range.
+- **Aberration map**, with *field dependence* (per channel in dual colour):
+  how the aberrations change across the field, over the used beads' span
+  (white dots) and no further -- the field is a polynomial, which beyond the
+  beads says nothing.  First the total RMS wavefront error at each place, the
+  pupil's whole phase (piston, tilt and defocus are never in it); then, by
+  *show*, the families that vary most (the default: up to three, each
+  varying at least a quarter as much as the most), all that vary, or one.
+  Astigmatism is drawn as a bar along its axis, coma as an arrow along its
+  tail, each over a map of its size, rather than one map per Zernike: a pair
+  of modes is one aberration turned, and its size and angle are what an
+  optician reads.  Bars and arrows are in the pupil page's orientation, x to
+  the right and y down as the chip.  The *units* as the pupil's.  The line
+  under the page gives the RMS range in nm.
 - **Residual atlas**: where the model and the data disagree, grouped by
   slice, defocus, distance from the spot's centre and position on the field.
   Each group's mean deviance is about 1 where the model is right; a group
@@ -1148,7 +1749,7 @@ diagnostics*), explained on its page.  The pupil model's:
 - **Beads**: where the beads were on the chip, coloured by whether they were
   used, rejected or excluded, the selected ones ringed; a click selects one.
 
-*Pupil and Zernikes*, *Zernike table* and *Residual atlas* describe all beads
+*Pupil and Zernikes*, *Zernike table*, *Aberration map* and *Residual atlas* describe all beads
 together (one pupil per channel), so they do not follow the table's
 selection.
 
@@ -1160,7 +1761,8 @@ deviance, photon score and offset from the box's centre.
 
 For *in situ* the table counts the frames and molecules in each state: used,
 held out, not drawn, and rejected with the reason.  Its pages are *Pupil and
-Zernikes*, *Zernike table* and *Residual atlas* as above, and:
+Zernikes*, *Zernike table*, *CRLB* (the spline at the focus learnt) and
+*Residual atlas* as above, and:
 
 - **z bins**: the frames by their height -- the Gaussian's estimate before
   calibrating, the model's after -- stacked by state.  A height with nothing

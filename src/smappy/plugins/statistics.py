@@ -620,13 +620,15 @@ def statistics_values(locs: Localizations, found: Sequence[Distribution]
     the photons' mean, median and ``N0``; the precision's mean, median and
     ``sigma_c`` (NaN when the model was not fitted), in the column's unit;
     the on-time's ``tau``, in frames and in seconds (NaN without a frame
-    time), and the blinks it was counted over.
+    time), and the blinks it was counted over.  A statistic is named as
+    *Region statistics* names one (``photons_median``, ``precision_mean_nm``)
+    and the count is ``n_locs``, so the two read alike side by side.
     """
-    out: Dict[str, float] = {"n_localizations": len(locs)}
+    out: Dict[str, float] = {"n_locs": len(locs)}
     by_key = {d.key: d for d in found}
     if "photons" in by_key:
         stats = by_key["photons"].stats
-        out.update(mean_photons=stats["mean"], median_photons=stats["median"],
+        out.update(photons_mean=stats["mean"], photons_median=stats["median"],
                    photons_n0=stats["n0"])
     for key, column_names, suffix in (("precision", PRECISION_FIELDS, ""),
                                       ("precision_z", PRECISION_Z_FIELDS, "z_")):
@@ -637,9 +639,9 @@ def statistics_values(locs: Localizations, found: Sequence[Distribution]
         values = np.asarray(locs[column], dtype=float)
         values = values[np.isfinite(values)]
         stats = by_key[key].stats
-        out[f"mean_{suffix}precision_{unit}"] = (float(values.mean()) if len(values)
+        out[f"{suffix}precision_mean_{unit}"] = (float(values.mean()) if len(values)
                                                  else float("nan"))
-        out[f"median_{suffix}precision_{unit}"] = stats["median"]
+        out[f"{suffix}precision_median_{unit}"] = stats["median"]
         out[f"sigma_c_{suffix}{unit}"] = stats["sigma_c"]
     if "on_time" in by_key:
         stats = by_key["on_time"].stats
@@ -964,6 +966,16 @@ class _Group:
     name: str = ""
     colour: str = "0.3"
     found: List[Distribution] = field(default_factory=list)
+    suffix: str = ""                    # its values' ending in a region table: "", "_L2"
+
+
+def _layer_values(groups: Sequence[_Group]) -> Dict[str, float]:
+    """Every layer's numbers (`statistics_values`), the first layer's under
+    their names and the others' ending ``_L2``, ``_L3``."""
+    out: Dict[str, float] = {}
+    for g in groups:
+        out.update({f"{k}{g.suffix}": v for k, v in statistics_values(g.locs, g.found).items()})
+    return out
 
 
 @register("Analysis/Measure/Localization Statistics")
@@ -982,7 +994,9 @@ class LocalizationStatistics(Plugin):
     # took an exposure typed in; and on_time_s in a region's row
     # 6: every visible layer described, as steps on shared bins with their
     # own fits, where it was the current layer's alone
-    version = "6"
+    # 8: in a region too, each visible layer; every layer's numbers kept,
+    # the others' ending _L2, _L3, where the current layer's alone were
+    version = "8"
 
     def run(self, ctx: Context, settings: StatisticsSettings) -> Result:
         groups = self._groups(ctx, settings)
@@ -1041,7 +1055,7 @@ class LocalizationStatistics(Plugin):
         # under the other, and the per-frame panel squeezed beside it read
         # worse than either tab on its own
         return Result(text="\n".join(lines), data=data, settings=settings,
-                      values=statistics_values(main.locs, found),
+                      values=_layer_values(groups),
                       plot=Plot(draw=plot, panels=len(keys), summary=False,
                                 size=(5.5, max(2.1 * len(keys), 2.1))),
                       plots=({"per frame": Plot(lambda ax: draw_per_frame(ax, per_frame),
@@ -1053,21 +1067,16 @@ class LocalizationStatistics(Plugin):
         """What is described: every visible layer as it shows it, when the
         localizations are *as plotted* and there is more than one -- the
         comparison is usually between them -- else the current layer's table.
-        A region describes its own rows, and *all, unfiltered* the whole
-        table, once."""
-        from .line_profile import layer_colour
-        layers = getattr(ctx.session, "layers", None) or []
-        visible = [i for i, layer in enumerate(layers)
-                   if not layer.is_image and layer.visible]
-        if (ctx.per_region or settings.source == "all" or len(visible) < 2):
+        In a region, each visible layer's rows of it (version 8); *all,
+        unfiltered* the whole table, once."""
+        found = ctx.layers() if settings.source != "all" else []
+        if len(found) < 2:
             return [LocalizationStatistics._group(ctx, settings, None)]
         groups: List[_Group] = []
-        for i in visible:
-            taken = [g.colour for g in groups]
-            g = LocalizationStatistics._group(ctx, settings, i)
-            g.name = layers[i].name
-            g.colour = layer_colour(layers[i].get_display(), len(groups), taken)
-            g.current = i == ctx.layer
+        for f in found:
+            g = LocalizationStatistics._group(ctx, settings, f.index)
+            g.name, g.colour, g.suffix = f.name, f.colour, f.suffix
+            g.current = f.index == ctx.layer
             groups.append(g)
         return groups
 

@@ -246,7 +246,7 @@ class Tables:
     their `group_id` numbers run on from one file to the next, so the ids
     written onto the localizations stay those of the grouped table's rows as
     files are added.  The localizations of files not linked yet have
-    `group_id` 0.  A table of one file, one that still grows and one cut from
+    `group_id` -1, in none (`ids.NONE`).  A table of one file, one that still grows and one cut from
     another (``link``) are linked whole, as before.
     """
 
@@ -260,6 +260,11 @@ class Tables:
         worker thread, off the GUI's."""
         self.ungrouped = LocSet(locs, extent=extent, growable=live)
         self.settings = settings if settings is not None else GroupSettings()
+        # columns a layer may draw that the tables do not hold: ``(table,
+        # name) -> values or None``, the session's region values
+        # (`region_colour`).  A weak method, as the session sets it: a bound
+        # one would be a cycle, and automatic collection is off
+        self.column_source: Optional[Callable] = None
         self._link_with = link
         self._ready = ready
         self.defer_from = defer_from
@@ -483,7 +488,7 @@ class Tables:
         # new arrays, never written into: a render thread may be reading the
         # ones there are (`ViewState.snapshot`)
         gid = (np.array(self.locs["group_id"], np.int32) if "group_id" in self.locs
-               else np.zeros(n, np.int32))
+               else np.full(n, -1, np.int32))
         tables = [] if self._grouped is None else [self._grouped.locs]
         on = None
         for number, rows, table, index in pieces:
@@ -492,7 +497,7 @@ class Tables:
                                          + base).astype(np.int32)
             index = np.asarray(index, np.int64)
             grouped_row = index > 0         # 0: left out of grouping (`group.USE`)
-            gid[rows] = np.where(grouped_row, index + base, 0)
+            gid[rows] = np.where(grouped_row, index + base, -1)
             counts = np.asarray(table["n_in_group"])
             if on is None:
                 on = (np.array(self.locs["n_in_group"], counts.dtype)
@@ -597,12 +602,16 @@ class ViewState:
         self.use_grouped = False
         # the user's setting: field -> (lo, hi), one dict for both tables
         self._ranges: Dict[str, Tuple[Optional[float], Optional[float]]] = {}
+        # the bounds turned around: what each throws away is kept instead
+        # (`LocFilter.set`'s ``invert``), only ever of a field in `_ranges`
+        self._inverted: set = set()
         self._files: Optional[List[int]] = None     # file numbers shown; None = all
         # "ungrouped"/"grouped" -> (the LocSet it was built over, its filter):
         # derived from the bounds, never edited on its own
         self._filters: Dict[str, Tuple[LocSet, LocFilter]] = {}
         if filter is not None:
             self._ranges = dict(filter.ranges)
+            self._inverted = set(filter.inverted)
 
     # ------------------------------------------------------------- the bounds
     @property
@@ -614,29 +623,50 @@ class ViewState:
         grouped = self.tables.peek_grouped()
         return field in self.tables.locs or (grouped is not None and field in grouped.locs)
 
-    def set_bound(self, field: str, lo: Optional[float], hi: Optional[float]) -> None:
+    @property
+    def inverted(self) -> frozenset:
+        """The bounded fields whose bound is inverted: the layer keeps what
+        that bound throws away, under the other bounds as they are."""
+        return frozenset(self._inverted)
+
+    def set_bound(self, field: str, lo: Optional[float], hi: Optional[float],
+                  invert: Optional[bool] = None) -> None:
         """Keep ``lo <= field <= hi`` on whichever table is shown.  A field
-        neither table has is ignored, as a filter on it would raise."""
+        neither table has is ignored, as a filter on it would raise.
+        ``invert`` turns the bound around; None leaves it as it was, so a
+        bound dragged while inverted stays inverted."""
         if not self._has(field):
             return
         self._ranges[field] = (lo, hi)
+        if invert is not None:
+            (self._inverted.add if invert else self._inverted.discard)(field)
         self.catch_up()            # a mask over every row, not over the old ones
         for locset, f in self._filters.values():
             if field in locset.locs:
-                f.set(field, lo, hi)
+                f.set(field, lo, hi, invert=field in self._inverted)
+
+    def invert_bound(self, field: str, on: bool) -> None:
+        """Turn a bound around, or back; a field without a bound has
+        nothing to invert and is left alone."""
+        if field in self._ranges:
+            self.set_bound(field, *self._ranges[field], invert=on)
 
     def remove_bound(self, field: str) -> None:
         self._ranges.pop(field, None)
+        self._inverted.discard(field)
         for _locset, f in self._filters.values():
             f.remove(field)
 
-    def set_ranges(self, ranges: Dict[str, Tuple]) -> None:
-        """Replace every bound -- a config, a copy of another layer's.  Nothing
-        is rebuilt when they are the ones already set."""
+    def set_ranges(self, ranges: Dict[str, Tuple], inverted=()) -> None:
+        """Replace every bound -- a config, a copy of another layer's -- and
+        which of them are inverted (none unless named: a config is the whole
+        filter).  Nothing is rebuilt when they are the ones already set."""
         wanted = {f: (lo, hi) for f, (lo, hi) in ranges.items() if self._has(f)}
-        if wanted == self._ranges:
+        turned = {f for f in inverted if f in wanted}
+        if wanted == self._ranges and turned == self._inverted:
             return
         self._ranges = wanted
+        self._inverted = turned
         self._filters.clear()
 
     @property
@@ -697,7 +727,7 @@ class ViewState:
             f = LocFilter(locset.locs, spans=self._spans(locset))
             for field, (lo, hi) in self._ranges.items():
                 if field in locset.locs:
-                    f.set(field, lo, hi)
+                    f.set(field, lo, hi, invert=field in self._inverted)
             self._files_mask(locset, f)
             self._filters[kind] = (locset, f)
             return f
@@ -721,7 +751,7 @@ class ViewState:
         for locset, f in self._filters.values():
             for name in names:
                 if name in self._ranges and name in locset.locs:
-                    f.set(name, *self._ranges[name])
+                    f.set(name, *self._ranges[name], invert=name in self._inverted)
 
     def rebind(self, tables: Tables) -> None:
         """Look at another table, keeping the bounds the user set -- those its
@@ -730,6 +760,7 @@ class ViewState:
         tables._views.add(self)
         self._filters.clear()
         self._ranges = {f: b for f, b in self._ranges.items() if f in tables.locs}
+        self._inverted &= set(self._ranges)
 
     # ------------------------------------------------------- the active table
     @property
@@ -742,11 +773,12 @@ class ViewState:
         if not self.use_grouped:
             return self.tables.ungrouped
         tables = self.tables
+        if not len(tables.locs):
+            # nothing to link and no columns to link by: no file open yet
+            # (*merge blinks* ticked first raised a KeyError), or a live fit
+            # before its first block, a grouped layer kept through its start
+            return tables.ungrouped
         if tables.growing:
-            if not len(tables.locs):
-                # before the first block: no columns to link (a grouped
-                # layer kept through the start of a live fit)
-                return tables.ungrouped
             # a live fit's: as linked last, linked here the first time
             return tables.peek_grouped() or tables.grouped()
         if tables.deferred():
@@ -851,13 +883,35 @@ class ViewState:
         current = self.current        # once: the table and its selection agree
         f = self.filter_for(current)
         index = self.cull_index
+        locs, mask, known = current.locs.snapshot(), f.mask, f.cached_indices
+        field = self.settings.color_field
+        if field is not None:
+            values = self.column(field, current.locs)
+            if values is not None and field not in locs:
+                # a region's value (`region_colour`): a column of this
+                # snapshot alone, never of the table
+                locs.columns[field] = values
+            if (self.settings.hide_missing and values is not None
+                    and len(values) == len(mask)):
+                mask, known = mask & _has_value(values, self.display.lut), None
         return LayerSnapshot(
-            name=name, visible=visible, locs=current.locs.snapshot(), mask=f.mask,
-            known_indices=f.cached_indices,
+            name=name, visible=visible, locs=locs, mask=mask,
+            known_indices=known,
             index=None if index is None else index.snapshot(),
             median_precision=current.median_precision,
             settings=copy.deepcopy(self.settings), display=copy.deepcopy(self.display),
             n_threads=self.n_threads)
+
+    def column(self, name: str, locs: Optional[Localizations] = None
+               ) -> Optional[np.ndarray]:
+        """A column of the shown table (or of ``locs``), or one the tables'
+        `column_source` makes for it -- a region's value -- or None."""
+        locs = self.locs if locs is None else locs
+        if name in locs:
+            return locs[name]
+        source = self.tables.column_source
+        source = source() if source is not None else None
+        return None if source is None else source(locs, name)
 
     def keep_indices(self, snapshot: "LayerSnapshot") -> None:
         """Keep the rows a render thread compacted from a snapshot of this
@@ -1085,3 +1139,29 @@ def render_panels(layers: Sequence[LayerSnapshot], fov: FieldOfView,
     images["overlay"] = luts.on_white(total) if white_any else total
     return [images[spec] if spec in images else np.zeros((fov.ny, fov.nx, 3), np.float32)
             for spec in panels], weight
+
+
+def lacks_values(values, lut) -> bool:
+    """Whether *hide no value* would hide anything: a value the colour
+    draws grey (`_has_value`).  Checked without a mask where it can be --
+    an integer column has no NaN, and only the ids table makes a negative
+    value grey -- since the Render tab asks at every refresh."""
+    from .lut import is_ids
+    values = np.asarray(values)
+    if values.dtype.kind == "f":
+        if not np.isfinite(values.sum()):         # one pass; a NaN or inf spreads
+            return True
+        return bool(is_ids(lut) and len(values) and values.min() < 0)
+    return bool(is_ids(lut) and values.dtype.kind == "i" and len(values) and values.min() < 0)
+
+
+def _has_value(values, lut) -> np.ndarray:
+    """What *hide no value* keeps: what the colour draws in colour, not
+    grey -- a finite value, and with the ids table an id, 0 or above
+    (`lut.id_index`, which draws -1 and every negative value grey)."""
+    from .lut import is_ids
+    values = np.asarray(values)
+    keep = np.isfinite(values) if values.dtype.kind == "f" else np.ones(len(values), bool)
+    if is_ids(lut):
+        keep &= values >= 0
+    return keep

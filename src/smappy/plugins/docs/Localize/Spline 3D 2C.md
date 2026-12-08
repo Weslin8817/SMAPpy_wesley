@@ -1,6 +1,6 @@
 ---
-version: "9"
-covers: [smappy.psf.GlobalSplinePSF, smappy.calibrate.dual.ChannelTransform.layout, smappy.calibrate.dual.DualColorCalibration.layer_splines, smappy.calibrate.dual.mirrored_spline, smappy.multichannel.paired_candidates, smappy.multichannel.build_link, smappy.multichannel.MultiChannelEngine, smappy.dualfit.paired_to_localizations, smappy.calibrate.dual.build_dual_calibration, smappy.calibrate.dual.fit_dual_transform, smappy.calibrate.core.positive_pair_models, smappy.calibrate.dual.load_dual_color_calibration, smappy.calibrate.dual.with_registration, smappy.plugins.fit.DualSplineFit, smappy.calibration_list.find, smappy.plugins.fit.finish_localizations]
+version: "19"
+covers: [smappy.psf.GlobalSplinePSF, smappy.psf.signal_integral, smappy.psf.light_at_focus, smappy.calibrate.dual.ChannelTransform.layout, smappy.calibrate.dual.DualColorCalibration.layer_splines, smappy.calibrate.dual.mirrored_spline, smappy.multichannel.paired_candidates, smappy.pipeline.one_per_molecule, smappy.multichannel.build_link, smappy.multichannel.MultiChannelEngine, smappy.dualfit.paired_to_localizations, smappy.calibrate.dual.build_dual_calibration, smappy.calibrate.dual.fit_dual_transform, smappy.calibrate.core.positive_pair_models, smappy.calibrate.dual.load_dual_color_calibration, smappy.calibrate.dual.with_registration, smappy.plugins.fit.DualSplineFit, smappy.calibration_list.find, smappy.plugins.fit.finish_localizations, smappy.plugins.fit.region_copies, smappy.plugins.fit.region_problem, smappy.calibrate.depth.dual_depth_calibration, smappy.plugins.fit.DualSplineFit.with_focus, smappy.calibrate.depth.insitu_dual, smappy.calibrate.depth.judged, smappy.calibrate.insitu_dual.dual_movie_rois, smappy.calibrate.insitu_dual.dual_units, smappy.calibrate.insitu_dual.run_insitu_dual, smappy.plugins.fit.DualSplineFit.preflight, smappy.plugins.fit._ChannelSplines]
 ---
 
 ## What it does
@@ -44,15 +44,24 @@ What it needs:
 
 * **A dual-colour [bead calibration](plugin:Panels/Glossary)** (also called a
   spline calibration or experimental PSF model) of this microscope, made with
-  the bead calibration window in its *Dual colour* mode (the *Bead
+  the [PSF calibration](plugin:Panels/PSF calibration) window in its *Dual colour* mode (the *PSF
   calibration* section of the Localize tab opens it): z-stacks of beads that are seen in both halves.  It
   holds everything the fit needs about the two halves -- which half is which,
   the transformation between them (the [registration](plugin:Panels/Glossary),
   also called channel alignment), and a PSF model for each.  A
   single-channel calibration or a SMAP `_3dcal.mat` will not do.  Left
   empty, *calibration* is *auto*, as in [Spline 3D](plugin:Localize/Spline 3D).
-  When the splitter has moved since the beads, the PSFs still hold: *measure
-  from this movie* keeps them and measures the registration again.
+  When the splitter has moved since the beads, the PSFs and the map still
+  hold: the *channel registration*'s *move* measures how far the second
+  channel moved, with this fit, and fits with the map moved by it.  When it
+  moved further than the move can find -- more than about 10 pixels, a
+  splitter realigned or a camera remounted -- *map* *from this movie*
+  measures the map anew, as [Gaussian 2D 2C](plugin:Localize/Gaussian 2D 2C)
+  does, with the calibration's PSFs and halves kept.
+  A calibration made with the pupil (Zernike) method can also be **learnt
+  again from the movie itself**: both channels' focus and blur, and on
+  request their aberrations and the map between them, from the movie's own
+  blinking molecules (*in the sample*'s *learn*, below).
 * **The camera**, as for any fit.
 * **Sparse data**, as for [Spline 3D](plugin:Localize/Spline 3D): a
   neighbour inside the [fit box](plugin:Panels/Glossary) (also called ROI
@@ -67,8 +76,7 @@ needs no bead calibration at all.
 ```figure-setup
 import warnings
 from scipy.special import erf
-from dataclasses import replace
-from smappy.calibrate.dual import DualColorSettings, bead_registration, calibrate_dual
+from smappy.calibrate.dual import ArrangementSettings, DualColorSettings, calibrate_dual
 from smappy.calibrate.input import BeadStack
 from smappy.io.calibration import evaluate_spline
 from smappy.plugins.fit import DualModelSettings
@@ -80,8 +88,7 @@ stacks, z_objective = dual_bead_stacks(1, seed=0, dz_nm=50.0, z_range_nm=(-700.0
 with warnings.catch_warnings():
     warnings.simplefilter("ignore")        # no camera ROI in a simulation: ROI-local
     cal = calibrate_dual([BeadStack(stacks[0].astype(np.float32), z_objective)],
-                         DualColorSettings(registration=replace(bead_registration(),
-                                                                layout="up-down"),
+                         DualColorSettings(channels=ArrangementSettings(layout="up-down"),
                                            dz_nm=50.0, roi_size=17,
                                            smooth_z_nm=40.0)).calibration
 rng = np.random.default_rng(1)
@@ -120,7 +127,11 @@ explains them step by step: the halves are cut apart as two channels, each
 searched with its own cutoff, the secondary peaks are mapped onto the main
 channel, peaks within 4 pixels are merged into one candidate and peaks without
 a partner are kept, and a fit box is cut in each channel and both are fitted at
-once by maximum likelihood.  What is
+once by maximum likelihood.  Fits of one frame that end less than a pixel apart
+are one molecule's, and only the one nearest its candidate is kept: far from
+focus an astigmatic spot is a streak whose two ends are both found as peaks, in
+each half, and without this a molecule there was fitted two or three times
+(on simulated two-colour and biplane movies, a fifth of all molecules).  What is
 new here is the model in each fit box, where it comes from, and z.
 
 **1. The calibration.**  The Dual-colour calibration steps the objective
@@ -159,6 +170,18 @@ whether they are linked.
   multiplied by its stored share.  `photons_ch0` and `photons_ch1` are then
   the photons in each half, `photons` their sum, and `ratio` the dye's own
   fraction in the secondary half -- whatever the beads' split was.
+
+A calibration converted from SMAP's two-channel calibration stores no
+shares, and its PSFs do not hold one photon together.  SMAP scales the pair
+by one half, so the other carries the beads' split: DECODE-Plex's biplane
+beads hold 0.99 and 0.77 at focus, its two-colour beads 0.90 and 4.2.  Each
+half's own light at focus is then taken as its share.  So here too a linked
+$N$ is the molecule's total over both halves, and free photons are each
+half's own.  On simulated biplane and two-colour sets the photons came back
+at 1.00 of the light drawn, and the CRLB at 1.02 of the true one laterally.
+Before this, a linked $N$ was read as one photon per half: a biplane
+molecule's total came out 14 % high and a colour's second half off by the
+split.
 
 ```figure Both uses give photons back as photons.  Left, two colours: molecules of 2000 photons with a quarter in the secondary half, fitted with the photons free -- each half's photons and their sum, against the truth (grey).  Right, biplane: molecules that split as the beads did, fitted with one photon number, which is the total.
 dye = pairs(np.repeat(levels, 60), 0.25)[0]
@@ -395,6 +418,47 @@ departs from the publication:
   ratio is the beads' split, or a typed *photon ratio*; colour comes only
   from the free photon split.
 
+**In situ, two channels.**  *learn* other than *nothing* learns a two-channel
+model from the movie (`depth.insitu_dual`), as Spline 3D's *learn* learns one,
+starting from the model the dual calibration carries.  The molecules are
+found in each half on its own, with in situ's detection, linking and
+overlap rules (`insitu_dual.dual_units`), and paired through the
+registration in force -- the calibration's map, or the file's, with the
+channel *move* on top when it is measured -- a main and a secondary spot of
+the same frame within 2 pixels of where the map puts it.  A spot found in one
+half only keeps the region the map puts in the other, its own half's other
+molecules masked there: a dye that sends little light to one half is still
+learnt from.  What the rounds choose by -- the z proxy and the shape -- is the
+main half's Gaussian, fitted on every molecule's main region.  Both regions
+are fitted together by one emitter (`uipsf.ForwardModel` of two channels):
+one x, y and height, the secondary at the map's place and its own focal
+plane, `ch1.dz` above or below the main one.  *learn* = *focus and blur*
+holds both pupils whole and the channels' offset in z, and learns the focus,
+each channel's blur and the molecules, in at most 2 rounds from 1000
+molecules.  *phase* holds each channel's γ and its phase above the model's
+order and learns the rest of both pupils and the offset; *phase and
+apodisation* holds nothing, the focus then pinned by the coverslip's edge.
+With *focus* *typed* the focus is held where it was typed in every case.  The map
+between the channels is held unless *learn registration* is ticked.  The
+light's share in the secondary half is one number for all molecules when
+*link photons* is on (biplane, one dye), and each molecule's own when it is
+off: two dyes send different shares, and one share for all would be wrong
+for both.  More than the focus is kept only where it explains the tenth of
+the blinks held out of both runs better than the focus alone does, and moves
+the focus no more than 500 nm from the focus alone's (the depth guard), as for
+one channel (`depth.judged`); else the fit uses the focus alone and warns.  The
+learnt model is drawn for its focus on the calibration's grid, the two
+channels normalised together as above, its map the model's
+(`dual_depth_calibration`).  A field-dependent calibration is learnt and
+drawn without its field: the nodes are left out.  On a simulated biplane
+movie -- 150 molecules, the secondary's plane 300 nm above the main one, a
+calibration with half the movie's astigmatism in both channels -- *learn* =
+*phase* brought both channels' astigmatism back to within 0.05 rad of
+the movie's, the offset to within 5 nm and the share to within 0.01; the
+fit's z scattered 26 nm about the truth (median absolute deviation) where
+the calibration drawn at the coverslip's edge with nothing learnt scattered
+33 nm.
+
 ## Parameters
 
 ### model.calibration
@@ -402,7 +466,8 @@ Made once per microscope configuration: the same objective, dichroic,
 filters, camera settings and split as the data.  Empty, it is *auto*, the
 dual-colour calibration listed for this microscope and state, as in
 [Spline 3D](plugin:Localize/Spline 3D); ▾ or a right click lists all found,
-and a fitted `.h5` stands for the calibration it was fitted with.  It records whether the beads
+and a fitted `.h5` stands for the calibration it was fitted with, which every
+fit keeps inside the localization file (both channels and their registration).  It records whether the beads
 were taken with EM gain, and data taken the other way is warned about (an EM
 register mirrors the image, and the PSF with it).  Its halves are rectangles
 on the camera chip, so a movie from another camera ROI is cut where its
@@ -410,22 +475,140 @@ pixels lie in them; one made without the camera ROI (*ROI-local*) needs a
 movie of the bead image's size, and a movie with no camera ROI in its
 metadata is taken to start at the chip's corner, with a warning.
 
-### transform.path
-A `_2ct.h5` from [Gaussian 2D 2C](plugin:Localize/Gaussian 2D 2C) or a
+### model.sample.focus
+Shown for a dual-colour calibration made with the pupil (Zernike) method,
+which carries its two-channel model.  Both PSFs are then drawn for molecules
+in the sample with the focus *focus depth* above the coverslip, normalised
+together so that each keeps its share of the light, and z is the height
+above the coverslip, as in [Spline 3D](plugin:Localize/Spline 3D)'s *focus*.
+*coverslip edge*, the default, finds the focus before the fit as Spline 3D
+does, from the main channel alone: its spots, its spline and the model's main
+channel drawn at depth, until the lowest localizations sit on the coverslip.
+The secondary would only add its own aberrations to an edge both channels
+see.  The focus found is written into the settings as typed, so the history
+and the file say what was fitted with, and a Preview finds it once for the
+Run after it.  *typed* takes it as typed; *beads' focus* fits the beads'
+splines as they are, z above their focus.  Without torch, the edge fits as
+calibrated and warns.  A live fit has no frames before it starts: on the
+*coverslip edge* it fits as calibrated and warns, as the form says once *live*
+is ticked, and *in situ* stops.
+
+### model.sample.learn
+How much of the two PSFs the movie teaches, both channels at once (*In
+detail*), starting at the focus the edge gives or held at the typed one; the
+fit then uses the learnt model at the beads' focus, so the history names the
+file.  *nothing* for most data.  *focus and blur*: a minute or so, the beads'
+aberrations trusted.  *phase* when the sample is not what the beads saw --
+deep in a cell, another coverslip, a splitter realigned -- and the depth must
+be right.  *phase and apodisation* rarely: the pupils' brightness profile
+trades with the focus, which the coverslip or a typed focus then has to pin.
+Learning takes minutes: the Run asks first, offering a fit without learning,
+and learns once for a movie and its settings -- what it learnt is kept in the
+configuration directory's `sample_depth` folder and in the fitted file.  A
+Preview never learns: it uses what a Run kept, and else fits without
+learning.  Settings saved before November 2026 with *focus* *in situ* read as
+the edge with this *learn* as their *learn* said.
+
+### model.sample.learn_order
+Read with *learn* on *phase* or *phase and apodisation*: the phase is learnt
+up to this radial order and held above it.  *auto* is 6, what a calibration
+learns up to, and right for most data: it includes the spherical aberration
+(order 4) that a sample deeper than the beads' plane, or in another medium,
+adds.  Lower it to 4 for few molecules, where the high orders only fit noise;
+raise it to 8 for a movie with many bright molecules and a PSF far from the
+beads'.  The order is always this one, never the calibration's own: a start
+drawn from the microscope's optics in theory carries astigmatism alone, which
+at its own order 2 left a sample's spherical aberration to the focus, a few
+hundred nanometres off on M2.
+
+### model.learn_registration
+Leave it off: the map is the beads', and a splitter that moved since is the
+channel *move*'s, which measures it with the fit itself.  Tick it for a map
+that is off in a way a move cannot correct -- turned or scaled since the
+beads -- and the molecules pair at all (within 2 pixels of the map).  The fit
+then uses the map learnt, whatever *map* says.
+
+### model.sample.focus_nm
+How far the objective was moved up from the coverslip, as its focus drive
+reads.  Drawing both PSFs takes a few seconds, once per focus.
+
+### model.sample.medium
+What the sample is in, as Spline 3D's *sample index*: *auto* the index the
+calibration was learnt with, *blinking buffer* (1.345) for fixed cells in a
+dSTORM buffer imaged with beads calibrated in water, *index matched* for a
+medium matched to the oil.  A line under the form says when the PSFs are
+drawn for another index than the calibration's.
+
+### model.sample.sample_index
+In grey, the index the choice stands for; typing over it makes it *typed*.
+
+### model.registration.map
+*the calibration's*: the map the beads measured with the PSFs.  *from this
+movie*: frames spread over the movie fitted each half on its own with that
+half's spline from the calibration -- turned as the half's pixels are, along
+a mirror -- and the pairs registered over the whole chip, whatever the shift
+(`calibrate.transform.register_channels`): Gaussian 2D 2C's measurement with
+the calibration's PSFs in place of the Gaussian, the chip split as they were
+learnt.  The map is then measured between the positions the fit itself finds:
+a Gaussian's centre sits off a lopsided PSF's, by a different amount in each
+channel, and that difference would land in the map.  The *move* can still run
+on top of it, for a drift over time.  The map is measured once for a movie and its settings, at the
+first Preview or Run, and saved beside the output as `_2ct.h5` (*save it*,
+under *more*).  *file*: a transformation file in its place.  Use the
+calibration's map where the splitter has not moved more than a few pixels:
+the beads measured it better than a movie can.
+
+### model.registration.path
+Read only when *map* is *file*.  A `_2ct.h5` from [Gaussian 2D 2C](plugin:Localize/Gaussian 2D 2C) or a
 registration, used in place of the calibration's own; the PSFs are still the
 calibration's.  It must put the main channel on the same half as the
 calibration does, or the fit refuses: each PSF was made from its own half.
-Ignored when *measure from this movie* is ticked.
+For a splitter that moved a few pixels since the beads, keep the
+calibration's map and let *move* measure how far; for one that moved
+further, *from this movie*.
 
-### transform.calibrate
-For a splitter that moved since the beads -- the residuals of *link xy*
-off-centre say so.  As in Gaussian 2D 2C, the first frames are fitted with a
-plain Gaussian over both halves and registered, with the calibration's
-layout and main channel, so that each PSF stays on its half; then the real
-fit runs with the calibration's PSFs and this registration.
+### model.registration.move
+How far the splitter's second channel moved on the chip since the beads, on
+top of the registration: the beads' map with a translation, constant or
+over the frames.  A move of a pixel or more leaves the peaks of the two
+channels unpaired and each molecule fitted twice, once in each half, with
+the other half's box in the wrong place.  *typed* takes the rows and
+columns.  *measured* measures it from this movie, in two steps.  First a
+vote: each channel's peaks, the main channel's mapped into the second by
+the registration, every difference within 10 pixels in one histogram;
+partners pile up at the move.  That finds the move to about a pixel, enough
+to put each partner in its box -- a peak's maximum is not the PSF model's
+centre, so peaks cannot do more.  Then the fit itself, with *link x, y* off
+-- each channel its own x and y -- on *blocks* of *frames a block* spread
+through the movie: each well-fitted pair (the better half by their error)
+says where its second channel lies against the link.  The move is their
+error-weighted mean, pairs more than 3 robust standard deviations off left
+out; with *over time*, a robust smoothing spline of them over the frames.
+*Preview* measures it and draws a tab, *channel move*: each pair's shift
+against the frame with the move, and what is left after the move against
+z -- a slope there means the registration and the PSF models disagree,
+which a move cannot mend.  The measurement is kept beside the movie
+(`<movie>.channel_move.json`), so later previews and runs read it; the
+line under *move* says what was found.  Unlike *map* > *from this movie*,
+which measures a new map over the whole chip, this keeps the beads' map and
+measures how far it moved.
+*measured* is the default.  Where too few pairs are found to measure it,
+the fit goes on with the registration as it is and says so.  A constant
+move whose blocks differ by more than a quarter pixel is said to change:
+tick *over time*.  This is the two channels moving against each other; the
+sample's own drift is the same in both channels and plays no part.
+*learn* says what the correction to the beads' map learns: *shift* (the
+default), or *affine* -- the shift with a rotation, scale and shear,
+constant over the movie, from the same pairs: each pair's shift regressed
+on where its partner lies on the chip, with z as a term of its own so that
+a z-dependent offset is not taken for a turn.  Either way the correction is
+composed with the beads' map into the one transformation the fit uses, and
+the table records it (`registration_used` in its metadata: the
+transformation, where the map came from, and the move); over time, the
+transformation at the move's mean, and the curve about it.  On two of our
+movies an affine was measurable but moved no position more than 6 nm at the
+field's corners, so it is for a splitter turned since the beads.
 
-### transform.calibrate_skip
-Set it to 0 for a movie that does not start with everything on.
 
 ### model.link_xy
 Unlinked, each half fits its own position.  The table's position is the
@@ -458,6 +641,11 @@ Both fit boxes have this size.  As for [Spline 3D](plugin:Localize/Spline 3D) it
 should hold the widest, most defocused spot, and stay inside the
 calibration's lateral size.
 
+### fit.per_pixel_noise
+Each channel's pixels weighted by their own read noise, from the camera's noise map
+([Camera noise calibration](plugin:Localize/Camera noise calibration)), cut and
+mirrored into the channels as the frames are.  The map must cover both channels.
+
 ### finish.drift
 With z in the table, both RCC and COMET correct z as well unless their
 *correct z* says otherwise.
@@ -470,37 +658,52 @@ chip 16 MB, so fifty of those are 800 MB -- set fewer there.
 
 ### output.show_tags
 `PIZStage` draws the piezo position, which shows at once whether the focus
-lock held.  The figure opens while the fit runs and is redrawn every 5
-seconds, so a focus lock that slips is seen during the acquisition; when the
-fit is done the same window shows the final figure.  On a microscope whose
+lock held.  The figure opens when the fit is done; a window of it still
+open from an earlier fit is redrawn every 5 seconds while the fit runs, in
+place and without coming to the front, so a focus lock that slips is seen
+during the acquisition.  On a microscope whose
 piezo has another name, put that name (or part of it) here.  Every tag that changed is kept in the file whatever this
-says; Analysis/Process/Image Tags draws any of them later.
+says; Analysis/Measure/Time Course draws any of them later.
 
 ### region.shapes
 To fit only part of the camera frame -- one cell of several, or everything
 but a bright bead or a dirty corner -- press *Preview* and draw on the
-frame it shows: the buttons above the figure draw a rectangle or a polygon
-to *fit in* (green) or to *leave out* (dashed red); *undo* and *clear* take
-shapes away.  With shapes to fit in, only the candidates inside one of them
+frame it shows.  Press *fit in: rectangle* (green) or *leave out: rectangle*
+(dashed red) above the figure and drag: the shape is drawn and the button
+lets go, so a drag with no button pressed never draws one by mistake.  A
+right-click on a button chooses its shape -- rectangle, ellipse (along x and
+y) or polygon, drawn by clicking its corners and then the first one again.
+Every shape drawn stays editable: click it and drag a handle to resize it (a
+polygon's corners one by one) or its inside to move it; right-click it to
+change its shape, to fit it in or leave it out, or to delete it.  A
+right-click on empty space offers *clear all regions*; Delete removes the
+selected shape and Ctrl+Z undoes.  The Preview's panels sit side by side,
+below each other or two by two, whichever shows the frame largest in the
+window.  With shapes to fit in, only the candidates inside one of them
 are fitted; a candidate inside a shape left out never is.  The channels
 are still filtered whole, so a dynamic cutoff is set as without a region.
-The shapes are drawn on channel 1, the main channel, in its own pixels --
-where the positions are reported -- and kept with the settings: in the
-workspace, a chain or a batch they apply to every file.  They act on the
-pairs: each channel's peaks are found and paired first, and a molecule is
-kept or left out by where it lies in channel 1 -- so a bead left out is not
-fitted from its partner in the other channel, and a molecule only the dim
-channel saw is judged where it lies.  Draw after the registration is chosen:
+The Preview's *frame* panel shows both channels where they lie on the chip,
+and a shape may be drawn on either: it marks a part of the sample, so its
+part on each channel is copied onto the other through the registration
+(dotted) -- a structure that shows best in channel 2 is outlined there, and
+a strip left out along the boundary between the channels crops both inner
+edges.  The shapes are kept with the settings: in the workspace, a chain or
+a batch they apply to every file.  They act on the pairs: each channel's
+peaks are found and paired first, and a molecule is kept or left out by
+where it lies in channel 1, by the shapes and their copies -- so a bead left
+out is not fitted from its partner in the other channel, and a molecule only
+the dim channel saw is judged where it lies.  A region that leaves a channel
+nothing to fit is said under the form, in the Preview and at the run.  Draw after the registration is chosen:
 without one the Preview shows the frame as the camera wrote it.
 
 ## Output
 
-The table has the columns of [Spline 3D](plugin:Localize/Spline 3D), with the
+The table has the attributes of [Spline 3D](plugin:Localize/Spline 3D), with the
 photons of each half beside the totals:
 
-| column | meaning |
+| attribute | meaning |
 | --- | --- |
-| `x_nm`, `y_nm`, `z_nm` | the linked position, in the main channel's own pixels from its corner on the chip, and the height |
+| `x_nm`, `y_nm`, `z_nm` | the linked position on the camera chip, where the main channel saw it, and the height |
 | `x_err_nm`, `y_err_nm`, `xy_err_nm`, `z_err_nm` | their precision (CRLB), from both halves |
 | `photons`, `photons_err` | the photons of both halves together: the sum of the two, or, linked, the one fitted number |
 | `photons_ch0`, `photons_ch1` | photons free: the photons of the main and the secondary half, and `photons_err_ch0`, `photons_err_ch1` |
@@ -518,7 +721,8 @@ camera pixels.
 What to check, beyond the checks of [Spline 3D](plugin:Localize/Spline 3D)
 (the z histogram, `logl_rel`, `z_err_nm`):
 
-* **The preview** shows the two channels side by side and draws the second
+* **The preview** shows the whole frame, both channels where they lie on the
+  chip, beside channel 2 in its own pixels, and draws the second
   channel's peaks mapped onto the first with the calibration's
   transformation (crosses); a cross on its partner's circle means the
   calibration fits this data.  A calibration made with a different splitter

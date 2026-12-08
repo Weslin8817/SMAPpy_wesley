@@ -8,13 +8,14 @@ layer strip at the top.
 from __future__ import annotations
 
 import dataclasses
+import random
 import traceback
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QEvent, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtCore import QEvent, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QIcon, QImage, QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog,
                                QFormLayout, QHBoxLayout, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QMenu, QPushButton,
@@ -65,7 +66,64 @@ RENDER_MODES: Tuple[Tuple[str, str], ...] = (
 QUICK_TEXT_WIDTH = 64       # px: a bounded column's button, its name elided to this
 HIST_BINS = 120
 HIST_SAMPLE = 2_000_000     # beyond this the histogram is of a random sample
+# an inverted bound, wherever it is named: a mid red that reads on a light and
+# a dark window alike, so a layer showing what a filter throws away is never
+# mistaken for one showing what it keeps
+INVERTED_COLOUR = "#e0453a"
+REGION_BRUSH = (60, 120, 220, 50)
+INVERTED_BRUSH = (224, 69, 58, 50)
 
+
+
+LUT_ICON = QSize(48, 12)
+_lut_icons: Dict[str, QIcon] = {}
+
+
+def lut_icon(name: str) -> QIcon:
+    """The LUT's colours as a small strip, drawn once per name; a LUT of one
+    colour as that colour."""
+    if name not in _lut_icons:
+        table = luts.get(name)
+        index = np.linspace(0, len(table) - 1, LUT_ICON.width()).astype(int)
+        if luts.kind(name) == "one colour":
+            # the colour itself, easier to spot than a ramp from black; gray's
+            # white would vanish on a light list
+            top = table[-1] if name != "gray" else np.full(3, 0.6, np.float32)
+            table = np.repeat(top[None], len(table), axis=0)
+        row = np.round(table[index] * 255).astype(np.uint8)
+        strip = np.ascontiguousarray(np.repeat(row[None], LUT_ICON.height(), axis=0))
+        image = QImage(strip.data, strip.shape[1], strip.shape[0], 3 * strip.shape[1],
+                       QImage.Format_RGB888)
+        _lut_icons[name] = QIcon(QPixmap.fromImage(image.copy()))
+    return _lut_icons[name]
+
+
+def fill_luts(combo: QComboBox, attribute: bool, ids: bool = False) -> None:
+    """The LUTs under their groups' headings (`lut.groups`), the ones for what
+    the layer is coloured by first: intensity, or with ``attribute`` a column.
+    Every ramp is offered either way -- z on a hue circle is a fair choice --
+    only the order says which suit.  The ids table is the exception, offered
+    only with ``ids``, a column that is an id (`lut.offers_ids`): on x or a
+    frame it would scatter values that are meant to look alike.  The
+    headings cannot be chosen; the choice is kept and no signal fires."""
+    chosen = combo.currentText()
+    blocked = combo.signalsBlocked()
+    combo.blockSignals(True)
+    combo.clear()
+    model = combo.model()
+    for heading, names in luts.groups(attribute, ids=ids):
+        combo.addItem(f"\u2014 {heading} \u2014")
+        item = model.item(combo.count() - 1)
+        item.setFlags(Qt.NoItemFlags)
+        item.setData(True, Qt.UserRole)                 # a heading
+        for name in names:
+            combo.addItem(lut_icon(name), name)
+    combo.setIconSize(LUT_ICON)
+    if chosen:
+        combo.setCurrentText(chosen)
+    if combo.currentIndex() < 0 or combo.itemData(combo.currentIndex(), Qt.UserRole):
+        combo.setCurrentText(FIELD_LUT if attribute else INTENSITY_LUT)
+    combo.blockSignals(blocked)
 
 class _Bound(QLineEdit):
     def __init__(self):
@@ -103,9 +161,11 @@ def widen_handles(region: pg.LinearRegionItem) -> None:
         line.prepareGeometryChange()
 
 
-def bounds_text(bounds: Dict[str, Tuple[Optional[float], Optional[float]]]) -> str:
+def bounds_text(bounds: Dict[str, Tuple[Optional[float], Optional[float]]],
+                inverted=()) -> str:
     """The bounds as one line of links: ``xy_err_nm <= 25 x``, ``-500 <= z_nm
-    <= 500 x``; each name edits its bound, each cross removes it."""
+    <= 500 x``; each name edits its bound, each cross removes it.  An
+    inverted bound is ``not (...)``, in red."""
     if not bounds:
         return "<span style='color: gray'>no filter</span>"
     parts = []
@@ -116,7 +176,11 @@ def bounds_text(bounds: Dict[str, Tuple[Optional[float], Optional[float]]]) -> s
             text = f"{name} \u2264 {hi:g}"
         else:
             text = f"{name} \u2265 {lo:g}"
-        parts.append(f"<a href='edit:{name}' style='text-decoration: none'>{text}</a>"
+        style = "text-decoration: none"
+        if name in inverted:
+            text = f"<b>not</b> ({text})"
+            style += f"; color: {INVERTED_COLOUR}"
+        parts.append(f"<a href='edit:{name}' style='{style}'>{text}</a>"
                      f"&nbsp;<a href='remove:{name}' style='text-decoration: none; "
                      f"color: gray'>\u00d7</a>")
     return "&nbsp;&nbsp; ".join(parts)
@@ -148,8 +212,12 @@ class FilterWidget(QWidget):
         # the handle of the upper bound on it.  Side by side in their fixed
         # order, a second row only once the first is full.
         self.quick: Dict[str, QToolButton] = {}
-        self.quick_flow = FlowLayout()
-        layout.addLayout(self.quick_flow)
+        # on a widget of its own, not a sub-layout: a Python layout keeps its
+        # items' wrappers, and a walk of the outer layout would give each a
+        # second owner that outlives the item (`layout_items`)
+        quick_box = QWidget()
+        self.quick_flow = FlowLayout(quick_box)
+        layout.addWidget(quick_box)
         # Every bound of the layer, whichever field is on show: a picture
         # that comes out sparse should say why without a hunt through the
         # drop-down.  A bound is a link to its field; the cross removes it.
@@ -171,6 +239,11 @@ class FilterWidget(QWidget):
         field_row = QHBoxLayout()
         self.field = QComboBox()
         self.field.setMinimumWidth(110)
+        # right-click: rename or remove the attribute shown (`attribute_menu`)
+        self.field.setToolTip("the attribute whose histogram and bounds are "
+                              "shown; right-click to rename or remove it")
+        self.field.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.field.customContextMenuRequested.connect(self._field_menu)
         field_row.addWidget(self.field)
         self.count = QLabel("")
         field_row.addWidget(self.count, 1, Qt.AlignRight)
@@ -191,7 +264,11 @@ class FilterWidget(QWidget):
         self.files.itemChanged.connect(self._on_files)
         self.files.setContextMenuPolicy(Qt.CustomContextMenu)
         self.files.customContextMenuRequested.connect(self._files_menu)
-        self.files.setToolTip("tick the files this layer shows; right-click to remove a file")
+        self.files.setToolTip("tick the files this layer shows; Alt+click a file to "
+                              "show only it, in every layer; right-click for more")
+        # Alt+click: only that file, in every layer -- stepping through cells
+        # with two channels' layers in one click (`eventFilter`)
+        self.files.viewport().installEventFilter(self)
         self.files.hide()
         layout.addWidget(self.files)
         self.plot = pg.PlotWidget(background=None)
@@ -203,7 +280,7 @@ class FilterWidget(QWidget):
                                      brush=(120, 120, 120, 160),
                                      fillLevel=0, stepMode="center")
         self.plot.addItem(self.bars)
-        self.region = pg.LinearRegionItem(brush=(60, 120, 220, 50))
+        self.region = pg.LinearRegionItem(brush=REGION_BRUSH)
         widen_handles(self.region)
         self.plot.addItem(self.region)
         layout.addWidget(self.plot)
@@ -217,6 +294,15 @@ class FilterWidget(QWidget):
         self.clear = QPushButton("clear")
         self.clear.setToolTip("no bounds on this field")
         numbers.addWidget(self.clear)
+        # Turns this field's bound around: the layer then shows what the bound
+        # throws away, under every other bound as it is -- the quickest look
+        # at what a filter costs.  A property of the bound, so clearing the
+        # bound clears it, and moving the range keeps it.
+        self.invert = QCheckBox("invert")
+        self.invert.setToolTip("show what this bound throws away (outside the "
+                               "range, and no value), the other bounds as they are")
+        self.invert.toggled.connect(self._on_invert)
+        numbers.addWidget(self.invert)
         numbers.addStretch(1)
         layout.addLayout(numbers)
 
@@ -268,10 +354,24 @@ class FilterWidget(QWidget):
             self._select(first)
         self._show_field()
 
+    def _quick_style(self, name: str) -> str:
+        """A quick button's look: bold while its field is bounded, red too
+        while that bound is inverted -- seen at a glance on the button row."""
+        if self.layer is None or self.layer.ranges.get(name, (None, None)) == (None, None):
+            return ""
+        if name in self.layer.inverted:
+            return f"font-weight: bold; color: {INVERTED_COLOUR}"
+        return "font-weight: bold"
+
     def _add_quick(self, name: str, label: str) -> QToolButton:
         b = QToolButton(text=label, checkable=True, autoExclusive=True)
-        b.setToolTip(name)
+        b.setToolTip(f"{name}; right-click to copy its bound to every layer")
         b.clicked.connect(lambda _=False, n=name: self._select(n))
+        # the drop-down's menu for this button's attribute, *to every layer*
+        # first: a quick bound is the one most often wanted on all layers
+        b.setContextMenuPolicy(Qt.CustomContextMenu)
+        b.customContextMenuRequested.connect(
+            lambda at, n=name, w=b: self._attribute_menu(n, w, at))
         self.quick_flow.addWidget(b)
         self.quick[name] = b
         return b
@@ -296,12 +396,50 @@ class FilterWidget(QWidget):
         for n in wanted:
             b = self._add_quick(n, "")
             b.setText(b.fontMetrics().elidedText(n, Qt.ElideMiddle, QUICK_TEXT_WIDTH))
-            b.setStyleSheet("font-weight: bold")
+            b.setStyleSheet(self._quick_style(n))
             b.setChecked(n == shown)
 
     def refresh(self) -> None:
         """The filter changed elsewhere (undo, new table): redraw."""
         self._show_field()
+
+    def _field_menu(self, at) -> None:
+        self._attribute_menu(self.current_field(), self.field, at)
+
+    def _attribute_menu(self, name: str, widget: QWidget, at) -> None:
+        """The right-click of an attribute -- the drop-down's or a quick
+        button's: *to every layer*, then rename and remove."""
+        if self.session is not None:
+            from .attribute_menu import show_menu
+            show_menu(self.session, name, widget, at,
+                      before=lambda menu: self._add_every_layer_action(menu, name))
+
+    def _other_layers(self) -> List[Layer]:
+        """The layers of localizations besides this one: what *every layer*
+        reaches."""
+        if self.session is None or self.layer is None:
+            return []
+        return [other for other in self.session.layers
+                if other is not self.layer and not other.is_image]
+
+    def _add_every_layer_action(self, menu: QMenu, name: Optional[str] = None) -> None:
+        """*Copy the bound on x to every layer* -- this layer's files for the
+        file column, its removal when it has none -- in one go, not a link
+        (`Session.bound_to_every_layer`).  ``name``: the drop-down's if None."""
+        name = name or self.current_field()
+        others = self._other_layers()
+        if not name or not others:
+            return
+        if name == "filenumber":
+            text = "Show this layer's files in every layer"
+        elif name in self.layer.ranges:
+            text = f"Copy the bound on {name} to every layer"
+        elif any(name in other.ranges for other in others):
+            text = f"Remove the bound on {name} from every layer"
+        else:
+            return
+        menu.addAction(text, lambda: self.session.bound_to_every_layer(
+            self.layer_index, name))
 
     def current_field(self) -> str:
         """The column shown, without the marker a bounded field carries."""
@@ -326,8 +464,9 @@ class FilterWidget(QWidget):
         ranges = self.layer.ranges
         bounded = {n for n, r in ranges.items() if r != (None, None)}
         self._sync_bounded_buttons(bounded)
+        inverted = self.layer.inverted
         self.bounds_line.setText(bounds_text(
-            {n: ranges[n] for n in sorted(bounded)}))
+            {n: ranges[n] for n in sorted(bounded)}, inverted))
         from ..region_runs import REGION_FILTER
         self.clear_all.setVisible(bool(bounded - {REGION_FILTER}))
         plain, bold = QFont(self.field.font()), QFont(self.field.font())
@@ -337,9 +476,13 @@ class FilterWidget(QWidget):
             on = name in bounded
             self.field.setItemText(i, f"\u25cf {name}" if on else name)
             self.field.setItemData(i, bold if on else plain, Qt.FontRole)
+            turned = on and name in inverted
+            self.field.setItemData(i, QColor(INVERTED_COLOUR) if turned else None,
+                                   Qt.ForegroundRole)
             lo, hi = ranges.get(name, (None, None))
             self.field.setItemData(
-                i, (f"filtered: {'' if lo is None else f'{lo:g}'} .. "
+                i, (f"filtered{', inverted' if turned else ''}: "
+                    f"{'' if lo is None else f'{lo:g}'} .. "
                     f"{'' if hi is None else f'{hi:g}'}") if on else None,
                 Qt.ToolTipRole)
 
@@ -366,7 +509,7 @@ class FilterWidget(QWidget):
         by_file = name == "filenumber" and self.session is not None
         self.files.setVisible(by_file)
         self.plot.setVisible(not by_file)
-        for w in (self.lo, self.hi, self.clear):
+        for w in (self.lo, self.hi, self.clear, self.invert):
             w.setVisible(not by_file)
         self.all_files.setVisible(by_file)
         self.no_files.setVisible(by_file)
@@ -379,6 +522,17 @@ class FilterWidget(QWidget):
         lo, hi = self.layer.ranges.get(name, (None, None))
         self.lo.set(lo)
         self.hi.set(hi)
+        # inverting needs a bound: with none there is nothing thrown away
+        bounded = (lo, hi) != (None, None)
+        turned = bounded and name in self.layer.inverted
+        self.invert.blockSignals(True)
+        self.invert.setChecked(turned)
+        self.invert.setEnabled(bounded)
+        self.invert.blockSignals(False)
+        self.invert.setStyleSheet(f"color: {INVERTED_COLOUR}; font-weight: bold"
+                                  if turned else "")
+        self.region.setBrush(pg.mkBrush(INVERTED_BRUSH if turned else REGION_BRUSH))
+        self.region.update()
         # the region stands in for an open bound at the histogram's edge
         self.region.blockSignals(True)
         self._shown_region = (edges[0] if lo is None else lo,
@@ -418,13 +572,39 @@ class FilterWidget(QWidget):
 
     def _files_menu(self, pos) -> None:
         item = self.files.itemAt(pos)
-        if item is None:
-            return
-        number = item.data(Qt.UserRole)
         menu = QMenu(self)
-        menu.addAction(f"remove '{item.text()}' from the session",
-                       lambda: self.session.remove_file(number))
-        menu.exec(self.files.mapToGlobal(pos))
+        if item is not None:
+            number = item.data(Qt.UserRole)
+            menu.addAction(f"Only '{item.text()}', in every layer",
+                           lambda: self._only_file(number))
+        if self._other_layers():
+            menu.addAction("Show these files in every layer",
+                           lambda: self.session.bound_to_every_layer(
+                               self.layer_index, "filenumber"))
+        if item is not None:
+            menu.addSeparator()
+            menu.addAction(f"remove '{item.text()}' from the session",
+                           lambda: self.session.remove_file(number))
+        if not menu.isEmpty():
+            menu.exec(self.files.mapToGlobal(pos))
+
+    def _only_file(self, number: int) -> None:
+        self.session.files_in_every_layer([number])
+        self._show_files()
+        self._update_count()
+
+    def eventFilter(self, watched, event) -> bool:
+        """Alt+click on a file: only it, in every layer.  The press is taken,
+        so the tick under it does not also toggle."""
+        if watched is self.files.viewport() and self.session is not None \
+                and event.type() in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick) \
+                and event.button() == Qt.LeftButton \
+                and event.modifiers() & Qt.AltModifier:
+            item = self.files.itemAt(event.position().toPoint())
+            if item is not None:
+                self._only_file(item.data(Qt.UserRole))
+                return True
+        return super().eventFilter(watched, event)
 
     def _on_files(self) -> None:
         numbers = [self.files.item(i).data(Qt.UserRole) for i in range(self.files.count())
@@ -448,10 +628,8 @@ class FilterWidget(QWidget):
                 text += f", {n} in view"
         self.count.setText(text)
         self._show_regions()
-        bounded = set(f.ranges)
         for n, b in self.quick.items():
-            b.setStyleSheet("font-weight: bold" if n in bounded and
-                            f.ranges[n] != (None, None) else "")
+            b.setStyleSheet(self._quick_style(n))
         self._mark_bounded()
 
     def _show_regions(self) -> None:
@@ -510,6 +688,13 @@ class FilterWidget(QWidget):
 
     def _on_clear(self) -> None:
         self._apply(None, None)
+
+    def _on_invert(self, on: bool) -> None:
+        if self.layer is None:
+            return
+        self.layer.invert_bound(self.current_field(), on)
+        self._show_field()
+        self.changed.emit()
 
     def _on_clear_all(self) -> None:
         """Every bound of the layer at once; the region filter's tick and
@@ -678,7 +863,12 @@ class LayerStrip(QWidget):
 
 class Overview(QWidget):
     """The whole field, small, with a frame where the main view is; a click
-    centres the main view there, at its zoom.  It never zooms."""
+    centres the main view there, at its zoom.  It never zooms.
+
+    Any click in it, on the field or the grey around it, also brings the
+    view's window to the front: the overview is how one finds the picture
+    again once it is behind other windows.
+    """
 
     def __init__(self, session: Session, view, parent=None):
         super().__init__(parent)
@@ -707,6 +897,9 @@ class Overview(QWidget):
         self.image = pg.ImageItem(axisOrder="row-major")
         self.box.addItem(self.image)
         self.image.mouseClickEvent = self._on_click
+        # every click on the scene, the field's and the grey's, before the
+        # image takes its own
+        self.graphics.scene().sigMouseClicked.connect(lambda _: self.view_to_front())
         self.frame = pg.QtWidgets.QGraphicsRectItem()
         self.frame.setPen(pg.mkPen((255, 255, 0), width=1))
         self.frame.setBrush(pg.mkBrush(None))
@@ -810,9 +1003,25 @@ class Overview(QWidget):
         if self.view is None:
             return
         pos = self.image.mapToView(event.pos())
-        self.view.window().show()          # closed by accident: bring it back
+        self.view_to_front()               # closed by accident: back, too
         self.view.center_on(pos.x(), pos.y())
         event.accept()
+
+    def view_to_front(self) -> None:
+        """The main view's window shown and raised, unless it is this one's
+        (docked, the overview is in it already)."""
+        if self.view is None:
+            return
+        window = self.view.window()
+        window.show()
+        if window is not self.window():
+            window.raise_()
+            window.activateWindow()
+
+    def mousePressEvent(self, event) -> None:
+        # the margin around the picture, detached, is the overview's own
+        self.view_to_front()
+        super().mousePressEvent(event)
 
     def _track(self) -> None:
         if self.view is not None:
@@ -868,9 +1077,9 @@ class AxesSection(QWidget):
         self.scales: Dict[str, _Bound] = {}
         for axis, label in (("x", "x"), ("y", "y"), ("z", "z (3D)")):
             combo = QComboBox()
-            combo.setToolTip(f"the column the {axis} axis of the render grid is")
+            combo.setToolTip(f"the attribute the {axis} axis of the render grid is")
             scale = _Bound()
-            scale.setToolTip("units of that column per render unit: the two "
+            scale.setToolTip("units of that attribute per render unit: the two "
                              "scales are what makes the pixels non-square, and "
                              "the grid itself stays square so that the zoom, "
                              "the ROIs and the 3D box are unchanged")
@@ -953,7 +1162,7 @@ class AxesSection(QWidget):
             self.note.hide()
             return
         self.note.setText(f"{x_name} across, {y_name} up.  ROIs and anything "
-                          "that measures nanometres read the columns, not the "
+                          "that measures nanometres read the attributes, not the "
                           "picture; the scale bars are in the axes' own units.")
         self.note.show()
 
@@ -1117,8 +1326,16 @@ class RenderTab(QWidget):
         self.merger = merger_for(session, self)
         # the layers (their states) already coloured by track (`_colour_by_track`)
         self._tracks_coloured: set = set()
+        # per layer state, the table it had before the ids table: what it
+        # goes back to when it is coloured by a column that is not an id
+        self._before_ids: Dict[int, str] = {}
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
+        # Copy settings / Paste settings of the layers on a right-click where
+        # no control takes it -- the labels, the space between
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.customContextMenuRequested.connect(
+            lambda point: self._pop_settings_menu(self.mapToGlobal(point)))
         inner = QWidget()
         layout = QVBoxLayout(inner)              # the tab's content; scrolls when short
         outer.addWidget(ColumnScroll(inner))
@@ -1233,7 +1450,7 @@ class RenderTab(QWidget):
                              "its track, or the density of its Voronoi cell")
         # the tracks mode's two settings, shown only while it is chosen
         self.track_column = QComboBox()
-        self.track_column.setToolTip("the id column whose localizations are one "
+        self.track_column.setToolTip("the id attribute whose localizations are one "
                                      "track; auto: track_id, else tid (MINFLUX), "
                                      "else track_id_true (a simulation)")
         self.line_width = CompactSpinBox(minimum=0.2, maximum=20, singleStep=0.5,
@@ -1241,9 +1458,23 @@ class RenderTab(QWidget):
         self.line_width.setToolTip("the tracks' lines, in pixels of the picture")
         self.color = QComboBox()
         self.color.addItem("intensity", None)
-        self.color.addItem("field", "field")
+        self.color.addItem("attribute", "field")
+        # what was measured per region, drawn without writing it onto the
+        # localizations (`region_colour`)
+        self.color.addItem("region value", "region")
+        self.color.setToolTip("intensity: the density.  attribute: a column of "
+                              "the localizations.  region value: what was measured "
+                              "in each localization's ROI or cluster")
         self.color_field = QComboBox()
-        self.color_field.setToolTip("the column the colour encodes")
+        self.color_field.setToolTip("the attribute the colour encodes; "
+                                    "right-click to rename or remove it")
+        # a region value's name is long (`ROIs › NPC Corners › n_corners`):
+        # the list is as wide as the column, not as its longest entry
+        self.color_field.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.color_field.setMinimumContentsLength(8)
+        self.color_field.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.color_field.customContextMenuRequested.connect(
+            lambda at: self._attribute_menu(self.color_field, at))
         color_row = QHBoxLayout()
         color_row.setContentsMargins(0, 0, 0, 0)
         color_row.addWidget(self.color)
@@ -1252,9 +1483,13 @@ class RenderTab(QWidget):
         self.color_auto = QPushButton("auto")
         self.color_auto.setToolTip("the field's 0.5-99.5% range over what the "
                                    "picture shows: filtered, in the ROI, in view")
+        self.hide_missing = QCheckBox("hide no value")
+        self.hide_missing.setToolTip(self.HIDE_MISSING_TIP)
         range_row = QHBoxLayout()
         range_row.setContentsMargins(0, 0, 0, 0)
-        for w in (self.color_lo, QLabel("to"), self.color_hi, self.color_auto):
+        self.color_to = QLabel("to")
+        for w in (self.color_lo, self.color_to, self.color_hi, self.color_auto,
+                  self.hide_missing):
             range_row.addWidget(w)
         range_row.addStretch(1)
         self.color_range_row = QWidget()
@@ -1263,11 +1498,11 @@ class RenderTab(QWidget):
         self.color_hi.editingFinished.connect(self._on_color_range)
         self.color_auto.clicked.connect(self._auto_color_range)
         self.lut = QComboBox()
-        self.lut.addItems(luts.names())
+        fill_luts(self.lut, attribute=False)
         self.invert = QCheckBox("invert")
         self.invert.setToolTip("as SMAP: colouring by intensity, the opposite colour "
                                "at the same brightness (red becomes cyan); "
-                               "colouring by a column, the LUT turned round.  For "
+                               "colouring by an attribute, the LUT turned round.  For "
                                "black on white use white background")
         lut_row = QHBoxLayout()
         lut_row.setContentsMargins(0, 0, 0, 0)
@@ -1277,7 +1512,8 @@ class RenderTab(QWidget):
         self.contrast.setToolTip("saturate 10^-p of the pixels: 2 is bright, 4 dark")
         # its size hint is the range's, "6": squeezed to it beside the scale's
         # choice, a value such as 3.25 was cut off
-        self.contrast.setMinimumWidth(
+        # -- and no wider: the exponent needs no more room than "0.00"
+        self.contrast.setFixedWidth(
             self.contrast.fontMetrics().horizontalAdvance("0.00") + 36)
         # SMAP's toggle: the quantile, or a set maximum -- here a density, so
         # that the picture keeps its brightness as one zooms (`absolute_imax`)
@@ -1295,8 +1531,9 @@ class RenderTab(QWidget):
         contrast_row = QHBoxLayout()
         contrast_row.setContentsMargins(0, 0, 0, 0)
         contrast_row.addWidget(self.scale)
-        contrast_row.addWidget(self.contrast, 1)
+        contrast_row.addWidget(self.contrast)
         contrast_row.addWidget(self.maximum, 1)
+        contrast_row.addStretch(0)
         self.grouped = QCheckBox("merge blinks")
         self.grouped.setToolTip("one entry per blink instead of one per frame; "
                                 "merges the table on first use")
@@ -1337,6 +1574,11 @@ class RenderTab(QWidget):
         self.factor = CompactSpinBox(minimum=0.05, maximum=5, singleStep=0.1, decimals=2)
         self.factor.setToolTip("rendering sigma = factor x localization precision "
                                "(Gaussian (precision))")
+        self.min_sigma = CompactSpinBox(minimum=0, maximum=1000, singleStep=1, decimals=1)
+        self.min_sigma.setSuffix(" nm")
+        self.min_sigma.setToolTip("rendering sigma = max(factor x precision, "
+                                  "minimum sigma): no localization drawn sharper "
+                                  "than this (Gaussian (precision))")
         self.white = QCheckBox("white background")
         self.white.setToolTip("the picture on white paper, whatever the LUT: the "
                               "brightness is turned over and the hue is kept, so "
@@ -1346,6 +1588,7 @@ class RenderTab(QWidget):
         more_form.addRow("sigma", self.sigma)
         more_form.addRow("sigma y", self.sigma_y)
         more_form.addRow("precision factor", self.factor)
+        more_form.addRow("minimum sigma", self.min_sigma)
         more_form.addRow("gamma", self.gamma)
         more_form.addRow("", self.white)
         self.lines_add = QCheckBox("lines add up")
@@ -1393,9 +1636,14 @@ class RenderTab(QWidget):
         self.sigma.valueChanged.connect(self._on_render_settings)
         self.sigma_y.editingFinished.connect(self._on_render_settings)
         self.factor.valueChanged.connect(self._on_render_settings)
+        self.min_sigma.valueChanged.connect(self._on_render_settings)
         self.color.currentIndexChanged.connect(self._on_color)
         self.color_field.currentIndexChanged.connect(self._on_color)
+        self.hide_missing.toggled.connect(self._on_hide_missing)
         self.lut.currentTextChanged.connect(self._on_display)
+        # every pick, the same one again too: choosing the ids table anew
+        # draws new colours (`_on_lut_chosen`)
+        self.lut.activated.connect(self._on_lut_chosen)
         self.invert.toggled.connect(self._on_display)
         self.white.toggled.connect(self._on_white)
         self.contrast.valueChanged.connect(self._on_display)
@@ -1408,11 +1656,48 @@ class RenderTab(QWidget):
         self._bind_layer(0)
         self.axes.bind()
 
+
+    def _pop_settings_menu(self, at) -> None:
+        menu = self.settings_menu()
+        menu.setAttribute(Qt.WA_DeleteOnClose)       # one per click: not kept
+        menu.popup(at)
+
+    def settings_menu(self, menu=None):
+        """``menu`` (a new one if None) with *Copy settings* and *Paste
+        settings* for the layers: the Edit menu's with this tab in front,
+        reached where one is working.  Paste is greyed, with the reason as
+        its tooltip, when the clipboard holds no layers."""
+        if menu is None:
+            menu = QMenu(self)
+        elif menu.actions():
+            menu.addSeparator()
+        menu.setToolTipsVisible(True)
+        copy = menu.addAction("Copy settings")
+        paste = menu.addAction("Paste settings")
+        owner = self.parentWidget()
+        while owner is not None and not hasattr(owner, "copy_layer_settings"):
+            owner = owner.parentWidget()
+        if owner is None:                   # a tab outside the control window
+            copy.setEnabled(False)
+            paste.setEnabled(False)
+            return menu
+        copy.triggered.connect(lambda: owner.copy_layer_settings())
+        why = owner.cannot_paste_layers()
+        paste.setEnabled(why is None)
+        paste.setToolTip(why or "")
+        paste.triggered.connect(lambda: owner.paste_layers())
+        return menu
     def show_view_path(self, path) -> None:
         """The player open on ``path``: the 3D window's *Make a movie of
         this...* (`ScanPlayer.take_path`)."""
         self.player_section.set_expanded(True)
         self.player.take_path(path)
+        QTimer.singleShot(0, self.player_section._scroll_into_view)
+
+    def show_stack(self, settings) -> None:
+        """The player open and playing *Save stack*'s ``settings`` (its *Play*)."""
+        self.player_section.set_expanded(True)
+        self.player.take_stack(settings)
         QTimer.singleShot(0, self.player_section._scroll_into_view)
 
     @property
@@ -1439,6 +1724,10 @@ class RenderTab(QWidget):
             self._bind_layer(self.strip.current)
         elif what in ("roi", "roi-edited"):
             self.filter._update_count()
+        elif what == "rois" and not self.layer.is_image:
+            # results measured, an ROI added or switched off: the region
+            # values on offer may have changed
+            self._fill_color_fields(self.layer)
         elif what == "layer" and self.filter.current_field() == "filenumber":
             # the files a layer shows changed from elsewhere -- the ROI
             # manager puts the layers on a selected ROI's file -- and the
@@ -1460,20 +1749,64 @@ class RenderTab(QWidget):
         made survives every block after that.
         """
         locs = layer.locs
-        numeric = [n for n in locs if np.asarray(locs[n]).dtype.kind in "iuf"
-                   and np.asarray(locs[n]).ndim == 1]
-        if numeric == [self.color_field.itemText(i)
+        settings = layer.state.settings
+        if self.color.currentData() == "region":
+            numeric = self._region_fields()
+            chosen = settings.color_field if settings.color_field in numeric else (
+                numeric[0] if numeric else "")
+        else:
+            numeric = [n for n in locs if np.asarray(locs[n]).dtype.kind in "iuf"
+                       and np.asarray(locs[n]).ndim == 1]
+            chosen = settings.color_field or ("z_nm" if "z_nm" in locs
+                                              else (numeric[0] if numeric else ""))
+        if numeric == [self.color_field.itemData(i)
                        for i in range(self.color_field.count())]:
             return
-        settings = layer.state.settings
-        chosen = settings.color_field or ("z_nm" if "z_nm" in locs
-                                          else (numeric[0] if numeric else ""))
+        from ..chain import BLOCK_ROIS as ROIS
+        from ..region_colour import parse
         blocked = self.color_field.signalsBlocked()
         self.color_field.blockSignals(True)
         self.color_field.clear()
-        self.color_field.addItems(numeric)
-        self.color_field.setCurrentText(chosen)
+        for field in numeric:
+            found = parse(field)
+            # a region value by its value first: the list is narrow, and
+            # `per cluster_id › Region statistics › …` hid the part that differs
+            text = field if found is None else f"{found[2]}  ({found[1]}, " \
+                f"{'ROIs' if found[0] == ROIS else 'per ' + found[0]})"
+            self.color_field.addItem(text, field)
+            if found is not None:
+                self.color_field.setItemData(self.color_field.count() - 1, field,
+                                             Qt.ToolTipRole)
+        self.color_field.setCurrentIndex(max(0, self.color_field.findData(chosen)))
         self.color_field.blockSignals(blocked)
+
+    def _region_fields(self) -> list:
+        """Every region value a layer can be coloured by, by its name."""
+        from ..region_colour import name, numeric_values
+        try:
+            found = numeric_values(self.session)
+        except Exception as e:           # a list must not break the panel
+            print(f"region values: {e}")
+            return []
+        return [name(source, label, value) for source, labels in found.items()
+                for label, values in labels.items() for value in values]
+
+    def colour_by_region(self, field: str) -> None:
+        """Colour the current layer by a region value (`region_colour.name`):
+        what the results window's *Colour localizations by this* does."""
+        if self.layer.is_image:
+            return
+        state = self.layer.state
+        state.settings = dataclasses.replace(state.settings, color_field=None,
+                                             color_range=None)
+        self.color.blockSignals(True)
+        self.color.setCurrentIndex(self.color.findData("region"))
+        self.color.blockSignals(False)
+        self._fill_color_fields(self.layer)
+        self.color_field.blockSignals(True)
+        self.color_field.setCurrentIndex(max(0, self.color_field.findData(field)))
+        self.color_field.blockSignals(False)
+        self._on_color()
 
     def _bind_layer(self, index: int) -> None:
         """Point every control at one layer, without firing their signals."""
@@ -1481,7 +1814,9 @@ class RenderTab(QWidget):
         self.session.render_layer_index = index
         self.filter.layer_index = index
         widgets = (self.mode, self.track_column, self.line_width, self.lines_add,
-                   self.sigma, self.sigma_y, self.factor, self.color, self.color_field,
+                   self.sigma, self.sigma_y, self.factor, self.min_sigma, self.color,
+                   self.color_field,
+                   self.hide_missing,
                    self.lut, self.invert, self.white,
                    self.contrast, self.scale, self.maximum, self.gamma,
                    self.grouped,
@@ -1493,7 +1828,8 @@ class RenderTab(QWidget):
             w.blockSignals(True)
         self.filter_section.setVisible(not layer.is_image)
         self.image_section.setVisible(layer.is_image)
-        for w in (self.mode, self.color, self.color_field, self.grouped, self.sigma, self.factor):
+        for w in (self.mode, self.color, self.color_field, self.grouped, self.sigma, self.factor,
+                  self.min_sigma):
             w.setEnabled(not layer.is_image)
         if layer.is_image:
             self._show_track_rows(False)
@@ -1518,8 +1854,10 @@ class RenderTab(QWidget):
             self._set_combo(self.image_3d, getattr(layer, "image_3d", "plane"))
             self._enable_image_rows(img)
             display = layer.get_display()
+            fill_luts(self.lut, attribute=False)
             self.lut.setCurrentText(display.lut if isinstance(display.lut, str) else "gray")
             self._show_invert(display.invert)
+            self.invert.setEnabled(True)
             self.white.setChecked(display.white_background)
             self._show_scale(display)
             self.gamma.setValue(display.gamma)
@@ -1528,11 +1866,14 @@ class RenderTab(QWidget):
             return
         self.filter.bind(layer)
         locs = layer.locs
-        self._fill_color_fields(layer)
         settings, display = layer.state.settings, layer.state.display
-        self.color.setCurrentIndex(1 if settings.color_field else 0)
+        from ..region_colour import parse
+        self.color.setCurrentIndex(0 if not settings.color_field
+                                   else 2 if parse(settings.color_field) else 1)
+        self._fill_color_fields(layer)
         self.color_field.setEnabled(settings.color_field is not None)
         self.color_range_row.setEnabled(settings.color_field is not None)
+        self.hide_missing.setChecked(settings.hide_missing)
         lo, hi = settings.color_range or (None, None)
         self.color_lo.set(lo)
         self.color_hi.set(hi)
@@ -1544,15 +1885,32 @@ class RenderTab(QWidget):
         self.sigma.setValue(settings.sigma)
         self.sigma_y.set(settings.sigma_y)
         self.factor.setValue(settings.sigma_settings.factor)
+        self.min_sigma.setValue(settings.sigma_settings.min_sigma)
         self._show_sigma_rows()
-        self.lut.setCurrentText(display.lut if isinstance(display.lut, str) else "hot")
+        fill_luts(self.lut, attribute=settings.color_field is not None,
+                  ids=luts.offers_ids(settings.color_field))
+        self.lut.setCurrentText(display.lut if isinstance(display.lut, str) else INTENSITY_LUT)
         self._show_invert(display.invert)
+        self._grey_for_ids()
         self.white.setChecked(display.white_background)
         self._show_scale(display)
         self.gamma.setValue(display.gamma)
         self.grouped.setChecked(layer.grouped)
         for w in widgets:
             w.blockSignals(False)
+        if (getattr(layer, "colour_tracks", False) and settings.mode == "tracks"
+                and layer is self.layer):          # what `_colour_by_track` colours
+            # a tracking file opened as tracks (`Session._open_as_tracks_if_
+            # tracking`): coloured as choosing the mode here colours it, once
+            layer.colour_tracks = False
+            self._colour_by_track()
+
+    def _attribute_menu(self, combo: QComboBox, at) -> None:
+        from .attribute_menu import show_menu
+        from ..region_colour import parse
+        name = combo.currentData() if combo is self.color_field else combo.currentText()
+        if combo.isEnabled() and name and parse(name) is None:   # not a region's value
+            show_menu(self.session, name, combo, at)
 
     def set_mode(self, key: str) -> None:
         """Choose a render mode by its stored key ("precision", "gauss", ...)."""
@@ -1564,7 +1922,8 @@ class RenderTab(QWidget):
 
     def _on_render_settings(self) -> None:
         state = self.layer.state
-        sigmas = dataclasses.replace(state.settings.sigma_settings, factor=self.factor.value())
+        sigmas = dataclasses.replace(state.settings.sigma_settings, factor=self.factor.value(),
+                                     min_sigma=self.min_sigma.value())
         try:
             sigma_y = self.sigma_y.value()
         except ValueError:                       # half-typed; the old one stands
@@ -1608,7 +1967,7 @@ class RenderTab(QWidget):
         layer = self.layer
         form = self._more_form
         if layer.is_image:
-            for w in (self.sigma, self.sigma_y, self.factor):
+            for w in (self.sigma, self.sigma_y, self.factor, self.min_sigma):
                 form.setRowVisible(w, False)
             return
         settings = layer.state.settings
@@ -1625,13 +1984,18 @@ class RenderTab(QWidget):
         form.setRowVisible(self.sigma_y, two)
         form.labelForField(self.sigma).setText("sigma x" if two else "sigma")
         form.setRowVisible(self.factor, mode == "precision")
+        form.setRowVisible(self.min_sigma, mode == "precision")
 
     def _colour_by_track(self) -> None:
         """The first time a layer draws tracks, and only if it is not coloured
-        by a column already: each track its own colour, by its id on *turbo*.
-        One intensity LUT made every track the same colour, and which line
-        was which track could not be told where they cross.  Once per layer,
-        so a colouring chosen afterwards is not undone by a mode switch."""
+        by a column already: each track its own colour, by its id on the ids
+        table (`lut.IDS_LUT`).  One intensity LUT made every track the same
+        colour, and which line was which track could not be told where they
+        cross; *rainbow*, until 2026-11, spread the id range over one ramp,
+        so of thousands of tracks the neighbouring ids -- tracks that start
+        close in time and place -- had one colour, the colour bar was a scale
+        of ids, and a filter moved every colour.  Once per layer, so a
+        colouring chosen afterwards is not undone by a mode switch."""
         state = self.layer.state
         if state.settings.color_field is not None or id(state) in self._tracks_coloured:
             return
@@ -1651,7 +2015,12 @@ class RenderTab(QWidget):
             w.blockSignals(False)
         # through the handlers, so the range and the LUT follow as on a click
         self._on_color()
-        self.lut.setCurrentText("turbo")
+        # an id column offers the ids table (`lut.offers_ids`); a track column
+        # named otherwise is drawn on the ramp
+        if self.lut.findText(luts.IDS_LUT) >= 0:
+            self.lut.setCurrentText(luts.IDS_LUT)
+        else:
+            self.lut.setCurrentText(FIELD_LUT)
 
     def _chosen_track_column(self, fallback: str) -> str:
         """The column the list says: "" for *auto*; ``fallback`` while the
@@ -1681,10 +2050,15 @@ class RenderTab(QWidget):
 
     def _on_color(self) -> None:
         state = self.layer.state
-        by_field = self.color.currentData() == "field"
-        field = self.color_field.currentText() if by_field else None
-        self.color_field.setEnabled(by_field)
+        kind = self.color.currentData()
+        by_field = kind in ("field", "region")
+        from ..region_colour import parse
         was = state.settings.color_field
+        if by_field and (parse(was) is not None) != (kind == "region"):
+            # switched between columns and region values: the other list
+            self._fill_color_fields(self.layer)
+        field = (self.color_field.currentData() or None) if by_field else None
+        self.color_field.setEnabled(by_field)
         # a new field starts on its 99% range: one scale for the 2D and 3D views
         color_range = (self._field_range(field) if field and field != was
                        else state.settings.color_range)
@@ -1695,7 +2069,20 @@ class RenderTab(QWidget):
         self.color_lo.set(lo)
         self.color_hi.set(hi)
         if (was is None) != (field is None):            # switching kind: a fitting LUT
+            fill_luts(self.lut, attribute=field is not None, ids=luts.offers_ids(field))
             self.lut.setCurrentText(INTENSITY_LUT if field is None else FIELD_LUT)
+            self._take_lut()
+        elif field != was:
+            ids = luts.offers_ids(field)
+            if luts.is_ids(self.lut.currentText()) and not ids:
+                # the ids table on a column that is not an id: back to the
+                # table the layer had before it
+                fill_luts(self.lut, attribute=True, ids=False)
+                self.lut.setCurrentText(self._before_ids.get(id(state), FIELD_LUT))
+                self._take_lut()
+            else:
+                fill_luts(self.lut, attribute=True, ids=ids)
+        self._grey_for_ids()
         self.session.changed("layer")
 
     def _field_range(self, field: str, shown: bool = False):
@@ -1703,10 +2090,10 @@ class RenderTab(QWidget):
         field is first chosen, so the first colours are the whole table's;
         with ``shown``, over what the picture shows -- filtered, in the ROI
         and in view -- for *auto*, which rescales to what one is looking at."""
-        locs = self.layer.locs
-        if field not in locs:
+        found = self.layer.state.column(field) if field else None
+        if found is None:
             return None
-        values = np.asarray(locs[field], np.float64)
+        values = np.asarray(found, np.float64)
         if shown and self.session is not None:
             mask = self._shown_mask()
             if mask is not None and mask.any():
@@ -1716,6 +2103,11 @@ class RenderTab(QWidget):
             return None
         lo, hi = (float(np.quantile(finite, q)) for q in (0.005, 0.995))
         return round_in_span(lo, hi - lo), round_in_span(hi, hi - lo)
+
+    def _on_hide_missing(self, on: bool) -> None:
+        state = self.layer.state
+        state.settings = dataclasses.replace(state.settings, hide_missing=bool(on))
+        self.session.changed("layer")
 
     def _on_color_range(self) -> None:
         state = self.layer.state
@@ -1756,9 +2148,72 @@ class RenderTab(QWidget):
     def _show_invert(self, invert) -> None:
         self.invert.setChecked(bool(invert))
 
+    def _grey_for_ids(self) -> None:
+        """The range and *invert* greyed while the ids table is chosen: it
+        gives each value its own colour, whatever the range, and has no
+        direction to turn round.  *hide no value* stays: it hides what the
+        table draws grey, NaN and no id (-1)."""
+        ids = luts.is_ids(self.lut.currentText())
+        self.invert.setEnabled(not ids)
+        layer = self.layer
+        field = None if layer.is_image else layer.state.settings.color_field
+        self.color_range_row.setEnabled(field is not None)
+        # the range alone: *hide no value* means as much for ids (no id, -1)
+        for w in (self.color_lo, self.color_to, self.color_hi, self.color_auto):
+            w.setEnabled(not ids)
+        self._grey_hide_missing(field)
+
+    HIDE_MISSING_TIP = ("leave out the localizations the colour has no value for -- NaN; "
+                        "outside every region, for a region value; no id (-1), with the "
+                        "ids table -- instead of drawing them grey")
+
+    def _grey_hide_missing(self, field) -> None:
+        """*hide no value* greyed where it would hide nothing: every
+        localization has a value for the colour.  Its tick is kept, so it
+        acts again when the column gains a NaN (a live fit, a recipe)."""
+        missing = True
+        if field is not None:
+            from ..layer_state import lacks_values
+            try:
+                values = self.layer.state.column(field)
+                missing = values is None or lacks_values(values, self.lut.currentText())
+            except Exception:           # a column that cannot be made: leave it usable
+                missing = True
+        self.hide_missing.setEnabled(missing)
+        self.hide_missing.setToolTip(self.HIDE_MISSING_TIP if missing else
+                                     "every localization has a value for this colour: "
+                                     "there is nothing to hide")
+
+    def _take_lut(self) -> None:
+        """The list's table onto the layer when the list changed it with its
+        signals blocked: `fill_luts` falls back to a default when the chosen
+        table is no longer offered (the ids table), and says nothing."""
+        if self.layer.get_display().lut != self.lut.currentText():
+            self._on_display()
+
+    def _on_lut_chosen(self, index: int) -> None:
+        """A table picked from the list, the one already chosen too: the ids
+        table picked draws a new offset, so the colours shuffle -- picking
+        it again is the way to new colours, with no button of its own."""
+        if not luts.is_ids(self.lut.itemText(index)):
+            return
+        self.new_ids_colours()
+
+    def new_ids_colours(self) -> None:
+        """A new random turn of the ids table for this layer (`lut.id_index`)."""
+        layer = self.layer
+        layer.set_display(dataclasses.replace(layer.get_display(),
+                                              ids_offset=random.random()))
+        self._on_display()
+
     def _on_display(self) -> None:
         layer = self.layer
-        layer.set_display(dataclasses.replace(layer.get_display(), lut=self.lut.currentText(),
+        chosen = self.lut.currentText()
+        was = layer.get_display().lut
+        if luts.is_ids(chosen) and not luts.is_ids(was) and isinstance(was, str):
+            self._before_ids[id(layer.state)] = was
+        self._grey_for_ids()
+        layer.set_display(dataclasses.replace(layer.get_display(), lut=chosen,
                                               invert=self.invert.isChecked(),
                                               contrast=self.contrast.value(),
                                               absolute=bool(self.scale.currentData()),

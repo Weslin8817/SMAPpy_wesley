@@ -8,7 +8,9 @@ menu.
 
 A panel is built the first time its section is opened, so a tab of thirty
 plugins imports none of them until one is used.  Together with the scanner
-that means starting smappy imports no plugin at all.
+that means starting smappy imports no plugin but the launchers pinned
+(`Plugin.window`: *Load*, *PSF calibration*), small modules whose panels are
+built at once, so that their buttons can stand in the section's title bar.
 """
 from __future__ import annotations
 
@@ -28,6 +30,14 @@ from .chooser import choose_plugin
 from .plugin_panel import PluginPanel
 from .help_window import show_help
 from .widgets import CollapsibleSection, ColumnScroll, detach_to_window, note_style
+
+
+def _rule() -> QFrame:
+    """The line that sets a group of sections apart (`Instance.line_above`)."""
+    line = QFrame()
+    line.setFrameShape(QFrame.HLine)
+    line.setFrameShadow(QFrame.Sunken)
+    return line
 
 
 class _Slot(QWidget):
@@ -160,6 +170,7 @@ class PluginTab(QWidget):
     def rebuild(self) -> None:
         opened = self.open_instance()
         for section in self.sections:            # keep the slots, drop the frames
+            section.release_title()              # a launcher's buttons are the panel's
             if section.content.parent() is section.frame:
                 section.detach()
         while self.stack.count():
@@ -184,6 +195,14 @@ class PluginTab(QWidget):
                 lambda p=instance.plugin: show_help(p, self.window()))
             if ref is None and inline is None:
                 section.button.setToolTip(f"{instance.plugin} is not installed")
+            elif inline is None and ref.window:
+                # a launcher: built now, so that its buttons, if it has
+                # nothing to set, stand in the title bar
+                panel = slot.ensure()
+                if isinstance(panel, PluginPanel) and panel.title_buttons:
+                    section.put_in_title(panel.title_buttons, ref.description,
+                                         unfold=panel.title_unfolds)
+            self._lend_title(section, slot)
             section.toggled.connect(lambda on, s=section, i=instance:
                                     self._toggled(s, i, on))
             section.detach_requested.connect(
@@ -192,6 +211,8 @@ class PluginTab(QWidget):
             section.button.customContextMenuRequested.connect(
                 lambda point, i=instance, s=section: self._menu(i, s, point))
             self.sections.append(section)
+            if instance.line_above:
+                self.stack.addWidget(_rule())
             self.stack.addWidget(section)
         for stale in set(self.slots) - {i.id for i in self.tab.instances}:
             self.slots.pop(stale).deleteLater()
@@ -208,14 +229,25 @@ class PluginTab(QWidget):
         if not on:
             return
         self.slots[instance.id].ensure()          # the import happens here
+        self._lend_title(section, self.slots[instance.id])
         for other in self.sections:               # one open at a time
             if other is not section and other.button.isChecked():
                 other.set_expanded(False)
+
+    @staticmethod
+    def _lend_title(section: CollapsibleSection, slot: "_Slot") -> None:
+        """A chain's file and ⋯ menu in its section's title bar, once its
+        panel is built (`ChainPanel.title_widgets`)."""
+        panel = slot.panel
+        if isinstance(panel, ChainPanel) and not getattr(section, "owned_title", None):
+            section.add_to_title(panel.title_widgets())
 
     def _detach(self, section: CollapsibleSection, instance: Instance) -> None:
         """Into a window of its own -- the panel made first: one that was
         never opened is an empty slot, and its window came up blank."""
         self.slots[instance.id].ensure()
+        if section.title_fixed:                  # a launcher: nothing to move
+            return
         detach_to_window(section, self.window())
 
     def open_section(self, instance_id: str) -> None:
@@ -271,6 +303,10 @@ class PluginTab(QWidget):
                                              else known.name if known else ""))
         self.changed.emit()
 
+    def _exec_menu(self, menu: QMenu, at):
+        """The chosen action, or None: apart so a test can answer it."""
+        return menu.exec(at)
+
     def _menu(self, instance: Instance, section: CollapsibleSection, point) -> None:
         menu = QMenu(self)
         up = menu.addAction("Move up")
@@ -278,13 +314,22 @@ class PluginTab(QWidget):
         menu.addSeparator()
         rename = menu.addAction("Rename...")
         duplicate = menu.addAction("Duplicate")
+        line = menu.addAction("Line above")
+        line.setCheckable(True)
+        line.setChecked(instance.line_above)
         menu.addSeparator()
         detach = menu.addAction("Open in its own window")
         remove = menu.addAction("Remove from this tab")
+        # Copy settings / Paste settings: the panel's own, which knows
+        # where it is (built here if the section was never opened)
+        slot = self.slots.get(instance.id)
+        panel = slot.ensure() if slot is not None and not instance.chain else None
+        if isinstance(panel, PluginPanel):
+            panel.settings_menu(menu)
         index = self.tab.index_of(instance.id)
         up.setEnabled(index > 0)
         down.setEnabled(index < len(self.tab.instances) - 1)
-        chosen = menu.exec(section.button.mapToGlobal(point))
+        chosen = self._exec_menu(menu, section.button.mapToGlobal(point))
         if chosen is None:
             return
         if chosen in (up, down):
@@ -304,6 +349,9 @@ class PluginTab(QWidget):
             copy = instance.copy()
             copy.label = f"{instance.title()} copy"
             self.tab.instances.insert(index + 1, copy)
+            self.rebuild()
+        elif chosen is line:
+            instance.line_above = not instance.line_above
             self.rebuild()
         elif chosen is detach:
             self._detach(section, instance)

@@ -1,5 +1,5 @@
 ---
-version: "6"
+version: "8"
 covers: [smappy.metadata.table_frame_time, smappy.plugins.statistics.statistics, smappy.plugins.statistics.statistics_values, smappy.plugins.statistics.precision_model, smappy.plugins.statistics.photon_decay, smappy.plugins.statistics.ontime_decay, smappy.plugins.statistics.frame_decay, smappy.plugins.statistics.frame_counts, smappy.plugins.statistics.shared_highs, smappy.plugins.statistics.draw_layers]
 ---
 
@@ -24,7 +24,7 @@ typical precision $\sigma_c$ and the mean on-time $\tau$.
 
 It describes the localizations of the [layer](plugin:Panels/Glossary) as
 they are shown -- after its [filter](plugin:Panels/Glossary) (also called
-bounds: the lowest and highest values of columns a localization must lie
+bounds: the lowest and highest values of attributes a localization must lie
 between) and inside the drawn [ROI](plugin:Panels/Glossary) (region of
 interest) -- unless *localizations* is set to *all*.
 
@@ -32,8 +32,11 @@ With more than one visible layer -- a layer per channel, say -- each is
 described as it shows it, and they are drawn together: a step line per
 layer in the layer's colour, its fitted law over it as a heavier line in the same colour and
 its fitted number ($N_0$, $\sigma_c$, $\tau$) in the legend.  The text
-reports every layer's numbers, layer by layer.  With *all* the whole table
-is described once.
+reports every layer's numbers, layer by layer, and keeps them: the first
+layer's under their names (`photons_n0`), the others' ending `_L2`, `_L3`
+(`photons_n0_L2`).  The same holds in a region of the ROI manager: each
+visible layer's rows of it are described.  A hidden layer is left out.
+With *all* the whole table is described once.
 
 The same plugin measures every ROI of the
 [ROI manager](plugin:Panels/ROI manager), once per ROI: as one of its
@@ -291,11 +294,11 @@ meaningful fit anyway.
   localizations are in, and the count per frame at the start and the end.
   If the on-time could not be shown, the reason.  With several layers, a
   block of these lines per layer.
-* **Per ROI**, the row each ROI gets: `n_localizations`; `mean_photons`,
-  `median_photons` and `photons_n0`; `mean_precision_nm`,
-  `median_precision_nm` and `sigma_c_nm` (`sigma_c` NaN when the model was
-  not fitted); for 3D data the same with
-  `z_` (`median_z_precision_nm`, ...); and where the ROI's table carries
+* **Per ROI**, the row each ROI gets: `n_locs`; `photons_mean`,
+  `photons_median` and `photons_n0`; `precision_mean_nm`,
+  `precision_median_nm` and `sigma_c_nm` (`sigma_c` NaN when the model was
+  not fitted); for 3D data the same for z
+  (`z_precision_mean_nm`, `z_precision_median_nm`, `sigma_c_z_nm`); and where the ROI's table carries
   `n_in_group`, `on_time_frames` ($\tau$), `on_time_s` ($\tau$ in
   seconds; NaN without a frame time, or when the ROI's files have different
   ones) and `n_blinks`.  The on-time of an

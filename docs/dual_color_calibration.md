@@ -11,24 +11,27 @@ frame in one global fit, pages under Help > Plugin documentation.
 
 ## Use
 
-Open the *Bead calibration* section of the Localize tab,
-or run `smappy-calibrate`. Set **mode → Dual colour**. The *registration*
-section holds the split: the layout, the main channel and optionally a split
-position. Supported layouts are right-left and up-down, each with or without
-reflection of the secondary channel along the split axis; the default,
-*detect*, finds which from the beads (below). The main channel selector names
-the actual half, left/right or upper/lower; its default is the left or upper
-half.
+Open the *PSF calibration* section of the Localize tab (sample *beads in a z stack*,
+method *bead average*), or run `smappy-calibrate`. Set **mode → Dual colour**. The *channels*
+section says where the two channels lie (`ArrangementSettings`, the same
+part the two-colour fitters, *Calibrate transform* and the dual molecule
+stacks ask it in): on *the microscope's*, the microscope's entry -- its arms'
+sides or regions, never detected from the beads -- and for a microscope
+without one, the layout, the main channel and optionally a split position
+chosen by hand. Supported layouts are right-left and up-down, each with or
+without reflection of the secondary channel along the split axis. The main
+channel names the actual half, left/right or upper/lower.
 
-The section is `RegisterSettings`, the same settings the movie registration
-(`smappy.calibrate.transform`, *Calibrate transform* and the 2D two-colour
-fit's *calibrate from this movie*) reads -- one geometry, with each its own
-defaults. A bead calibration has tens of bright pairs, a movie thousands of
-localizations of every brightness, so `bead_registration()` asks for 8 pairs
-rather than 20, a 2 px rather than 1 px RANSAC radius, a 0.15 px rather than
-0.5 px dx/dy screen, and pairs within 12 px rather than 20. The settings a bead
-calibration does not read -- the second matching round, its adaptation, the
-polynomial model and the cap on pairs -- are left off the window's form.
+The *registration* section is `RegisterSettings`, how the movie registration
+(`smappy.calibrate.transform`, *Calibrate transform* and the two-colour
+fitters' *registration > from this movie*) pairs and fits -- one method, with
+each its own defaults. A bead calibration has tens of bright pairs, a movie
+thousands of localizations of every brightness, so `bead_registration()` asks
+for 8 pairs rather than 20, a 2 px rather than 1 px RANSAC radius, a 0.15 px
+rather than 0.5 px dx/dy screen, and pairs within 12 px rather than 20. The
+settings a bead calibration does not read -- the second matching round, its
+adaptation, the polynomial model and the cap on pairs -- are left off the
+window's form.
 
 The split is the first zero-based pixel index in the second half, on the
 camera chip -- the coordinates the fitter and a movie registration read it in.
@@ -146,19 +149,14 @@ Each bead's lateral coordinate is refined by an elliptical Gaussian fit to the
 mean of eleven central objective planes. There is no independent channel z fit
 or channel z alignment. Failed lateral fits cannot contribute to calibration.
 
-With the layout on *detect*, it is found first (`detect_bead_layout`): the
-beads of each acquisition are detected over the whole frame, as for a single
-channel, and handed to the movie registration's vote
-(`transform.detect_layout`), one acquisition standing for one frame. Within an
-acquisition every ordered pair of beads gives a difference vector, and for each
-mirror axis a vector with that coordinate summed instead; a bead and its
-partner give the same value every time, so the sharpest peak among the three
-names the mirror and the axis the partners lie apart along names the split.
-What was found is written into the settings the beads carry, so a rebuild, the
-pages and the saved file read the layout that was used. Positions alone cannot
-tell a mirrored from an unmirrored layout when the beads form a regular grid
-centred in its half, which is its own mirror image; choose the layout for such
-a sample.
+With the layout on *microscope* (the default), it is the microscope's
+(`resolved_geometry`, `resolve_arrangement`): the entry of the microscope the
+first bead file names gives the arms' sides, which one is mirrored and which
+is the main one; for a microscope without an entry the layout is chosen, and
+the calibration stops until it is. It was once voted for from the beads'
+positions, which a regular grid of beads -- its own mirror image -- could not
+decide. What was resolved is written into the settings the beads carry, so a
+rebuild, the pages and the saved file read the layout that was used.
 
 The declared or detected split/reflection initializes matching. A
 two-pixel-bin translation vote pools candidate differences **within** each

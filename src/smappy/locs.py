@@ -75,7 +75,7 @@ class Localizations:
             return
         if set(self.columns) != set(other.columns):
             raise ValueError(
-                f"column mismatch: {sorted(set(self.columns) ^ set(other.columns))}")
+                f"attribute mismatch: {sorted(set(self.columns) ^ set(other.columns))}")
 
         n, m = len(self), len(other)
         if m == 0:
@@ -286,7 +286,7 @@ def table_pixel_sizes(locs: Localizations) -> Tuple[float, float]:
         sizes = None if micron is None else (micron[0] * 1e3, micron[1] * 1e3)
     if sizes is None or not all(np.isfinite(sizes)) or min(sizes) <= 0:
         raise ValueError("the table does not record its pixel size, so its nm "
-                         "columns cannot be put back into camera pixels")
+                         "attributes cannot be put back into camera pixels")
     return sizes
 
 
@@ -306,7 +306,7 @@ def in_pixels(locs: Localizations, *names: str):
             continue
         target = _nm_name(name)
         if target is None:
-            raise KeyError(f"{name} is not a column in pixels")
+            raise KeyError(f"{name} is not an attribute in pixels")
         if target not in locs:
             raise KeyError(f"no {name} or {target} in the table; it has "
                            f"{', '.join(sorted(locs.keys()))}")
@@ -340,9 +340,15 @@ def valid(locs: Localizations, max_fit_distance: Optional[float] = None
 def concat(tables: "Sequence[Localizations]") -> Localizations:
     """Stack tables that need not share columns; a missing one is NaN.
 
-    Integer columns missing from a table (``frame``, ids) become 0 there, so
-    they stay integer.  Metadata comes from the first table.
+    Integer columns missing from a table stay integer: an id (`ids.is_id`)
+    is -1 there, in none, and any other (``frame``, a flag) 0.  A float
+    column that is float32 in one table and float64 in another stays
+    float32 -- numpy's promotion would double it for all of them -- unless it
+    is a time or an offset (`io.column_types.keeps_float64`).  Metadata
+    comes from the first table.
     """
+    from .ids import NONE, is_id
+    from .io.column_types import keeps_float64
     tables = [t for t in tables if len(t)]
     if not tables:
         return Localizations({}, {})
@@ -352,10 +358,17 @@ def concat(tables: "Sequence[Localizations]") -> Localizations:
     columns = {}
     for name in names:
         parts = []
-        dtype = np.result_type(*[np.asarray(t[name]).dtype for t in tables if name in t])
-        fill = 0 if dtype.kind in "iu" else np.nan
+        dtypes = [np.asarray(t[name]).dtype for t in tables if name in t]
+        dtype = np.result_type(*dtypes)
+        if dtype == np.float64 and np.dtype(np.float32) in dtypes \
+                and not any(keeps_float64(name, t[name]) for t in tables
+                            if name in t and np.asarray(t[name]).dtype == np.float64):
+            dtype = np.dtype(np.float32)
+        fill = (NONE if is_id(name) else 0) if dtype.kind in "iu" else np.nan
+        if fill == NONE and dtype.kind == "u":
+            dtype = np.result_type(dtype, np.int64) if dtype.itemsize >= 4 else np.int32
         if dtype.kind in "iu" and any(name not in t for t in tables):
-            pass                      # zeros keep the column integer
+            pass                      # keep the column integer
         elif fill is np.nan and dtype.kind not in "f":
             dtype = np.float32
         for t in tables:

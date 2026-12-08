@@ -33,12 +33,24 @@ class ParamInfo:
     # all of them for a table that has more -- or, False, none ticked: a
     # list of extras, such as the values in a title
     empty_is_all: bool = True
+    # for "columns": the list behind a button naming what is ticked, opened
+    # on a click, rather than open in the form -- for a list of extras that
+    # most runs leave as it is
+    popup: bool = False
+    # for "columns": named groups of names, ``(("position", ("x_nm", ...)),
+    # ...)``, each shown under a header whose tick ticks its members (the
+    # rest under *other*); a shortcut on screen, the value stays the names
+    groups: Optional[Sequence] = None
     # for a part: shown folded until it is opened.  A chain's steps are, so a
     # chain of eight plugins reads as eight lines rather than eight forms
     collapsed: bool = False
     # on the row of the field before it, with its label as a small word in
     # between: "photons [5000] +- [2500]" rather than a second row
     beside: bool = False
+    # an option of the field named, its own row with the label set in a step
+    # (the value stays in its column): *moving window* under *track axis
+    # from*, so it reads as that choice's option and not as one of its own
+    under: str = ""
     # kind="preset": a name chosen from saved settings, with *save...* and
     # *delete* beside it; and for a list of parts, where saved items are.
     # A callable giving the folders, the user's first (`smappy.presets`)
@@ -47,6 +59,9 @@ class ParamInfo:
     # and the item's bool field its tick sets ("" for none)
     item_name: str = "name"
     item_on: str = "on"
+    # an optional number without an *auto* box: the value it stands for shown in grey, typing over it
+    # makes it the user's, ↺ gives it back (`gui.params._Field.type_over`, the microscope control's way)
+    type_over: bool = False
 
 
 def param(default: Any = MISSING, *, default_factory: Any = MISSING, **info):

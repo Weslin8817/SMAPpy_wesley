@@ -647,7 +647,9 @@ MPS, atlas deviance 1.377, σ (66.96, 74.81) nm.  `--slow -n auto`: 132 passed, 
 
 ## The model file (`export/model_file.py`, plan §5.8)
 
-- `save_model(cal, path)` writes one HDF5 file, `format = "uipsf-model"`, `version = 1`:
+- `save_model(cal, path, group=None)` writes one HDF5 file, `format = "uipsf-model"`, `version = 1` --
+  or, with `group`, the same layout into a group of another file, which SMAPpy uses to keep the model inside
+  its spline calibration (`EMBEDDED`, "uipsf"); `load_model` finds it in either (`model_group`):
   - `/model`: the components as JSON (`describe`; `build` makes the same `ForwardModel` again), the
     optics, every shared parameter in physical units (`/model/params/<name>`) and its CRLB
     (`/model/crlb/<name>`); the Noll indices are in the description, in the coefficients' order;
@@ -656,7 +658,7 @@ MPS, atlas deviance 1.377, σ (66.96, 74.81) nm.  `--slow -n auto`: 132 passed, 
   - `/beads`: the bead table, its thresholds, the rejection settings, the held-out beads;
   - `/diagnostics`: the residual atlas and the held-out report.
   No data: the stacks are the user's files, and the file stays small.
-- `load_model(path)` returns a `LearnedPSF` (model, shared values, CRLBs and the record), not a
+- `load_model(path)` (a model file, or a calibration that carries one) returns a `LearnedPSF` (model, shared values, CRLBs and the record), not a
   `Calibration`: what SMAPpy needs is the PSF, and a `Calibration` would need the stacks back.
   `LearnedPSF.zernikes()` lists (Noll, coefficient, CRLB).
 - `LearnedPSF.psf(xyz_nm, roi_px, depth_nm, include_bead, upsample)` and `Calibration.psf` sample the
@@ -666,6 +668,14 @@ MPS, atlas deviance 1.377, σ (66.96, 74.81) nm.  `--slow -n auto`: 132 passed, 
   default; a spline should be sampled with more. Tests: `tests/uipsf_tests/test_model_file.py` (round trip, the
   same model from the description for every component, the sampled PSF is the model's, one photon
   over a wide region, x along columns, sub-sampling converges, the bead only on request).
+- `from_description(description, optics, roi_px, ...)` (November 2026) is a `LearnedPSF` without a file:
+  the one-channel model a PSF's hand-over description (`VectorPSF.describe`, what SMAPpy keeps with a
+  microscope) stands for, with the optics it is drawn in -- the emission, the pixel, the immersion, the
+  sample's index.  Every value is the description's: the phase through nm, so it draws at another
+  emission; γ and a learnt NA, or a Zernike magnitude; the blur.  SMAPpy draws it into a spline
+  (`smappy/calibrate/microscope_psf.py`), and Spline 3D's focus at depth.  It reproduces the model it was
+  described from to the description's rounding, about 3e-6 of the peak on the same pupil grid; its own
+  grid is chosen for defocus up to 2 µm.  Tests: `tests/uipsf_tests/test_microscope_psf.py`.
 
 ## What a free pupil magnitude absorbs (`benchmarks/uipsf/synthetic/magnitude.py`, plan §10, 2)
 
@@ -885,7 +895,10 @@ What SMAPpy's *PSF calibration* window will call; step 1 of §7.5's order of wor
   `LearnedPSF` alike through `zernikes` and `pupil_maps`.  The phase is drawn in rad, waves or nm
   (`PHASE_UNITS`, `phase_scale`), nm unless told otherwise: `PHASE_UNIT` is the one switch for every
   learning's figures and tables, SMAPpy's 4Pi pupils too (`phase_factor`); the model and its files stay
-  in rad.  With a `HalfSplits` the half-split uncertainty is drawn beside the CRLB.
+  in rad.  With a `HalfSplits` the half-split uncertainty is drawn beside the CRLB.  Every other number of
+  the model -- learnt with its CRLB, or held -- is `model_values` (labels and units in `VALUES`; a parameter
+  it does not know under its own name, so none is left out): the *Pupil and Zernikes* line names each one
+  learnt (`model_text`), and `zernike_table` puts them all below the modes, in columns of their own.
 - **Half-split uncertainty** (`diagnostics.halves`): `half_splits` learns the calibration again on K
   complementary random halves of its used beads, each cold from the run's own start with every bead of
   the half pinned in by a decision, and estimates the full fit's standard deviation as the root mean
@@ -913,9 +926,9 @@ What SMAPpy's *PSF calibration* window will call; step 1 of §7.5's order of wor
   bead's size left out.  One channel: clipped at zero, the brightest plane summing to one, no smoothing,
   as `_single_model`.  Two: `positive_pair_models` with smoothing off, the model's transform and split,
   so `photon_normalization` is each channel's learnt share.  `parameters` records `method = "uipsf2_pupil"`,
-  every channel's Zernikes with CRLBs, the settings, the sampling and, once saved, `model_file`.  `save`
-  writes `x_3dcal.h5` and the model file `x_3dcal.uipsf.h5` beside it; a loaded model file re-samples
-  without learning.  On 12 simulated astigmatic beads (`tests/uipsf_tests/test_pupil_spline.py`, the
+  every channel's Zernikes with CRLBs, the settings and the sampling.  `save` writes `x_3dcal.h5` with the
+  model inside it, in the group `uipsf` (until November 2026 a model file `x_3dcal.uipsf.h5` beside it,
+  named by `model_file`, which is still read); a loaded model re-samples without learning.  On 12 simulated astigmatic beads (`tests/uipsf_tests/test_pupil_spline.py`, the
   pixels integrated 8 × 8 as a camera records them), Spline 3D with the learnt model's spline fits frames
   of the true PSF with z bias 0.1 nm and spread 11.1 nm (the bead average of the same stack: −4.2 and
   13.7 nm, the same way up), photons within 0.2 % of the bead average's.
@@ -1490,17 +1503,18 @@ average and the pupil model; the window shows its section and knows nothing else
 
 - **Files are movies** (`insitu_run.movie_rois`): *frames per movie* (4000) read in blocks of 200 spread
   over each movie, through the camera as a fit resolves it; detection per block, the choice over all.  The
-  Stacks page reads one frame at a time in movie mode (`StackBrowser.set_movie`) and rings each unit on its
-  own frame, coloured by state.
+  Stacks page reads one frame at a time in movie mode (`StackBrowser.set_movie`): every frame before
+  detection, then only those with molecules, each unit ringed on its own frame, coloured by state.
 - **The section *in situ*** (`InSituModelSettings`): *focus* (a value, or *auto*: estimated from the
   molecules on the coverslip before learning, `focus_from_data`), *astigmatism* (the start's Noll 6 in nm,
   when there is no *start from*), *on the coverslip*, *rounds*, *spline z*; the detection's settings
   (`InSituSettings`) under *more*.  One channel: *mode* is disabled.
 - **The table counts** frames and molecules by state; no marks (thousands of molecules are chosen by rule).
 - **Pages**: *z bins*, *Rounds and edge*, uipsf's *Pupil and Zernikes*, *Zernike table* and *Residual
-  atlas*, and *Model vs data* per height bin (`insitu_views`).
+  atlas*, the spline's *CRLB* (`psf_methods._crlb_page`, as the pupil model's and the molecules'), and
+  *Model vs data* per height bin (`insitu_views`).
 - **Saved** as the pupil model is: the spline beside the movies under the bead calibration's name, the model
-  file beside it (its geometry *in situ*, the focus with it; `export.model_file`).  The spline samples the
+  inside it (its geometry *in situ*, the focus with it; `export.model_file`).  The spline samples the
   model at the learnt focus through the used heights ± 100 nm, every 20 nm (`insitu_spline`); its z is the
   height above the plane in focus (z = 0 at the sharpest plane) or above the coverslip (the grid then
   reaching 0, since z0 must lie on it), recorded in its parameters with the focus and the offset.
@@ -1805,7 +1819,11 @@ molecule, motion within a 200 ms frame (a linker), Cy3B's emission against the 5
 
 **Known flaws of the scripts' variants**: the twin test mirrors the learnt modes but not a held map, so its
 verdict is not fair with a held magnitude or phase (a −200 nats "prefer twin" there is that); the z bins below
-the coverslip fill with poorly localised molecules (heights are not bounded at 0).
+the coverslip fill with poorly localised molecules (heights are not bounded at 0).  *Both fixed since*: the
+twin test mirrors held modes too (`insitu.twin_model`, for the Zernike and the minimal pupil, tested in
+`test_held_pupil.py`), and from the second round a molecule localised more than 3 errors below the coverslip
+is not chosen once the edge has set the focus (`insitu_rounds.below_coverslip`, `RoundSettings.below_coverslip_sd`;
+November 2026, not yet run again on the M2 pairs).
 
 **Open**: which focus is right (held and free magnitude differ by ~100 nm on January; needs a sample of
 known height); why σ in situ is below the beads' (bead size?); the residual 1.3 per pixel of clean DNA-PAINT
@@ -2221,6 +2239,52 @@ Open: the 40 nm beads learn γ 0.13–0.26 beside a σ of 45–50 nm where the 1
 and 22–36 nm -- the magnitude is the objective's and cannot depend on the bead, so something else is
 read as both; whether σ should be learnt beside a field-dependent pupil; the magnitude tilt.
 
+## The supercritical ring on a Zernike magnitude (November 2026; `model.ZernikePupil`, `real/m5_psf_model.py`)
+
+The ring's exp(−2πκh) moved from `MinimalPupil` into `ZernikePupil`, so *Zernike*, *symmetric* and *fixed*
+magnitudes can have it, and `VectorPSF.for_emitters` drops it for every pupil.  On request only (``zernike_ring``,
+not in the form; the user's decision after the study below): a minimal magnitude has it by default, a Zernike one
+not.  The question (the user's): without it the Zernikes must make the ring's loss, a kink at ρ = n_med/NA, with high
+radial orders, and that loss stays in a spline for single molecules.  Simulated (`test_zernike_ring.py`), h
+comes back within 15 nm and the other modes stay at 0, where without the ring the radial modes take the loss up.
+
+On M5's 100 nm beads in buffer, order 8, every bead (`results/m5_zernike_ring.jsonl`, run while the ring was the Zernikes' default: its
+`free` and `symmetric` rows are with the ring, `-noring` without; objective = −log L, lower
+is better; bias = the spline's centred z error on the beads, rms / max within ±600 nm):
+
+| acquisition | model | −log L | h (nm) | Noll 4 / 11 / 22 | bias rms / max |
+|---|---|---|---|---|---|
+| 676, 3D | Zernike + ring | 1 578 396 | 159 | −0.005 / +0.071 / +0.059 | 67.2 / 110 |
+| | Zernike, no ring | 1 590 557 | -- | −0.189 / −0.081 / −0.030 | 10.2 / 21 |
+| | Zernike + ring, spline with the ring | | | | 9.3 / 18 |
+| | symmetric + ring | 1 801 788 | 157 | −0.010 / +0.065 / +0.056 | 62.7 / 100 |
+| | symmetric, no ring | 1 811 184 | -- | −0.191 / −0.085 / −0.031 | 11.3 / 25 |
+| | minimal | 1 813 355 | 60 | γ 0.36 | 28.7 / 51 |
+| 600, 2D | Zernike + ring | 1 711 886 | 119 | −0.074 / +0.013 / +0.018 | 57.9 / 98 |
+| | Zernike, no ring | 1 723 478 | -- | −0.206 / −0.096 / −0.037 | 12.9 / 22 |
+| | symmetric + ring | 1 957 871 | 68 | −0.130 / −0.040 / −0.011 | 29.4 / 56 |
+| | symmetric, no ring | 1 962 330 | -- | −0.200 / −0.097 / −0.037 | 11.5 / 20 |
+| | minimal | 1 958 809 | 66 | γ 0.36 | 27.6 / 50 |
+
+- *The ring wins likelihood*: 11 600–12 200 nats with free Zernikes, 4 500–9 400 with symmetric ones.
+- *But h is not the beads' alone*: with free radial modes it runs to 119–159 nm, twice the minimal model's 60–66,
+  and Noll 11 and 22 turn positive to give the edge back -- the ring and the radial modes trade, as on M2's
+  beads in October (h 150–185 with cos θ^γ, "it carries the objective's losses there too").  Only where the
+  radial modes were small anyway (600 2D, symmetric) does h land at the minimal model's.
+- *Stripping that h moves the spline*: the molecules' spline fits the beads with 58–67 nm rms of z bias, against
+  10–13 without the ring and 9.3 with the ring kept in the spline.  The beads' own view is the best model yet;
+  whether the molecules' view is right depends on how much of h is the beads' and how much the objective's,
+  which beads alone cannot say.
+
+- *And the stripping is not a shift*: the bias is already centred per bead, and fitted against stage z the
+  molecules' spline is compressed -- slope 0.83 / 0.91 (676 / 600) with free Zernikes and the ring, 0.84 / 0.96
+  symmetric, against 0.98 without the ring, 0.98 with the ring kept in the spline and 0.94 / 0.95 for the minimal
+  model's h of 60 -- most of it below the focus, where the error rises by about 100 nm and levels off.  The
+  free h is twice what the beads would give, so most of that compression is the radial modes' work moved into h.
+
+Open: hold h (at the bead's physics, or at a minimal model's) under free Zernikes, or keep the radial modes above
+Noll 4 out while the ring is learnt; a Bertrand image or beads of another size would separate the beads' share.
+
 ## One PSF model (November 2026; `model/build.py`, `VectorPSF.for_emitters`, `VectorPSF.describe`)
 
 The minimal model was the bead calibration's default, but every other workflow built its pupil and PSF itself
@@ -2234,7 +2298,7 @@ the beads' ring damping for molecules.  Now there is one of each:
   situ run (which reads it from the same form) and of `FourPiBeadSettings` (the same defaults, *same magnitude*
   on: one γ for both objectives; `docs/4pi.md` §23).  Each workflow keeps only its own fields
   beside it; the form shows what a method reads (`model_shown`: in situ hides the magnitude, the SAF damping,
-  the bead's size, the drift and field dependence; the SAF damping only for a minimal magnitude below the NA).
+  the bead's size, the drift and field dependence; the SAF damping only below the NA, a Zernike magnitude's only on request since November 2026).
   The form's main rows are the order and the magnitude; the blur and its σ are under *more*, and the pixel
   blur is not in the form at all (always on; `pixel_blur=False` for scripts that reproduce older models).
   A model file keeps the options nested (``psf``), version 6.
@@ -2255,7 +2319,9 @@ the beads' ring damping for molecules.  Now there is one of each:
   ``sigma_nm`` and ``pixel_blur``, and the optics.  The beads' h is left out: nothing downstream holds it.
   `held_from` makes what a model holds of it (`Held`: phase above the order, and γ or the symmetric magnitude
   modes; `MinimalPupil(held_gamma=, held_ring_h=)` holds γ and h as `ZernikePupil` holds modes), `start_from`
-  its start.  *Add to microscope...* keeps the description (`objective_pupil`); `microscope_db.pupil_for`
+  its start.  A bead model holds γ by its spec, *pupil magnitude* "held" with ``held_gamma`` / ``held_na``
+  (`build.spec_held`), filled by SMAPpy from the start model or the microscope (`calibrate.pupil.hold_gamma`) and
+  kept in the model's options, so halves and a model read back hold the same.  *Add to microscope...* keeps the description (`objective_pupil`); `microscope_db.pupil_for`
   finds only described pupils -- the older dicts are no longer used, and are kept again from a new bead model.
   In situ (`insitu_run.held_pupil`) holds γ and the phase above the order and learns σ, the focus and the phase
   up to it; *hold* every aberration holds γ and every phase mode, which is what Spline 3D's *focus in situ*
@@ -2417,6 +2483,451 @@ data); γ the microscope's, never learnt by default.  **Open**: which γ M2's ob
 August beads' 0.16 (the same objective and colour, another camera: γ is not as fixed as decided) or what its
 January molecules ask for, 0.36; the dual channel's focus at 25 px.
 
+## In situ against molecule stacks on M2 (November 2026)
+
+The question: on one microscope on one day, does in situ learning from a blinking movie inside a cell give the
+same PSF as learning from molecules on the coverslip in z sweeps (M9, `molecule-stacks.md`)?  And which of the
+two should be used to fit the cell?  Scripts are in `benchmarks/uipsf/real/m2_pairs/` and results in
+`benchmarks/uipsf/results/m2_pairs_*.jsonl`.  The data are not in git; the scripts read them from `$M2_DATA`.
+
+**The paired data** were taken on M2 on 12 November 2026 with the Andor iXon (EM, pre-amp gain 1, chip ROI
+254-59-202-218, 127 × 116 nm pixels on the astigmatic path), 50 ms frames, 638 nm excitation, emission taken as
+690 nm, and the same objective (NA 1.43, oil 1.516).  All three sets share the camera ROI and laser settings
+and were taken within 3.5 hours:
+- `261112_MR_Intercalib2_Beads_1_700`: 5 bead stacks of 61 frames, ±1.5 µm in 50 nm steps (19:11).
+- `261112_MR_Intercalib2_BGAAF647_50ms_30i_nucleus_1`: the in situ movie, BG-AF647 on nuclear pores of a fixed,
+  permeabilised cell in a dSTORM GLOX buffer.  Two files, ~72 000 frames, the focus held by the focus lock
+  (20:16).
+- `261112_MR_Intercalib2_AB_50ms_coverslip`: AF647 molecules on the glass, 10 sweeps of 61 frames, ±1.5 µm in
+  50 nm steps (22:25); its buffer is not recorded.
+
+A second molecule set, `NBX4_50ms_coverslip`, gave too few molecules to learn from (2050; order 6 still
+fails).  The metadata do not record the cylindrical lens or the collar.  Every model's Noll 6 of 57-87 nm says
+the lens was in throughout.  The user confirmed that the movie was taken under the beads' conditions.
+
+**The runs** all use the minimal pupil (`model.MinimalPupil`), Zernike phase to order 8 and a round σ.  They are
+run by `m2_new.py` with environment variables, one line of `m2_pairs_runs.jsonl` each.
+- *Molecule stack* `ab_n1345`: n_med 1.345 (a GLOX buffer, below).  γ learnt.  σ round and learnt.  The height
+  above the glass learnt (h; since 58f38c76 the default holds it at 5 nm, so a rerun needs `HEIGHT=` unset to
+  *auto*).  A focus per sweep and the focal plane's slope learnt.  The region is 21 px (`REGION_NM` 2600 nm).
+  The selection is the soft one, now the default (525e9cb1), at significance 5.  4000 molecules were drawn of
+  4553 that passed and 3468 kept after two rounds.  8.5 min on Apple's GPU.
+- *In situ* (`run_insitu`, the region 25 px, `REGION_NM` 3000 nm), 1777 molecules used, 223 held out and 4105
+  not drawn, started from the stack model:
+  - `insitu_start_edge_n1345_ab_n1345` is the main comparison.  *hold* is the start's: γ 0.122 and the phase
+    above order 8 (none at order 8) held from the stack model.  The phase to order 8 and σ are learnt, and the
+    focus comes from the coverslip edge (`FOCUS_FIT=coverslip`).  n_med is 1.345.
+  - `insitu_ab` is the free variant: n_med 1.33, γ 0.068 held from an earlier AB model (n 1.33), and the focus
+    learnt.
+  - `insitu_start_edge_n1345_tilt_s315_ab_n1345` adds a learnt coverslip tilt with σ held at the stack's 31.5 nm.
+  - `insitu_all_n1345_ab_n1345` holds every aberration of the stack model and learns only the focus and σ.
+    `insitu_all_n1345_tilt_s315_ab_n1345` does the same with a tilt and σ held.
+- *Beads* (`beads`), for reference: 16 beads of 100 nm, linear drift, γ and σ learnt.
+
+**The index.**  The literature has 1.34-1.35 for a GLOX/MEA dSTORM buffer, and the user expects a fixed,
+permeabilised cell to be only slightly higher, so n_med is held at 1.345.  Learnt in situ with every aberration of the stack held, it went to 1.41 and gained only 650 nats over 1777
+molecules (`insitu_all_nmed_ab`).  The index presets in the PSF calibration and
+the fitters (a251380e) came from this.
+
+**The comparison.**  Phase in nm rms.  Noll 4 is not a learnt mode, since each geometry's focus takes the
+defocus, so the focus column stands in for it.  The two Δnats columns score each model on molecules that no
+model learnt from, using `cross_score.py`, and are given in nats per molecule against the stack model (negative:
+fits better):
+- *stack held-out*: the 553 AB molecules that passed but were not drawn.  Each model's pupil, γ and σ are
+  held, the stack geometry (sweep foci, plane, h) is learnt again on the same 600 drawn molecules, and then x,
+  y, photons and background are free.
+- *in situ held-out*: the movie's 223 *held out* molecules, drawn like the 1777 used (each z bin's share).
+  Apart from them, its 4105 *not drawn*: the bins' surplus, which over-represent the heights where molecules
+  are plentiful.  x, y, z, photons and background
+  are free from five heights, and the best start is kept.  An in situ model uses its own focus.  The stack
+  model enters as `insitu_all_n1345_ab_n1345`: every aberration held, the focus and σ learnt (420 nm,
+  39.5 nm).  The stack held with a tilt (`insitu_all_n1345_tilt_s315_ab_n1345`) scores −0.22 / +1.52.
+
+| model | Z5 | Z6 | Z7 | Z8 | Z11 | Z12 | Z16 | Z22 | Z37 | γ | σ (nm) | focus (nm) | h (nm) | Δ stack held-out | Δ in situ held out / not drawn |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| stack `ab_n1345` | −4.0 | 56.6 | −3.6 | 4.6 | 24.2 | 0.2 | 1.7 | 7.4 | −4.1 | 0.122 (learnt) | 31.5 | per sweep | 75 ± 4 (68 refit) | 0 | 0 / 0 (focus 420, σ 39.5) |
+| in situ, edge, n 1.345 | −2.2 | 71.9 | −3.5 | 41.3 | 55.1 | 17.4 | 30.6 | 34.4 | 17.5 | 0.122 (held) | 38.8 | 682 | (151 refit) | +4.51 | −1.75 / +0.36 |
+| in situ, edge, order 6, n 1.345 | −6.0 | 61.3 | 0.7 | 24.7 | 29.5 | 6.2 | 14.4 | 10.0 | −4.1 (held) | 0.122 (held) | 36.1 | 537 | (200 refit, the bound) | +2.32 | −1.61 / +1.09 |
+| in situ free, n 1.33 | −1.7 | 86.7 | −5.8 | 49.8 | 80.8 | 30.7 | 35.0 | 50.4 | 22.7 | 0.068 (held) | 36.3 | 1052 | (200 refit, the bound) | +8.43 | −2.75 / +0.50 |
+| in situ, edge + tilt, σ held | −4.7 | 57.8 | −22.9 | 9.9 | 37.7 | −0.1 | 0.5 | 12.6 | 3.3 | 0.122 (held) | 31.5 (held) | 1220 | – | – | −1.25 / +2.12 |
+| beads | −4.1 | 57.8 | −5.5 | −3.3 | 21.4 | −0.5 | −6.5 | 3.6 | – | 0.102 (learnt) | 50.8 | – | – | – | – |
+
+Things to read from the table:
+- *The stack and the beads agree*.  Astigmatism matches within 1.3 nm and spherical within 3 nm.  The x coma
+  (Z8, Z16) differs by 8 nm, and it is not the beads' sideways drift: without drift Z8 is −3.6.
+- *In situ does not agree with them.*  The free and edge-pinned runs put 15-30 nm more into astigmatism (Z6),
+  31-57 nm more into primary spherical (Z11), and 30-50 nm into x coma (Z8, Z16), secondary spherical (Z22,
+  Z37) and Z12.  These are the pupil's even and x-odd modes, the ones that depth, the index and a tilt about y
+  all produce.
+- *A tilt takes most of the excess.*  With a coverslip tilt learnt (−1.6° about y, σ held), Z6, Z8, Z16 and
+  Z12 return to the stack's within 6 nm.  Z11 keeps 13 nm extra and y coma (Z7, Z17) takes −20 nm instead.  A
+  1.6° tilt is larger than the user expects.  Held at every aberration of the stack, the movie asks for
+  −2.9°.
+- *On held-out molecules each model wins on its own data.*  On the stack set the in situ pupils lose 4.5 and
+  8.4 nats per molecule, and the refit then pushes the molecules' height to 151 and 200 nm (the bound), against
+  the stack's own 68-75 nm.  On the in situ set's own held-out molecules the in situ pupils win by
+  1.75 and 2.75 nats per molecule.  The surplus molecules (*not drawn*) go the other way by 0.36-0.50.  Which
+  heights the surplus crowds at, and so where in z the stack's pupil is the better one, is not yet checked.  On the
+  molecules they learnt from, the in situ pupils had led by ~3 nats per molecule (`fair_insitu`), so part of
+  that lead was fitting their own molecules.  The two samples still ask for different PSFs: no single pupil
+  with only the focus learnt serves both.
+
+**z linearity in the cell**, from the simulation in `zfit_vs_zgt.py`.  The truth is the stack model propagated
+into the sample (n 1.345, focus 607 nm, no tilt) at heights 0-1200 nm, with the movie's photons (4570) and
+background (98).  Each model localises the spots, and the table gives the slope of z_fit against z_gt and the
+rms about the line over 0-1000 nm:
+
+| model | slope | rms (nm) |
+|---|---|---|
+| stack held, tilt learnt (`insitu_all_n1345_tilt_s315`) | 0.99 | 6 |
+| in situ edge, n 1.345 | 1.03 | 12 |
+| in situ free, n 1.33 | 1.08 | 15 |
+| in situ edge + tilt, σ held | 1.13 | 13 |
+| the stack's spline on the glass, no depth (`coverslip_fit.py`) | 1.17 | 37, strongly bent |
+
+Every in situ model, and the stack model redrawn at depth, stays far straighter than a coverslip calibration
+used as it is.  For fitting a cell, the depth matters more than which pupil is used.
+
+**The control** (`insitu_control.py`) simulates a movie from the stack model at depth: molecules 0-1000 nm high,
+a tenth on the glass, the movie's photons and background, 160 × 160 px, 4000 frames.  It is learnt as the real
+movie was.  Every mode comes back within ~1 nm (Z6 55.4 for a truth of 56.6, Z11 23.6 for 24.2), the focus
+607 nm, σ 30.2 for 31.5.  So in situ on this geometry and these settings is sound.  The 15-60 nm differences in
+the table are in the data, not the method.
+
+**NPC ring separation against z** (`npc_rings.chain.yaml`, `rings.batch.yaml`, `rings_vs_z.py`;
+`m2_pairs_npc_rings.jsonl`).  The movie was fitted with Spline 3D under each calibration and drift-corrected
+with RCC.  The pores come from *Segment regions*' NPC preset, with a two-Gaussian Line Profile in z per pore.
+The table keeps pores whose separation error is below 10 nm, 20-120 nm apart, with at least 40 localisations:
+
+| calibration | pores | separation (nm, median) | slope against z (nm per µm) |
+|---|---|---|---|
+| stack spline as calibrated (no depth) | 177 | 62.1 | 2 |
+| stack redrawn at the focus (*auto*) | 153 | 55.0 | 24 |
+| in situ free, n 1.33 | 178 | 59.2 | 15 |
+| in situ from beads | 179 | 58.6 | 17 |
+| in situ edge, n 1.345 | 183 | 56.6 | 19 |
+| in situ edge + tilt, σ held | 160 | 59.6 | 37 |
+| stack held + tilt | 167 | 53.4 | 28 |
+
+The pores sit at two depths, near the coverslip and ~550 nm up.  The upper group reads 2-22 nm wider under
+every calibration, more than the z scale explains.  Those pores are likely tilted on the nuclear envelope, so
+this is not yet a clean test of linearity.
+
+**Ruled out**:
+- *A wrong index alone.*  At 1.345 the gap stays.  Learning n_med goes to 1.41 and recovers only 650 nats.
+- *The molecule selection.*  Soft and standard selections, significance 3.5 or 5, a wider off-centre limit and
+  the central field only (`ab_c50`, `ab_soft_c50`) move every mode by at most 3 nm.
+- *h, γ and the NA in the stack.*  With h held at 10 nm, γ 0 with the NA free (1.403-1.430), or a restart from
+  h = 10, the phase stays within ~2 nm.  Learnt h ranges from 34 to 98 nm across the variants.
+- *The method.*  The simulated control recovers the truth.
+- *The beads' drift for the coma.*  It changes Z8 by 0.3 nm.
+
+**Open hypotheses**:
+- *A sample tilt or curvature.*  The tilt explains most of the excess but needs 1.6-2.9°, and the pores' own
+  tilt on the nuclear envelope may be what the model reads as one.
+- *Focus drift over the 72 000 frames.*  A changing focus would blur the depth signal, and so the even modes.
+  It is not yet measured per time block.
+- *Refractive-index structure of the nucleus* above the buffer's, which a single n_med cannot hold.
+- *The stack's h of 75 nm*: AF647 on the glass should sit a few nm up.  Yet learnt h stays at 34-98 nm in every
+  variant, and the in situ pupils push it higher still.  The supercritical ring's brightness is how h is told,
+  and the magnitude and γ trade with it.
+- *The cross-check*: in situ with γ and the phase above order 6 held from the stack model.
+  The order-6 cross-check is `insitu_start_o6_edge_n1345_ab_n1345`.  It holds the stack model's γ and
+  every phase mode above order 6, takes the focus from the edge, uses n 1.345, and took 70 min.  It closes
+  most of the low-order gap:
+
+  | Noll | order 6, held | order 8 | stack |
+  |---|---|---|---|
+  | Z6, astigmatism | 61.3 | 71.9 | 56.6 |
+  | Z11, primary spherical | 29.5 | 55.1 | 24.2 |
+  | Z12 | 6.2 | 17.4 | 0.2 |
+  | Z8, x coma | 24.7 | 41.3 | 4.6 |
+  | Z16, x coma | 14.4 | 30.6 | 1.7 |
+
+  - Of the low orders, x coma closes the least.  Z22, though it sits within order 6, is 10.0 against the
+    stack's 7.4.
+  - The focus is 537 nm, between the order-8 run's 682 and the stack-held 420.  σ is 36.1 nm.
+  - On the held-out sets it costs +2.32 nats per molecule on the stack's, half the order-8 run's +4.51.  On the
+    movie's held out it gains −1.61, nearly the order-8 run's −1.75.  On the movie's surplus it costs +1.09,
+    against +0.36.
+  - The stack refit still pushes h to the 200 nm bound.
+  - The twin test prefers the mirrored pupil by 1467 nats, as the order-8 runs did (867-1258).
+  - So the modes above order 6 carry most of in situ's excess in the low orders: by order 8 a large part of
+    what it puts into Z11, Z6 and coma pays for the molecules it learnt from.  It does not close the gap: x
+    coma and the stack's preference remain.
+
+**The scripts** (`benchmarks/uipsf/real/m2_pairs/`; each says how it is called):
+- `m2_new.py`: every learning run, steered by environment variables (`ORDER`, `HOLD`, `START`, `NMED`,
+  `FOCUS_FIT`, `TILT`, `BLUR_NM`, `HEIGHT`, `SIG`, `SOFT`, ...).  It appends a row to `summary.jsonl`, which is
+  `m2_pairs_runs.jsonl` here.
+- `soft_select.py`: the soft selection as a patch, the prototype of 525e9cb1.
+- `fair_compare.py` and `fair_insitu.py`: models scored on one fixed set of the molecules they learnt from
+  (`m2_pairs_scores.jsonl`, `fair_*`).
+- `cross_score.py`: the held-out scores of the table (`m2_pairs_cross.jsonl`).
+- `insitu_control.py`: the simulated control.
+- `zfit_vs_zgt.py` and `coverslip_fit.py`: z linearity (`m2_pairs_scores.jsonl`, `zfit_vs_zgt`, copied from
+  their printout).
+- `npc_rings.chain.yaml`, `rings.batch.yaml` and `rings_vs_z.py`: the NPC rings (`m2_pairs_npc_rings.jsonl`).
+
+**The follow-up's scripts** (the open hypotheses above, tested from the molecules' heights alone; each script's
+docstring says how to read it; run below):
+- `heights.py`: every molecule of the movie (*used*, *held out*, *not drawn*) localised once per model, saved as
+  `heights_<model>.npz` -- height, CRLB, ½ Σ deviance, chip position, frame.  The three below read these files.
+- `tilt_from_edge.py`: the coverslip's edge per tile of the field and a plane through it.  A real tilt of 1.6° is
+  ~28 nm per µm, ~700 nm across the field; with `--stack` the molecule stack's own focal-plane slope beside it.
+- `edge_vs_time.py`: the edge per block of the 72 000 frames, with one model held: focus drift.
+- `score_by_height.py`: two models' scores on the same unseen molecules per height bin: where the stack's pupil
+  and the in situ pupils each fit better.
+- The stack again with h held at 5 nm (`HEIGHT=5`), and in situ started from it, to see whether the stack's
+  h of 75 nm is part of the gap.
+- `stack_flatness.py` (added in the follow-up): the AB stack's spots, each with its own δz free, mapped over the
+  field: how level and how flat a glass slide sits on M2.
+
+### Follow-up (November 2026)
+
+The follow-up's scripts were run on M2's data on 15 November 2026, with yesterday's models.  The results are in
+`benchmarks/uipsf/results/m2_pairs_followup.jsonl` (heights, tilt, drift, score per height, flatness), and
+`m2_pairs_cross.jsonl` and `m2_pairs_runs.jsonl` hold the h = 5 nm runs.  The stack held, focus learnt, is
+`insitu_all_n1345_ab_n1345`, with the focus learnt (not from the edge).  `heights.py` took ~6 min per model on
+the CPU.
+
+**The tilt** (`tilt_from_edge.py`, 3 × 3 and 4 × 4 tiles; `stack_flatness.py`):
+- *Most tiles have no molecules on the glass.*  Their spike fraction is 0, so they lie under the nucleus,
+  and their "edge" is the nucleus' floor at 160-650 nm, not the coverslip.  The plane through every tile
+  (0.5-1.0°, χ²/dof 40-80) measures that floor, not the glass.
+- *Through the three tiles that do have molecules on the glass* (4 × 4, spike 0.7-0.9), the edge falls by
+  23-29 nm per µm, 1.3-1.7°.  That is the size the pupil learnt, but along the chip's y, while x changes by
+  only 2-5 nm per µm.  The pupil's tilt is along x: in `optics.layers` the normal is (t_x, t_y, 1), and the
+  runs learnt t_x = −1.6° and t_y = −0.8° (edge, σ held), or t_x = −2.9° and t_y = 0.0° (the stack held).  The
+  3 × 3 tiling, with two glass tiles at spike 0.3-0.4, gives −8 to −15 nm per µm along y.  Three tiles are
+  little, and a tile's glass can be a flat patch of the cell's underside.
+- *A glass slide on M2 is level and flat* (`stack_flatness.py` on the AB sweeps, 2669 spots within 400 nm of
+  focus).  The learnt focal plane slopes +0.64 and +0.23 nm per µm (0.04°).  What it leaves per tile is a plane
+  of −0.01 / −0.26 ± 0.18 nm per µm (4 × 4) and 4-5 nm rms about it (tiles' range 19-23 nm), with χ²/dof 1.0-1.5:
+  noise.  The 10 sweeps' foci moved 31 nm (55 nm in the first sweep, 72-86 nm after).  The movie's 23-29 nm per
+  µm, and the pupil's 1.6-2.9°, are 30-70 times what this slide shows.  If the tilt is real it is the cell
+  sample's (another coverslip in another holder), not M2's stage.
+
+**The drift** (`edge_vs_time.py`, 10 and 20 blocks of the ~68 000 frames counted):
+- *Molecules on the glass appear only at the start.*  At frames 92-2215 the spike fraction is 0.32 and the edge
+  +8 nm.  After frame ~2200 the spike fraction is 0 in every block, and the "edge" is the nucleus' floor again.
+  The fitted line (+34 ± 4 and +48 ± 7 nm per 10 000 frames, the range −46 to +1499 nm with ill-determined
+  blocks) compares the glass at the start with the floor later.  It is not a drift.
+- *What the data bound*: from frame ~18 000 to the end, the floor is at 162-237 nm in the well-determined
+  blocks (errors ≤ 35 nm), within about ±20 nm of 200.  The blocks' median height stays at 300-400 nm
+  throughout.  A focus drift of more than a few tens of nm over the last 50 000 frames would show, and does not.
+  Between frame ~2200 and ~18 000, where the glass vanishes, it is not determined.
+
+**The score per height** (`score_by_height.py`; bins by the stack-held model's height; the movie's 223 *held
+out* and 4105 *not drawn*; nats per molecule, the in situ pupil less the stack's, negative where in situ fits
+better):
+
+| height (nm) | molecules | in situ edge, n 1.345 | in situ free, n 1.33 |
+|---|---|---|---|
+| 0-200 | 282 | +8.4 ± 4.7 | +3.6 ± 2.0 |
+| 200-400 | 2734 | +1.1 ± 0.7 | +1.7 ± 0.7 |
+| 400-600 | 819 | −1.1 ± 0.5 | −0.9 ± 0.5 |
+| 600-800 | 402 | −2.6 ± 1.5 | −2.7 ± 1.5 |
+| 800-1000 | 45 | −6.4 ± 1.8 | −5.8 ± 2.0 |
+
+- The stack's pupil fits better below ~400 nm, and the in situ pupils fit better above it, by more the deeper
+  the molecule.
+- The surplus crowds at 200-400 nm (2710 of the 4105), which is why it favoured the stack.  The *held out*,
+  drawn evenly in height, reach deeper, which is why they favoured in situ.
+- That is a depth-dependent difference, as the index or the nucleus would make, not a pupil error that is the
+  same at every height.
+
+**h held at 5 nm** (`ab_n1345_h5`: `HEIGHT=5`, otherwise as `ab_n1345`, 3368 molecules kept):
+- *The phase is unchanged*: 0.4 nm rms over Z5-Z45, the largest change in Z11 (24.2 → 22.9) and Z37 (−4.1 → −3.1).
+- *γ doubles to compensate* (0.122 ± 0.008 → 0.254 ± 0.004), σ 31.5 → 30.8 nm.  The z bend is a little larger
+  (rms 9.1 against 7.7 nm within 600 nm).
+- *On the stack's 553 held-out molecules the two score alike*: 229.39 against 229.43 nats per molecule.  h and
+  γ trade, and the stack cannot tell 5 nm from 75 nm.
+- *In situ started from it* (`insitu_start_edge_n1345_ab_n1345_h5`, γ 0.254 held) lands where it did from h =
+  75 nm: Z6 76.1 (71.9), Z11 56.6 (55.1), Z12 20.9 (17.4), Z8 42.3 (41.3), focus 697 nm (682), σ 39.1 nm.
+- Against the h5 stack, `cross_score.py` gives +5.20 nats per molecule on the stack's held-out molecules
+  (+4.51 from h = 75), and −1.73 / +0.85 on the movie's held out and surplus (−1.75 / +0.36).  The movie's
+  stack score is the h = 75 stack held, `insitu_all_n1345_ab_n1345`, since no h5 one was learnt.
+- The twin test again prefers the mirrored pupil (805 nats).  The stack's h is not part of the gap.
+
+**The order-6 cross-check** (above) is in these files too, as `insitu_start_o6_edge_n1345_ab_n1345`.
+
+**The hypotheses now**:
+- *Ruled out*:
+  - The stack's h as part of the gap: held at 5 nm, the stack's phase and in situ's are unchanged, and only γ
+    moves.
+  - A tilted glass on M2's stage: a slide sits level to 0.04°.
+  - A focus drift over the last ~50 000 frames, beyond ±20 nm.
+- *Supported*: a depth-dependent cause.  The in situ pupils win by more the deeper the molecule and lose near
+  the glass.  The candidates are the nucleus' refractive index above the buffer's, or a sample tilt.
+- *Undecided*:
+  - A tilt of the cell's coverslip: the glass tiles slope by the right amount, but along y, not along the
+    pupil's x, and on three tiles.
+  - A focus drift in the first ~18 000 frames, which nothing here measures.
+- *Next*:
+  - A focus per block of time in the learning, the first 18 000 frames against the rest.
+  - A tilt held at the edge's value (along y) in situ, to see what the pupil does with it.
+  - Learning the index per height range, or an index gradient.
+
+**The stage's direction** (`z_direction.py`, written after the follow-up).  The twin test prefers the
+mirrored pupil by 800-1500 nats in every M2 in situ run.  That is what a stage z running opposite to the code's
+convention would give: every path takes a larger ``ZPositionUm`` as the objective raised (beads order their planes
+by it, sweeps take z = −(stage z − focus), in situ's focus is the objective's rise above the coverslip), and beads
+and molecules on the glass see no depth, so they would learn the twin without noticing.  The script prints the
+files' z tags and their direction, the sweeps' and bead stacks' spot elongation at the smallest and largest stage
+z, and the elongation of the movie's glass molecules (below the focus, in its first ~2200 frames).  If the
+convention holds, the glass molecules are elongated the opposite way to the spots at the smallest stage z.
+
+*Run on 2026-11-16: the convention holds.*  M2's stage z runs the way the code assumes, so the bead and sweep
+models are not the twin, and the twin preference must have another cause.
+- *The tags.*  Two frame tags name a z in every bead stack and in the AB sweep: ``ZPositionUm`` and
+  ``PIZStage-Position``.  They agree to 3 nm on every plane (beads 63.407 → 66.407 µm against 63.408 → 66.409; AB
+  46.505 → 49.505 against 46.504 → 49.505), so ``ZPositionUm`` is the PI Z piezo, Micro-Manager's focus device,
+  and no second device counts the other way.  Stage z rises along the frames in 100 % of the bead stacks' steps
+  and 99 % of the sweep's.  The tags alone cannot say whether the piezo moves the objective or the sample, and
+  that is what the images settle.
+- *The elongation through the sweep*, median log₂(σx/σy) of every spot per 0.25 µm of stage z.  Beads go from
+  −0.98 (σy > σx, long along y) at 1.0 µm above the first plane, through round at 1.5 µm, to +0.87 at 1.75 µm.
+  The AB sweep goes from −1.09 at 1.25 µm through −0.24 at 1.75 µm to +0.92 at 2.25 µm.  Lower half of the
+  populated range against upper half: beads −0.44 / +0.33, AB −0.81 / +0.70.  The script's first version took
+  the 10 % extremes of stage z.  There the beads are so defocused that the elliptical Gaussian falls back
+  towards round (−0.11 / +0.01), and the AB sweep has no spot at all at the low end, so its verdict read a median
+  of nothing as "−".  The script now prints the curve and judges by it.
+- *The movie's glass molecules.*  The bright spots of frames 0-2200 are 30.7 % long along x (log₂(σx/σy) >
+  +0.4) and 37.6 % long along y.  For frames 30 000-32 200 it is 3.5 % and 59.9 %.  The excess of the early frames is
+  on one side only: +27.2 % along x, against −22.3 % along y, which is the dilution by the extra spots.  It holds
+  for every window tried: +26.7 % (early 2200, late from 50 000), +22.9 % and +23.1 % (early 1500, late from
+  30 000 and 50 000), +14.9 % (early 500).  By eye, in frames 2-11 the spots that stay in place, the glass, are
+  round to slightly long along x (0 to +0.5).  The diffuse spots of the nucleus are long along y.
+- *Verdict*, both stacks: spots at the lower stage z are long along y, the glass molecules along x, the
+  opposite way, as the convention says.  The movie alone adds one thing.  The nucleus' molecules (−0.56 median
+  late) and the glass below them (+) are elongated opposite ways, so they lie on opposite sides of the focus,
+  which must sit between the glass and most of the nucleus.  Read with the stacks, the glass is below the focus
+  and the nucleus above it, as it must be.  With an inverted stage z it would be the other way round, the glass
+  above the focus and the nucleus below it, which the sample's geometry rules out.
+
+*The stacks learnt with stage z turned round* (`m2_new.py` with ``FLIP_Z``, which reads every ``ZPositionUm`` as
+−z; `flip_same.py`).  A pupil learnt from data on the glass is not quite free to become its twin.  The twin is
+exact only for a real, centrosymmetric pupil amplitude and a z that enters only as the stage's defocus.  A free
+pupil phase absorbs most of what departs from that.  It absorbs the height term e^{i k_z,med h}, a fixed phase
+for one h, and the scalar Fresnel phase.  It cannot absorb two things.  One is the phase between s and p above
+the critical angle, which differs and is summed incoherently.  The other is the evanescent weighting
+e^{−2κh} of a spread of heights.  Beyond those, an order-8 basis cannot follow the kink at the critical radius,
+so the twin of the learnt pupil may lie outside it.  Both stacks were learnt both ways on the same emitters:
+- *Beads*, ``REJECT_K=1000`` (all 19 found, kept both ways): ½ deviance 491 346 as read, 518 590 flipped.  As
+  read wins by **27 244 nats**.  With rejection on, the flipped run kept 15 beads and the other 16, and its lower
+  total (399 581 against 410 584) is that bead.
+- *AB sweep* (`flip_same.py`: the 4000 molecules found once, z negated for the second learning, one round,
+  rejection off): 869 480 as read, 889 806 and 893 469 flipped in two runs.  As read wins by **20 326 and
+  23 989 nats** (5-6 nats a molecule).  The as-read learning came back the same to the last digit, while the
+  flipped one, from the same start, stopped in a different place.
+  Rejection on gave the reverse at first.  The flipped model lost more molecules: 3253 against 3469 with
+  `m2_new.py`'s three rounds, and 3669 against 3954 with k = 1000, through the 2 px offset limit.  Its total over
+  fewer molecules came out 32-55 k lower, but per molecule it was worse each time (202.9 against 202.3, 219.1
+  against 217.3 nats).
+- *The flipped pupils are not twins in the radially symmetric modes.*  Astigmatism changes sign (beads Z6
+  +57.8 → −57.4 nm, AB +56.7 → −55.5), and the coma stays, as a twin's would.  Spherical does not follow: beads Z11
+  +21.4 → −2.1, Z22 +3.6 → +13.5, Z37 −5.5 → +13.3; AB Z11 +24.5 → −12.5 and −15.5, Z22 +7.8 → +1.0 and −2.2, Z37 −3.8 → +7.9 and +6.1.  Those are the
+  modes the interface's terms live in.  The AB's learnt height moves too (74.5 → 49.5 and 49.2 nm).
+- *The beads simulated with the direction known* (`flip_sim.py`).  Each learnt bead model drew the 19 beads
+  again: the same slices, photons, background, drift and bleaching, with the camera's excess and read noise.
+  Each draw was learnt in both layouts, two noise draws per model.  The flipped layout is the as-read one in
+  reverse.  The reading's flip lands one slice further on, which each bead's learnt z takes up.
+
+  | drawn from | learnt as read | learnt flipped | flipped − as read |
+  | --- | --- | --- | --- |
+  | as-read model | 422 109, 421 983 | 437 903, 437 765 | **+15 794, +15 782** |
+  | flipped model | 437 196, 436 268 | 422 595, 422 022 | **−14 601, −14 246** |
+  | the real beads | 491 346 | 518 590 | **+27 244** |
+
+  The fit picks whichever direction drew the data, by 14-16 k nats either way.  It has no lean towards the
+  as-read order: the gap barely changes with the noise draw (±0.2 k) and is almost the same size from either
+  side.  The wrong direction is learnt into nearly the same pupil as on the real data.  From the as-read
+  truth, the flipped learning finds Z11 −2.4 and Z22 +12.6 nm, γ 0.13; the real flipped learning found −1.7,
+  +13.8 and 0.14.  So the model can tell the direction within its own basis, and the real gap points as the
+  data were read.
+
+  The real fits sit about 69 k (as read) and 81 k (flipped) nats above their matched draws.  That misfit adds
+  another 12 k to the as-read side's lead, but the simulation cannot say where it comes from.  A model drawn
+  in the order-8 basis cannot show what lies outside it.  A higher order is what would test the basis.
+
+Both stacks agree with the images: the stage z runs as the code assumes.
+
+**What the twin test's preference is** (`twin_check.py`, written after the stage's direction).  The test
+starts from the twin with the focus kept and then learns everything again -- the pupil, σ, the focus and every
+height, with no bound at the coverslip -- so "prefer twin" can be a deeper optimum any restart would find, the twin
+absorbing a wrong depth model with heights below the glass, or a better twin.  The script refits each saved in situ
+model four ways on the used molecules (from the learnt pupil and from its twin, the focus free and held), reports
+each fit's optimum, low orders, focus, heights below 0 and edge, and scores every fit on the unseen molecules,
+saved for `score_by_height.py`.  On a simulated movie with the true pupil the twin start loses by 130 nats and its
+heights' edge sits 143 nm above the glass.
+
+*It is not the runs' own test.*  Inside `calibrate_insitu`, `twin_fit` is different in three ways.  It compares
+on the units the last round chose and rejection kept: 1558 of the first model's 1777, with an optimum of
+411 190.  It localises the twin from each unit's widths (`width_starts`).  And it keeps the round model's
+Gaussian prior on the focus from the edge.  The saved model keeps none of this.  The bead table lists units by
+position alone, and positions repeat (1134 distinct among 1777).  The `start_edge` models hold their focus
+fixed instead of keeping the prior.  So the refits below are the same test on the movie's 1777 *used* units,
+from fixed heights.  The run's own optimum cannot be set beside A, and "had the run converged" stays open.
+For the two `start_edge` models the focus is held, so C and D would repeat B and A and were not run.  Results
+are in `m2_pairs_followup.jsonl`, ``kind`` ``twin_check`` and ``score_by_height``.
+
+| model (the run's twin verdict) | fit | optimum | focus | below 0 | edge (nm) | Z6 | Z11 | Z22 | unseen, per molecule |
+|---|---|---|---|---|---|---|---|---|---|
+| `insitu_start_edge_n1345_ab_n1345` (prefer twin, 867) | A | 520 417 | 682 | 1.1 % | +22 | +74.7 | +54.6 | +33.6 | 288.779 |
+| | B | 521 519 | 682 | 28.4 % | −113 | −56.5 | +13.2 | +10.5 | 288.822 |
+| `insitu_start_o6_edge_n1345_ab_n1345` (prefer twin, 1467) | A | 520 044 | 537 | 2.5 % | +348 | +61.4 | +31.7 | +12.5 | 290.442 |
+| | B | 520 583 | 537 | 41.4 % | −191 | −53.7 | +9.9 | +8.7 | 288.980 |
+| `insitu_ab` (prefer twin, 1258) | A | 520 541 | 1062 | 1.1 % | +614 | +83.6 | +82.2 | +52.7 | 289.073 |
+| | B | 517 692 | 1029 | 0.4 % | +66 | −63.6 | +18.0 | +6.6 | 289.576 |
+| | D | 520 544 | 1052 held | 1.1 % | +175 | +83.4 | +81.8 | +52.5 | 289.008 |
+| | C | 517 702 | 1052 held | 0.3 % | +78 | −64.1 | +18.8 | +6.9 | 290.006 |
+
+- *B − A* is **+1102** and **+539 nats** for the two n = 1.345 models: on these units the twin loses.  For
+  `insitu_ab` (n 1.33, the focus free) it is **−2849**, and C − D is **−2841**: holding the focus takes nothing
+  from the twin's lead.
+- *Below the glass.*  The n = 1.345 twins put 28 % and 41 % of their heights below 0, with the edge 113 and
+  191 nm under the glass.  Even with that freedom they lose.  `insitu_ab`'s twin keeps its heights physical
+  (edge +66 nm).  It is its *learnt* geometry that is not: the heights' lower edge is 614 nm above the glass
+  (175 nm with the focus held), and the 5th percentile is 245 nm.
+- *Unseen molecules* (223 held out, 4105 not drawn).  B − A is +0.04 nats per molecule for the first model, a
+  tie.  It is −1.46 for the order-6 model, which wins on the units it did not learn from.  It is +0.50 for
+  `insitu_ab` (C − D +1.00): its 2.8 k win does not carry over.
+- *Per height* (`score_by_height.py`, B against A, by A's height, unseen molecules).  The twin wins deep in
+  every model: −4.1 ± 0.6, −4.9 ± 0.8 and −3.7 ± 0.6 nats per molecule at 800-1000 nm (the first two) and
+  1000-1200 nm (`insitu_ab`).  Where most molecules lie it is close: −0.8 ± 0.2 at 200-400 nm for the first,
+  −1.6 and −1.1 at 200-600 nm for the order-6 model, −1.2 ± 0.1 at 400-600 nm for `insitu_ab`.  Near the glass
+  it does not win: at 0-200 nm it is +1.6 ± 4.8 and +7.2 ± 4.5 (`insitu_ab` has 3 molecules there).  At
+  600-800 nm the bin is noisy: −0.6 ± 0.4, +0.9 ± 1.6, and +3.4 ± 3.3 (+4.8 held), the last driven by a few
+  outliers.  Holding the focus changes no bin by more than its error.
+- *B is not a twin of A.*  Astigmatism changes sign (Z6 +74.7 → −56.5, +61.4 → −53.7, +83.6 → −63.6), but the
+  radially symmetric modes do not follow.  Z11 goes +54.6 → +13.2, +31.7 → +9.9 and +82.2 → +18.0, where a twin
+  would be −54.6, −31.7 and −82.2, and Z22 drops to 7-11 nm in all three.  Coma stays, but smaller in the first
+  two (Z8 48.9 → 25.4, 25.4 → 17.8).  Every B lands in the same place: Z6 −54 to −64, Z11 +10 to +18, σ 40-42 nm.
+  That is a pupil of its own, with small spherical aberration and the opposite astigmatism, not the mirror of
+  each run.
+
+*Verdict.*  None of the three explanations fits cleanly, and the runs' "prefer twin" does not survive this
+refit.  With the run's index of 1.345, the twin does not win on the units it learnt from.  It comes close only
+by moving a third of the molecules below the glass, so it is the twin cheating on depth, made to look like a
+preference by the run's own procedure (its kept units, the width starts, the focus prior).  With n 1.33
+(`insitu_ab`) the twin wins on the learnt units with physical heights.  But it loses on unseen molecules, and
+the model it beats has its heights 600 nm off the glass: the learnt geometry is what is wrong.  In every model
+the twin's advantage on unseen molecules lies deep, above 800 nm, as the in situ pupils' own advantage over the
+stack's does (the follow-up's score per height).  The twin is one more pupil that absorbs depth, not a better
+pupil.  The low orders all runs learn (Z6 > 0, Z11 > 0) stand.
+
+*The test needs the coverslip bound.*  A twin that may put molecules below the glass is not the same model as
+the one it is compared with, which the rounds keep above it (`below_coverslip`, the edge's prior).  Proposed for
+`twin_fit`, not made here (a library change, with tests):
+1. Give the twin's heights the rounds' bound: no height below the edge by more than `below_coverslip_sd`
+   standard deviations, the edge taken from the learnt run's.  Or, simpler, a lower bound at
+   0 − `edge_max_sd_nm` on ``emitter.xyz``'s z in the twin's specs.
+2. Keep the learnt run's focus prior in the twin's model, rather than whatever the saved model holds.
+3. Record the units and starts the test used with the calibration, so that a saved model can be tested again.
+
+The 867-1467 nats the runs report would then be measured between two models with the same geometry.
+
 ## 4Pi from beads (October 2026; `docs/4pi.md` D7 and §8)
 
 ```
@@ -2427,9 +2938,18 @@ src/uipsf/
 │                          swapped(model, shared): the arms' labels exchanged, the same images
 ├── model/fourpi_start.py  rough_start(batch, model): envelope from the summed channels, channel offsets and the
 │                          mirror steps' direction from each bead's light per step
-└── workflows/fourpi.py    learn_fourpi(model, batch) -> FourPiFit; sample_iab, fringe_slope, calibration(fit) ->
-                           smappy's FourPiCalibration with phase_per_nm measured from the model
-src/smappy/calibrate/fourpi_beads.py   find_beads(paths, conversion, offset) -> FourPiBeads; learn; save
+├── workflows/fourpi.py    learn_fourpi(model, batch) -> FourPiFit; sample_iab, fringe_slope, calibration(fit) ->
+│                          smappy's FourPiCalibration with phase_per_nm measured from the model
+└── workflows/fourpi_insitu.py  learn_insitu(bead_model, bead_shared, batch, start, period_nm) -> FourPiInSitu:
+                           single molecules in single frames (molecule_model, molecule_batch), localised from
+                           three z starts a fringe apart, poor fits out, shared and molecules learnt together;
+                           InSituSettings.free: only the named shared parameters learnt (§34);
+                           calibration(fit), the beads' export (docs/4pi.md §27)
+src/smappy/calibrate/fourpi_beads.py   find_beads(paths, conversion, offset) -> FourPiBeads; learn; save (with the
+                           model's recipe and values); build_model, model_from_calibration
+src/smappy/calibrate/fourpi_insitu.py  choose(locs, z_range, settings), cut(source, layout, locs, ...): molecules
+                           from a Spline 4Pi fit (alone over boxes and frames, `alone`), cut per channel as the
+                           fitter cuts them; learnt(settings, shared): *learn*'s free set
 benchmarks/uipsf/real/zenodo_4pi_beads.py   v1's 18 beads learnt and fitted back with both models
 ```
 
@@ -2471,16 +2991,44 @@ The study and the choices: `docs/uipsf/field-dependence.md`.  What is built:
   of 50 µm, each mode a polynomial of its own, ``field.phase`` [14].  `ForwardModel.channel_params` hands
   each channel's PSF ``pupil.phase`` as [E, n], one pupil per emitter; the pupil and emitter
   linearisations read it the same way, so the solver's field columns come from `pupil_linearisation`
-  (`test_field.py` checks them against the Jacobian).  Bead learning only: in situ sets it off.
+  (`test_field.py` checks them against the Jacobian).  Beads and molecules on the coverslip in z sweeps
+  (`molecule_stack_model(field_dependence=)`, which adds the focal surface's curvature,
+  `CoverslipStackGeometry(curvature=)`, model file version unchanged: an optional geometry entry), in one
+  channel or two: with two, every channel has its own polynomial of the main channel's chip position
+  (`bead_model`); §13 of the study.
+- **Two channels in SMAPpy**: `pupil.dual_calibration` gives each channel node splines over its own chip
+  (`pupil.field_extent(…, channel)`, a secondary node drawn where `pupil.main_position` puts it), normalised by
+  the pair's joint factor; the dual file keeps them per channel (``/main/field``, ``/secondary/field``);
+  `dual.mirrored_spline` mirrors every node; `depth.dual_depth_calibration` redraws them.  The fitter,
+  `fit_cspline_field_global` (`run_global` with a per-fit setup): nodes and weights per fit and channel into
+  every channel's nodes one after another; `GlobalSplinePSF.fit(…, chip_xy=(n, C, 2))`, which
+  `MultiChannelEngine.flush` fills from each channel's ROI centre on the chip.  `SplitEngine` passes each
+  channel's chip position too (`LocalizationEngine.on_chip`).
+- **In situ** (`insitu_model(field_centre_px=)`, set by `run_insitu` with *field dependence*): the field
+  polynomial, no focal surface (each height is free and takes it up); `twin` mirrors the field's astigmatism
+  terms as it mirrors the pupil's; the selection draws each z bin evenly over 4 × 4 regions of the field
+  (`insitu.spread_draw`, `InSituSettings.field_tiles`, redrawn at the run's start); the coverslip's edge per
+  region of 3 × 3 (`insitu_rounds.edge_over_field`) reports how far the focus moves over the field;
+  `insitu_spline(extent=)` draws node splines through `sample_heights(field_xy=)` and `pupil.node_splines`.
+- **Builders keep only the modes a pupil learns** (`calibrate.field_for`): coma needs order 3; a field of
+  less than `diagnostics.field.MIN_SPAN_UM` (20 µm) is not judged by the report and gets no node splines
+  (`pupil.field_extent`).
 - **The report**, `diagnostics.field_report`: per mode the largest change across the used beads with its
   CRLB, and a Wald test of the 14 coefficients against zero, ½ c·C⁻¹·c in nats against ½ χ²(10⁻⁶): no
   refit.  The PSF calibration window's summary prints it when *field dependence* is ticked.
+- **The maps**, `diagnostics.field_maps` (November 2026): every phase mode and the pupil's total RMS wavefront
+  on a grid over the used emitters' span, never beyond it; a sine and cosine pair of |m| = 1 or 2 as one
+  aberration of size √(c² + s²) and angle atan2(s, c)/m (`map_items`, `pair_vector`), drawn by
+  `figures.draw_field_maps` as bars (astigmatism) and arrows (coma) over the size.  The window's *Aberration map*
+  page, from the fit or from a model file alike (its bead table keeps the places).
 - **The model file**, version 4 for a field (the channel's ``field`` entry); `sample_psf(…, field_xy=)`
   draws the PSF at a chip position, the field's centre by default.
 - **SMAPpy's splines**: `calibrate.pupil.field_splines` samples the model on the smallest grid of
   `field_splines.GRIDS` over the used beads' span whose bilinear blend stays within 0.5 % of the PSF's peak
   (`field_splines.grid_size`), every node normalised by the centre's scale; one node means no field
-  splines.  The calibration file keeps them in an optional ``/field`` group; ``coeff`` is the centre's.
+  splines.  Grids beyond 9 × 9 (to 13 × 13) keep only each node's middle, within the memory 9 × 9 took
+  (`field_splines.node_cells`, field-dependence §12).  The calibration file keeps them in an optional
+  ``/field`` group, as float16; ``coeff`` is the centre's.
   `depth.depth_spline` redraws every node at a focus in the sample.
 - **The fitter**, `fit_cspline_field` (`csrc/models.hpp`, `CSplineField`): per ROI its four nodes and
   bilinear weights, the coefficients blended before the tricubic evaluation; `SplinePSF.fit(…, chip_xy=)`
@@ -2503,6 +3051,70 @@ per bead of 40 × 27² (15.5 kB per value; chunks of 8: 4.3 GB, 108 s; of 29: 13
 about 11 kB per value.  Available memory is psutil's where installed, else ``MemAvailable`` on Linux,
 ``GlobalMemoryStatusEx`` on Windows and the reclaimable pages of ``vm_stat`` on macOS, asked at most every
 5 s; unknown, the chunk stays as before.  The sums do not depend on the chunk (`test_memory.py`).
+
+## Chunks sized by a measured emitter (November 2026; `uipsf/memory.py`, `solve/problem.py`)
+
+The rule above was off by a factor of four for another model: M6's default bead model (100 slices of 27²,
+a pupil grid of 160² per slice) holds 30 to 57 kB per value on Apple's GPU, the more the more tangents, so
+19 beads went into chunks of 6, filled 32 GB and swapped.  What an emitter costs depends on the pupil grid,
+the slices and the device, so `Problem` now measures it, where the rough bound (`HOST_BYTES_ROUGH`, 100 kB
+per value) says all the emitters might not fit at once: one emitter's normal equations at the tangents a
+chunk of one takes, its peak read from the system (`memory.measure`: CUDA's allocator; on Apple's GPU what
+Metal's driver holds after the work, its cache emptied before; on the CPU the footprint's interval maximum
+on macOS or ``VmHWM`` after ``clear_refs`` on Linux, the allocator's free pages released first -- without
+that a second measurement read 0; a Mac whose allocator does not hand them back, macOS 27.2, is not measured
+on the CPU and falls back to the rule, `memory._MacMeter.hands_back`).  A chunk of n is taken to hold `MEASURED_MARGIN` (1.25) × n × that, and
+takes `HOST_SHARE` (0.8) of the available memory, counting what MPS' allocator holds unused.  Measured,
+one emitter cached per model, region shape, device and tangents (one normal equations of one bead, ~0.5 s):
+
+| | per emitter, one alone | chunk held, per emitter |
+|---|---|---|
+| M6, MPS, 4 tangents | 2.2 GB | chunks of 2: 2.1 GB; of 4: 1.6 GB |
+| M6, MPS, chunk of 4 at 14 tangents, a whole run | 2.1 GB at 16 | 8.6 GB a chunk; the run's peak 12.3 GB, 12.2 expected |
+| 6 beads of 21 × 15², P 48, CPU | 75 MB | 1.06 to 1.21 × |
+| 6 beads of 31 × 15², P 64, CPU | 214 MB | 0.94 to 0.97 × |
+
+Smaller chunks cost little speed (M6: 0.40 s a bead in chunks of 1, 0.29 in chunks of 4); more than 4 tangents
+gained nothing there and doubled the memory at 16.  Windows' CPU, where nothing was measured, kept the rule
+(until 13 November, below).
+`memory_plan` is the same figure before a run, measured even where the beads fit: the PSF calibration window
+shows it after *Detect beads* (`smappy.calibrate.pupil.estimate_memory`).  A solver's ``cancel`` is the
+`Problem`'s while it runs (`solve.stop.stoppable`) and is checked before every chunk, so *Stop* ends a fit
+within a chunk: M6's whole matrix took minutes before, and the check between iterations let a stopped run go on.
+
+On Apple's GPU the measurement is what Metal's driver holds after the work less what was *in use* before it, not
+less what the driver held: emptying the cache keeps a heap that still holds a live tensor, and the work fits partly
+into its free space.  After the window's estimates an M6 bead measured 1.0 GB that way instead of 2.1, 11 beads
+went at once, and a calibration through the window peaked at 35.6 GB and took 442 s; measured so, 9.2 GB and 44 s.
+After every job the PSF calibration window hands back what torch's allocators kept (`device.release_memory`:
+Metal's or CUDA's cache, the CPU allocator's free pages): 3-4 GB stayed counted as the program's after a run.
+
+**CUDA and Windows measured too (13 November 2026).**  The report: uiPSF in SMAPpy "consumes too much memory" on
+the lab's Windows PC.  There the chunk came from rules -- 6 kB per pixel value on CUDA, 16 kB on Windows' CPU --
+while one bead costs, per value, 5-26 kB at NA 1.43 (M2, 64 pupil samples) and 39-164 kB at NA 1.50 (128
+samples), on the CPU and Apple's GPU alike: up to 25 times the CUDA rule, and a full card on Windows spills into
+system memory.  Now a CUDA chunk is capped by one emitter measured with the card's allocator, as on the hosts,
+against half of what the card has free (other programs' use counted).  On decodebox's 4090 with 8.5 GB of 25
+free (a DECODE training beside it), 24 NA 1.50 beads: the rule alone one chunk of 24, measured chunks of 3,
+predicted 4.2 GB, held 2.0.  Where no peak can be reset -- Windows, a Linux container forbidding clear_refs -- a
+thread samples the process's use every millisecond while the bead is measured (`memory._SamplingMeter`); the rule
+left for a system with neither is NA 1.50's 40 kB.  `benchmarks/uipsf/memory_check.py` prints all of it on the
+machine at hand.
+
+**A bead that does not fit at its tangents, and the spill seen (13 November 2026).**  The customer's 8 GB RTX 3070
+Ti (Windows, SMAPpy 0.6.6), logged with nvidia-smi every 0.5 s: 10 beads of 61 × 27² held the card at 7.7 GB
+while the process grew from 2 to 36.5 GB of system memory (WDDM's fallback), the GPU "100 %" busy at 1-2 % of its
+bandwidth and ~100 of 310 W; learning took 2.5 min against the 39 s estimate, 4 beads 25 s.  Three things now:
+
+- One bead measured ~7 GB at 16 tangents where half the card was 3.7 GB, so even a chunk of one spilled.  When one
+  emitter does not fit, `Problem` halves the tangents and measures again until it does, or until one tangent.
+- The run takes the tangents the chunk was sized by; before, it took the budget's (1 here) while the window's
+  plan had measured at 16.  `memory_plan` measures at `Problem.tangents`, the run's.
+- The plan's free memory is the card's on CUDA (`MemoryPlan.on_card`): it said "89.1 GB of the 88 GB free",
+  the system's.  The window says when even one bead is more than the card has.
+
+After a run the window says when torch's allocator held more than the card has (`memory.cuda_spill`), the one
+sign of the driver's fallback a program can read.
 
 ## Phase masks in the pupil (November 2026; `model/mask.py`, S1 of `docs/uipsf/scanned-psfs.md`)
 
@@ -2533,3 +3145,125 @@ the tetrapod, the saddle point).
   design fits.
 - **Not yet**: the settings form (SMAPpy's `PSFModelSettings` has no mask section), the design's own weights,
   user masks as images, the freed parameters' report (value, CRLB, nats gained).
+
+## Molecules on the coverslip in a z stack (November 2026; `model.CoverslipStackGeometry`, `workflows/molecule_stack.py`)
+
+Single molecules stuck to the glass, imaged through repeated z sweeps: each detection its own emitter at a known
+defocus, a focus per sweep, the focal plane's slope, and one height above the glass for all of them, the
+sample's, learnt: it enters through the supercritical light's decay alone (`VectorPSF.saf_only_depth`), and the
+pupil saved is the objective's, its phase referenced at that height (``phase_reference_nm``), so that an emitter
+drawn at any height has the whole physics of its own z (no ``pupil.ring_h``).  Learnt as
+beads are (`learn_beads`), in rounds with a z check after each -- each molecule localised again with its z free,
+the bend and the scatter against the CRLB, the molecules off the plane dropped.  smappy's side, the detection
+matched to each frame's defocus and the selection, is `smappy.calibrate.molecule_stack` (`molecule_dual` for a
+split chip).  The design, the reuse of in situ and the comparison with the prototype on M5's AF647:
+`molecule-stacks.md`.
+
+## In situ on a split chip (November 2026; `smappy/calibrate/insitu_dual.py`, `docs/insitu-fitting-plan.md` phase 3)
+
+Spline 3D 2C learns its two-channel model from the movie it fits.  No new workflow: the single-channel rounds
+(`insitu_rounds.calibrate_insitu`, `learn_insitu`, the twin test) run on a model of two `Channel`s, since they
+talk to the model and to `rois.batch(ids)` only.  What it took:
+
+- `workflows.calibrate.insitu_model` builds several channels: one `Optics`, one `Held` per channel (each its
+  own pupil from a two-channel bead model), the secondaries' transforms and `Channel` options.
+- `Channel(fit_dz=False)` holds the defocus offset at the bead model's (*learn* = focus and blur), and
+  `Channel(share_per_emitter=True)` gives each emitter its own share of the light, ``emitter.ch1.share``: two
+  dyes on a ratiometric split send different shares, and one share for all is wrong for both
+  (`ForwardModel._photons` broadcasts it; `rough_start` and `localise_from_starts` carry each emitter's start
+  as ``share_each`` [E, C]; drawn without emitters, `sample_psf` uses the shared share or an even split).
+- The placeholders the rounds build their specs from (`_blank`, `_placeholder`) have a background per channel.
+- `movie.simulate_movie` draws a model of several channels: each molecule in every channel where its transform
+  puts it, ``ch1.dz`` added, its photons split by the model's share or by its dye's (``dyes``), the molecules in
+  ``region`` (the main half).
+
+smappy's side: each half detected on its own with in situ's steps, units of the same frames paired within 2 px of
+where the map puts them, a lone unit's partner cut where the map puts it with that half's molecules masked; the
+selection is the main half's Gaussian (`DualInSituROIs`, `dual_movie_rois`).  On a simulated biplane movie (150
+molecules, 64 × 128 px, ``ch1.dz`` = −300 nm, share 0.45), a start with half the astigmatism in both channels
+and pupils of 16 samples: the aberrations learnt came back to 0.665 / 0.568 rad (truth 0.70 / 0.60), the coma
+and spherical within 0.02, ``ch1.dz`` −297 nm, the share 0.458, the focus 667 nm (700), and the molecules held
+out gained 17 nats each over the start with the focus learnt; 100 s on a CPU.  With two dyes (shares 0.2, 0.8)
+and a share per emitter, the shares came out 0.24 / 0.75 and the rest as well.  Spline 3D 2C fitting with what
+it learnt scattered 26 nm in z about the truth (MAD) where the start at the focus on auto scattered 33 nm
+(`tests/uipsf_tests/test_insitu_dual.py`, `long`).  Not done: a field-dependent model (learnt and drawn without
+its field), real data (Zenodo `2ch_smlm_nup96_WGA`, M2's two-colour movies).
+
+## The excitation beam (November 2026; `model/excitation.py`, S2 of `docs/uipsf/scanned-psfs.md`)
+
+The focal field of a laser beam focused by the objective, E(r) = Σ_k a(k)·[e_x h_x(k) + e_y h_y(k)]·exp(2πi k·r) Δk²,
+the beam travelling towards +z.  By reciprocity h_x, h_y are detection's x- and y-analyser dipole fields read the
+other way (their rows are E_x, E_y, E_z): with detection's apodisation and Fresnel factors this is exact up to the
+constant n_imm/n_med, which the normalisation takes up (module docstring).
+
+- **The pupil** a(k): the objective's `ZernikePupil` or `MinimalPupil` (magnitude rescaled to keep a flat beam's
+  power), a phase mask (`model.mask`, not rescaled: what its steps scatter is lost), and the input beam, a
+  Gaussian of 1/e field radius ``fill`` in aperture radii at ``centre``, normalised to unit total power so that
+  overfilling loses light (`BeamSpec`; ``fill=None`` flat).
+- **The polarisation** (ψ, χ), J = R(ψ)(cos χ, i sin χ), or a radial or azimuthal map.  ``beam.angle``,
+  ``beam.ellipticity``, ``beam.fill``, ``beam.centre`` are held unless named in ``BeamSpec.free``.
+- **Normalisation:** I = |E|² / (Δk² Σ_aperture |h_x|²), so a flat x-polarised beam integrates to one over the
+  focal plane, a Gaussian to the share of its power the aperture passes, and a donut keeps the power of the
+  Gaussian it is made from (crest 0.285 of the Gaussian's peak for SimuFLUX's fill, NA 1.4).
+- **What an emitter absorbs** (`intensity`): |E|² for a rotating dye, |μ·E|² for a fixed dipole (``dipole``),
+  Σ_d w_d |E_d|² for a bead (``weights``).  z enters through the immersion's k_z (the objective moved), a depth
+  through the sample's.
+- **Against Leutenegger's library** (`tests/uipsf_tests/test_excitation.py`, fixtures from
+  `scripts/uipsf/make_oracles_focus.py` through SimuFLUX): weighted as the library weights its pupil, the fields
+  agree to 0.3 % of the peak at 128 pupil samples and 0.05 % at 256 (Gaussian, circular, vortex, shifted vortex;
+  the top-hat's sharp step 1 %, 2 µm into water 4 %), once two differences of the library are allowed for:
+  - its E_z is n_m too small (t_p sin θ_imm / n_s where the p wave's is t_p sin θ_s): |E_z|² 2.3× low in oil, in
+    MINFLUXexcitation's MATLAB and SimuFLUX's Python alike;
+  - its pupil x is uipsf's −u (it transforms with exp(−i k·r)): a mask shifted by +s there is at −s here.
+- **Apodisation, a departure kept:** the library weights by 1/cos θ_imm and an air-lens-air transmission, uipsf by
+  the aplanatic √cos θ_imm / cos θ_med of detection, which the reciprocity argument gives.  The difference is about
+  1 % of the peak for Gaussian beams and fills a top-hat's zero to 0.12 of the peak against 0.06; the objective's
+  transmission is learnt (γ, a Zernike magnitude), so it is only the start.
+- **Not yet:** the detection and its pinhole (S5), a learnt n_med or a tilted coverslip for the beam (the
+  layered model), shared OPD Zernikes between excitation and detection.  The scan is the next section.
+
+## A beam scanned over an emitter, open detector (November 2026; `model/scanned.py`, S3 of `docs/uipsf/scanned-psfs.md`)
+
+μ(r_s) = N·I(r_e − r_s) + b: with the detector open, a scan's count is the excitation the emitter absorbs.
+
+- **A `VectorPSF` with the beam's spectrum mirrored.**  The scan is the beam point-reflected about the emitter,
+  which is the widefield image of s(−k); the pupil grid is symmetric, so that is a flip.  `ScannedBeamPSF`
+  replaces only the six dipole fields by the beam's three components (the Jones vector in them, √w_d on each)
+  and the pupil field by the beam's (`ExcitationBeam.objective · amplitude`, not rescaled), and keeps the rest:
+  the matrix DFT, z, the forward model, `fit_beads`, the solver's pupil tangents (checked against autograd) and
+  the CRLBs.  The scan step is the optics' pixel size; point samples, no upsampling.
+- **The sample** (`sample_weights`): Σ_d w_d |E_d|² with w = 1 for a rotating dye, η_d for gold (the open
+  detector's collection of a dipole along d, `collection`), Σ η + 2η_d for a fluorescent bead's fixed random
+  dyes (the average over the sphere, checked by quadrature).  w_z = 0.65 for gold and 0.85 for a bead at NA 1.4
+  in oil.
+- **The polarisation** is read from the parameters on every call, held or free, so a held ellipticity given the
+  other handedness is honoured; ``beam.*`` parameters are differentiated through the whole model.
+- **A bead** is convolved with the sphere in a stack (as widefield's) and with its projection in one plane, the
+  scan computed with a margin of the radius and cropped: an FFT's wrap had put 6 % of the peak on the edges.
+- **Not yet:** reading real scans (Abberior `.msr` images), the scanner's geometry (scale, rotation, the
+  bidirectional shift), dead time, a factor per scan line and one shared height for molecules (S4), an
+  incoherent floor ε, the model file's modality and the GUI.
+
+## A confocal raster scan (November 2026; `model/confocal.py`, C1 of `docs/uipsf/scanned-psfs.md` §9)
+
+μ(r_s) = N·I_exc(r_e − r_s)·D(r_s − r_e) + b: the open-detector scan times D, the share of the collected photons
+through the pinhole.
+
+- **D** is the widefield `VectorPSF` at λ_em (not mirrored: an image is drawn where the emitter is), of an emitter
+  at r_e − r_ph, convolved by FFT with the disc's transform (π R² jinc per pixel area) on a scan with a margin of
+  the pinhole's radius and 400 nm of the PSF's tails, then cropped.  The pinhole's diameter is typed in Airy
+  units of 1.22 λ_em/NA; its offset ``pinhole.offset`` (nm) is held unless freed.
+- **One optical path:** the detection reads the excitation's pupil with its phase scaled by λ_exc/λ_em and without
+  the mask (`_SharedPath`); the pupil coordinates are in units of the NA at both wavelengths.
+- **Checks** (`tests/uipsf_tests/test_confocal.py`): wide open (20 AU) it is the open detector's scan to 1 %; a
+  point pinhole gives I_exc·I_em; 1 AU passes 0.76 of an on-axis emitter's collected light; the disc integral
+  agrees with quadrature to 1 %; a pinhole 100 nm off moves the scan 47 nm the other way.  SimuFLUX is not used
+  as an oracle: its pinhole convolves the excitation's circular-light intensity at λ_exc with a pixel disc.
+- **Samples:** a rotating dye exactly; a fluorescent bead as the open detector's weights times the unpolarised
+  detection (each dye's absorption-emission correlation dropped); gold refused (coherent behind a pinhole).  A
+  bead's size convolves the product, per plane.
+- **The solver** differentiates it by JVPs through the whole model: `ForwardModel.linearisable` is False when a
+  PSF says ``linearisable = False``, and `Problem` then skips the pupil and emitter linearisations, which assume an
+  image linear in one pupil field.  A fit of 6 beads in one plane takes 5 s on the CPU.
+- **Not yet:** paths that differ after the dichroic, a pinhole's diameter learnt, a blur of the product (scan
+  jitter), the scan's geometry and reading real scans (C2), the report (C4).

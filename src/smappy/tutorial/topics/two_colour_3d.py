@@ -78,22 +78,23 @@ def make(d) -> None:
 
     d.chapter("Dual-colour calibration")
     localize = show_tab(d, "Localize")
-    _, panel = open_section(d, localize, "PSF calibration")
+    section, panel = open_section(d, localize, "PSF calibration")
     d.shot("The PSF calibration section of the Localize tab opens the "
            "calibration window.",
            spot=[panel.run_button], point=panel.run_button,
-           click=True, zoom=d.around(panel, 700))
+           click=True, zoom=d.around(section, 700))
     panel.run_button.click()
     window = control.psf_calibration_window
+    # the bead average, which this chapter narrates and which is quick; the pupil model is the default
+    window.method_box.setCurrentText("bead average")
     window.mode_box.setCurrentText("Dual colour")
     assert window.is_dual, "the calibration window is not in dual-colour mode"
     window.resize(1540, 860)
     d.place(window, 30, 20)
     window.add_paths([str(p) for p in stacks])
     form = window.detection_form
-    geometry = form.fields["registration"]      # the split: a part of its own
-    # set by hand: the simulated beads sit on a grid centred in each half,
-    # which is its own mirror image, so *detect* could not tell the two apart
+    geometry = form.fields["channels"]          # where the channels lie: as the fitters ask it
+    # set by hand: the simulated beads name no microscope whose entry would give the split
     for part, name, value in ((geometry, "layout", "up-down"),
                               (geometry, "main_channel", "upper"),
                               (form, "dz_nm", DZ_NM)):
@@ -108,8 +109,8 @@ def make(d) -> None:
            zoom=d.around(window.file_list, 760))
     layout = geometry.fields["layout"]
     main = geometry.fields["main_channel"]
-    d.shot("How the chip is split: detect finds it from the beads, or say it "
-           "here, an upper and a lower half with the main channel above. "
+    d.shot("How the chip is split comes from the microscope's entry. These beads "
+           "name none, so say it here: an upper and a lower half, the main one above. "
            "Mirrored is for a splitter that flips one half.",
            spot=[layout, main], point=layout, zoom=d.around(layout, 700))
 

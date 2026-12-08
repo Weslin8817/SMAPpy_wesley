@@ -10,7 +10,7 @@ from smappy.calibrate.pupil import (
     OpticsSettings,
     PSFModelSettings,
     RunSettings,
-    model_path,
+    carries_model,
     run_calibration,
 )
 from smappy.metadata import CameraMetadata
@@ -57,7 +57,7 @@ def test_the_microscope_has_no_default_for_its_na_or_wavelength():
 def test_a_run_learns_saves_beside_the_stacks_and_recalculates_into_the_same_files(stack_file):
     run = run_calibration([stack_file], False, OPTICS, MODEL, DETECTION, camera=CAMERA)
     assert len(run.cal.beads.rows) == 10 and run.saved.parent == stack_file.parent.parent
-    assert run.saved.exists() and model_path(run.saved).exists()
+    assert run.saved.exists() and carries_model(run.saved)
     assert run.calibration.parameters["method"] == "uipsf2_pupil"
     again = run_calibration([stack_file], False, OPTICS, MODEL, DETECTION, previous=run, decisions={0: "exclude"})
     assert again.saved == run.saved and again.cal.beads.rows[0].state == "excluded"
@@ -158,7 +158,7 @@ def test_the_bead_average_calibrates_in_the_window_as_in_the_bead_calibration(st
     wait()
     run = window.run_result
     assert run is not None, window.status_bar.currentMessage()
-    assert _titles(window) == ["Stacks", "Overview", "Model vs data", "Fit quality", "Bead diagnostics"]
+    assert _titles(window) == ["Stacks", "Overview", "Model vs data", "Fit quality", "Bead diagnostics", "CRLB"]
     assert run.saved.exists() and handed == [(str(run.saved), False)]
     assert window.bead_table.rowCount() == 10 and window.bead_table.columnCount() == 8
     assert {"quality", "views"} <= set(run.extra)                             # without a button
@@ -200,8 +200,8 @@ def test_the_pupil_model_learns_in_the_window_shows_its_figures_and_hands_the_ca
     window.run()
     wait()
     assert window.run_result is not None, window.status_bar.currentMessage()
-    assert {"Stacks", "Pupil and Zernikes", "Residual atlas", "Zernike table", "Model vs data", "Fit quality",
-            "Beads"} <= set(_titles(window))
+    assert {"Stacks", "Pupil and Zernikes", "Residual atlas", "Zernike table", "CRLB", "Model vs data",
+            "Fit quality", "Beads"} <= set(_titles(window))
     assert window.detected is not None                                        # Calibrate detected first
     _every_page_draws(window)
     assert window.bead_table.rowCount() == 10
@@ -255,14 +255,16 @@ def test_the_pupil_model_learns_in_the_window_shows_its_figures_and_hands_the_ca
     assert "± halves (nm)" in columns and np.isfinite([r[columns.index("± halves (nm)")] for r in rows]).any()
     _every_page_draws(window)
     from uipsf.export import load_model
-    assert load_model(model_path(window.run_result.saved), device="cpu").halves.n_splits == 2
+    assert load_model(window.run_result.saved, device="cpu").halves.n_splits == 2
     window.close()
 
 
-def test_the_plugin_opens_the_window_and_refuses_to_run_without_it():
+def test_the_plugin_opens_the_window_and_without_it_asks_for_the_stacks():
+    """By hand it opens the window; without one it runs from its settings (`tests/test_calibration_plugins.py`)."""
     from smappy.plugins.psf_calibration import PSFCalibration
     assert PSFCalibration.window == "psf calibration" and PSFCalibration.changes_locs is False
-    with pytest.raises(ValueError, match="run_calibration"):
+    assert PSFCalibration.form_in_window
+    with pytest.raises(ValueError, match="give the stacks"):
         PSFCalibration().run(None, PSFCalibration.Settings())
 
 
@@ -288,24 +290,32 @@ def test_several_stack_folders_dropped_together_are_each_added(tmp_path):
     window.close()
 
 
-def test_add_files_takes_the_macs_files_and_folders_or_falls_back_to_qts_dialog(tmp_path, monkeypatch):
+def test_add_takes_the_macs_files_and_folders_or_falls_back_to_qts_dialog(tmp_path, monkeypatch):
     from PySide6.QtWidgets import QApplication, QFileDialog
     from smappy.calibrate.psf_window import PSFCalibrationWindow
-    from smappy.gui import mac_panel
+    from smappy.gui import folders, mac_panel
     QApplication.instance() or QApplication([])
     folder = tmp_path / "bead_z1"
     folder.mkdir()
     tifffile.imwrite(folder / "bead_z1.tif", np.zeros((5, 16, 16), np.uint16))
     single = tmp_path / "bead_z2.tif"
     tifffile.imwrite(single, np.zeros((5, 16, 16), np.uint16))
+    other = tmp_path / "other.tif"
+    tifffile.imwrite(other, np.zeros((5, 16, 16), np.uint16))
+    several = tmp_path / "bead_z3"
+    several.mkdir()
+    tifffile.imwrite(several / "bead_z3.tif", np.zeros((5, 16, 16), np.uint16))
     window = PSFCalibrationWindow()
     monkeypatch.setattr(mac_panel, "choose_files_and_folders", lambda title="", start="": [str(folder), str(single)])
-    window.add_files()                                   # a folder and a file in one choice
+    window.add_button.choose()                           # a folder and a file in one choice
     assert len(window.paths) == 2
     asked = []
     monkeypatch.setattr(mac_panel, "choose_files_and_folders", lambda title="", start="": None)
     monkeypatch.setattr(QFileDialog, "getOpenFileNames",
-                        lambda *args, **kwargs: asked.append(args) or ([str(tmp_path / "other.tif")], ""))
-    window.add_files()                                   # no panel: Qt's dialog, as before
+                        lambda *args, **kwargs: asked.append(args) or ([str(other)], ""))
+    window.add_button.choose()                           # no panel: Qt's dialog, as before
     assert len(asked) == 1 and window.paths[-1].endswith("other.tif")
+    monkeypatch.setattr(folders, "choose_folders", lambda *a, **k: [str(several)])
+    window.add_button.several.trigger()                  # the arrow's Select several folders...
+    assert window.paths[-1].endswith("bead_z3.tif")
     window.close()

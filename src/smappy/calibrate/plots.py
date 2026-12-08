@@ -217,15 +217,10 @@ def draw_pairs(figure, result, selected=(), excluded=()):
     axes[1].set(title="Main FoV: PSF + transform (green), transform only (orange)\n"
                       "Rejected (red), unpaired (+)",
                 xlabel="Main x (px)", ylabel="Main y (px)")
-    h, w = r.beads.geometry["image_shape"]
-    split = r.beads.geometry["split_position"]           # on the chip
-    last = r.beads.settings.registration.main_channel in ("right", "lower")
-    horizontal = "right-left" in r.beads.settings.registration.layout
-    origins = np.array([origin(r, i) for i in range(len(r.beads.sources))])
-    lo, hi = origins.min(axis=0), origins.max(axis=0)+(w, h)
-    along = 0 if horizontal else 1
-    limits = [[lo[0], hi[0]], [lo[1], hi[1]]]
-    limits[along] = [split, hi[along]] if last else [lo[along], split]
+    # the main channel's rectangle on the chip, as the bead images' corners put it
+    from .dual import geometry_layout
+    x0, y0, w, h = geometry_layout(r.beads.geometry).regions[0]
+    limits = [[x0 - 0.5, x0 + w - 0.5], [y0 - 0.5, y0 + h - 0.5]]
     axes[1].set_xlim(*limits[0])
     axes[1].set_ylim(limits[1][1], limits[1][0])
     axes[1].set_aspect("equal")
@@ -451,6 +446,89 @@ def draw_beads(figure, result, selected=(), excluded=(), dual=False):
     figure.suptitle("All acquisitions · green: PSF" +
                     (" · orange: transformation only" if dual else "") +
                     " · red: rejected", fontsize=9)
+
+
+# ------------------------------------------------------------------- the CRLB
+#: the z range, ± nm about focus, the CRLB page opens on; the toolbar's house button shows the whole spline
+CRLB_VIEW_NM = 500.0
+
+
+def draw_crlb(figure, result, dual=False, pixel_nm="auto", calibration=None):
+    """The precision the calibration allows against z, its Cramér-Rao lower bound (`calibrate.crlb`):
+    x, y and z in nm on one axis, as SMAP draws it; in dual colour the joint bound of a Spline 3D 2C
+    fit, solid, and each half's alone.  ``calibration`` the spline (or dual) calibration, by default
+    ``result.calibration``.  ``pixel_nm`` converts x and y; "auto" takes the spline's own pixel size,
+    else reads the beads' camera once per result, and where nothing gives it `crlb.ASSUMED_PIXEL_NM`
+    is taken and the title says so.  Returns the status line."""
+    from . import crlb
+    cal = calibration if calibration is not None else result.calibration
+    if pixel_nm == "auto":
+        pixel_nm = crlb.spline_pixel_nm(cal)
+    if pixel_nm is None:
+        pixel_nm = getattr(result, "_crlb_pixel_nm", "unread")
+        if pixel_nm == "unread":
+            pixel_nm = crlb.pixel_size_nm(result)
+            try:
+                result._crlb_pixel_nm = pixel_nm
+            except AttributeError:                     # a frozen result: read again next time
+                pass
+    assumed = not pixel_nm
+    pixel_nm = crlb.ASSUMED_PIXEL_NM if assumed else float(pixel_nm)
+    if dual:
+        from ..psf import signal_integral
+        main, secondary = cal.layer_splines()
+        z = crlb.z_range_nm(main)
+        # each half alone with its share of the same emitter's photons: what it adds to the joint fit
+        curves = [("both", "-", crlb.dual_crlb(main, secondary, z)),
+                  ("main", "--", crlb.spline_crlb(main, z, crlb.PHOTONS * signal_integral(main))),
+                  ("secondary", ":", crlb.spline_crlb(secondary, z,
+                                                      crlb.PHOTONS * signal_integral(secondary)))]
+    else:
+        z = crlb.z_range_nm(cal)
+        curves = [("", "-", crlb.spline_crlb(cal, z))]
+    figure.clear()
+    ax = figure.subplots()
+    for name, style, bound in curves:
+        suffix = f", {name}" if name else ""
+        ax.plot(z, bound["x_px"] * pixel_nm, style, color="C0", label="x" + suffix)
+        ax.plot(z, bound["y_px"] * pixel_nm, style, color="C1", label="y" + suffix)
+        ax.plot(z, bound["z_nm"], style, color="C2", label="z" + suffix)
+    ax.set(xlabel="z (nm)", ylabel="CRLB (nm)")
+    # scaled to the first curve (the joint fit's in dual colour): a half alone can lose z where its
+    # PSF is symmetric, and its peak would flatten everything else
+    first = np.stack([curves[0][2]["x_px"] * pixel_nm, curves[0][2]["y_px"] * pixel_nm,
+                      curves[0][2]["z_nm"]])
+    top = 1.5 * np.nanmax(first) if np.isfinite(first).any() else None
+    ax.set_ylim(0, top)
+    # it opens on CRLB_VIEW_NM around focus, scaled to the curves there: over the whole spline the bound's
+    # blow-up at the ends flattens the part one fits in.  The toolbar's house button shows the whole
+    full = (ax.get_xlim(), ax.get_ylim())
+    near = np.abs(z) <= CRLB_VIEW_NM
+    if near.sum() >= 2 and not near.all():
+        inside = first[:, near]
+        ax.set_xlim(max(-CRLB_VIEW_NM, z[near].min()), min(CRLB_VIEW_NM, z[near].max()))
+        if np.isfinite(inside).any():
+            ax.set_ylim(0, 1.2 * np.nanmax(inside))
+        ax.full_view = full                      # what `gui.canvas.toolbar_class`'s house shows
+    ax.grid(alpha=.3)
+    ax.legend(fontsize=7)
+    _sizes(ax)
+    size = (f"pixel size unknown: {pixel_nm:g} nm assumed for x and y" if assumed
+            else f"pixel size {pixel_nm:g} nm")
+    # the focal lines' distance: what tells whether the cylindrical lens or the camera moved (`focal_planes`)
+    from .focal_planes import of_calibration, summary_text
+    try:
+        focal = summary_text(of_calibration(cal), short=True)
+    except Exception:                    # a number beside the plot, never a reason not to draw it
+        focal = ""
+    ax.set_title(f"Cramér-Rao lower bound: {crlb.PHOTONS:g} photons, {crlb.BACKGROUND:g} background "
+                 f"photons per pixel, {crlb.ROISIZE} px fit box\n{size}" + (f"; {focal}" if focal else ""),
+                 fontsize=9, **({"color": "#c06000"} if assumed else {}))
+    best = curves[0][2]
+    at = int(np.nanargmin(np.abs(z)))
+    return (f"CRLB at focus: x {best['x_px'][at] * pixel_nm:.3g} nm, y {best['y_px'][at] * pixel_nm:.3g} nm, "
+            f"z {best['z_nm'][at]:.3g} nm ({crlb.PHOTONS:g} photons, {crlb.BACKGROUND:g} background"
+            + (f"; {pixel_nm:g} nm pixels ASSUMED" if assumed else "") + ")" + (f"; {focal}" if focal else ""))
 
 
 # --------------------------------------------------------------- the pupil model's fit quality

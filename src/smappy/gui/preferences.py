@@ -1,29 +1,31 @@
-"""Preferences: the folders scanned for plugins, the tabs, light or dark,
+"""Preferences: the folders scanned for plugins, light or dark,
 whether quitting asks about unsaved changes and whether startup looks for
-updates.
+updates, how much of the computer SMAPpy may use, the workstations DECODE trains on, and the usage log and where it
+is sent.
 
 Both are things the user names on purpose.  One plugin folder is scanned
 without being named, the user's own (`config.user_plugin_dir`), and no tab
 appears because a stray directory exists -- but a plugin that no tab shows is
-still one click from being pinned, so nothing is unreachable.
+still one click from being pinned, so nothing is unreachable.  The tabs are
+edited where they are, by a right click on one (`app.MainWindow.tab_menu`).
 """
 from __future__ import annotations
 
 from pathlib import Path
-from typing import List, Optional
+from typing import List
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog,
-                               QDialogButtonBox, QFileDialog, QHBoxLayout,
-                               QInputDialog, QLabel, QListWidget, QListWidgetItem,
-                               QMessageBox, QPushButton, QTabWidget, QVBoxLayout,
-                               QWidget)
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
+                               QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
+                               QLabel, QListWidget, QLineEdit, QMessageBox, QPushButton,
+                               QTabWidget, QVBoxLayout, QWidget)
 
 from .. import config, plugins, updates
-from ..workspace import Tab, Workspace
+from ..workspace import Workspace
 from . import theme
+from .widgets import note_style
 
-BESPOKE = {"render": "the render view"}
+_GUIDE = None                     # the open *How to connect a workstation* window (`HostsPage.show_guide`)
 
 
 def _buttons(*pairs) -> QHBoxLayout:
@@ -125,111 +127,290 @@ class GeneralPage(QWidget):
         self.ask_quit.toggled.connect(config.set_ask_before_quit)
         layout.addWidget(self.ask_quit)
         self.check_updates = QCheckBox("check for a newer SMAPpy once a day")
-        self.check_updates.setToolTip("at startup, ask PyPI for the newest version and "
+        self.check_updates.setToolTip("at startup, ask PyPI for the newest version (a "
+                                      "checkout: git for new commits) and "
                                       "say so if it is newer; nothing is installed, "
                                       "and Help > Check for updates asks at any time")
         self.check_updates.setChecked(updates.automatic())
         self.check_updates.toggled.connect(updates.set_automatic)
         layout.addWidget(self.check_updates)
+        # the switch between all of the computer and a share for an acquisition,
+        # the profiles under *more* (`share_switch`, `resources`)
+        from .share_switch import ProfilesEditor
+        self.resources = ProfilesEditor()
+        layout.addWidget(self.resources)
+        # pip cannot make it (`gui.desktop_icon`): here for whoever said no at
+        # the first start, or lost it
+        row = QHBoxLayout()
+        self.desktop_icon = QPushButton("Make desktop icon")
+        self.desktop_icon.setToolTip("put an icon on the desktop that starts SMAPpy, with "
+                                     "SMAPpy's picture (an older one is replaced)")
+        self.desktop_icon.clicked.connect(self._make_desktop_icon)
+        row.addWidget(self.desktop_icon)
+        row.addStretch(1)
+        layout.addLayout(row)
         layout.addStretch(1)
 
+    def _make_desktop_icon(self) -> None:
+        from .desktop_icon import OFFERED, make_icon
+        if make_icon(self):
+            config.set(OFFERED, True)
 
-class TabsPage(QWidget):
-    """The tab strip: add, rename, reorder, remove.  A new tab starts empty."""
 
-    def __init__(self, workspace: Workspace, parent=None):
+class HostsPage(QWidget):
+    """The workstations the DECODE training window trains on (`training.jobs.Host`): reached with
+    ``ssh`` without a password, a job folder sent there and trained by its command."""
+
+    FIELDS = (("name", "name", "what the training window calls it"),
+              ("ssh", "ssh", "what ssh is given: an alias of ~/.ssh/config or user@host; it must log in "
+                             "without a password (a key)"),
+              ("folder", "folder there", "where job folders go on it"),
+              ("command", "command", "what trains there: smappy-decode where SMAPpy is installed with its "
+                                     "decode extra, or a python -m decode_smlm.cli"))
+
+    def __init__(self, parent=None):
         super().__init__(parent)
-        self.workspace = workspace
+        from ..training import jobs
         layout = QVBoxLayout(self)
-        about = QLabel("Tabs are lists of plugins you pin, not branches of the "
-                       "tree — any plugin can go in any tab. A tab you add "
-                       "starts empty; use + in the tab to pin something.")
+        about = QLabel("Workstations DECODE trains on (Localize > Train DECODE): a computer with a GPU "
+                       "that ssh reaches without a password.  Only the job folder is copied there.")
         about.setWordWrap(True)
-        about.setStyleSheet("color: gray")
+        about.setStyleSheet(note_style())
         layout.addWidget(about)
+        # the steps from nothing to a workstation that answers Test, for someone who never used ssh
+        self.guide_button = QPushButton("How to connect a workstation...")
+        self.guide_button.setToolTip("step by step: the address, a key so no password is asked, "
+                                     "SMAPpy there, and what to type here -- or an AI assistant's help")
+        self.guide_button.clicked.connect(self.show_guide)
+        row = QHBoxLayout()
+        row.addWidget(self.guide_button)
+        row.addStretch(1)
+        layout.addLayout(row)
+        self.hosts = jobs.hosts()
         self.list = QListWidget()
-        self.list.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.list.currentRowChanged.connect(self.show_host)
         layout.addWidget(self.list, 1)
-        layout.addLayout(_buttons(("Add", self.add), ("Rename...", self.rename),
-                                  ("Up", lambda: self.move(-1)),
-                                  ("Down", lambda: self.move(1)),
-                                  ("Remove", self.remove)))
-        self.reset_button = QPushButton("Reset tabs to defaults")
-        self.reset_button.clicked.connect(self.reset)
-        layout.addWidget(self.reset_button)
+        form = QFormLayout()
+        self.edits = {}
+        for key, label, tip in self.FIELDS:
+            edit = QLineEdit()
+            edit.setToolTip(tip)
+            edit.editingFinished.connect(self.apply)
+            form.addRow(label, edit)
+            self.edits[key] = edit
+        self.other_version = QCheckBox("train jobs another SMAPpy version prepared")
+        self.other_version.setToolTip("a job records the SMAPpy that wrote it, and a training refuses "
+                                      "another version unless this is on: for a workstation a version "
+                                      "behind or ahead of this computer")
+        self.other_version.toggled.connect(lambda _: self.apply())
+        form.addRow("", self.other_version)
+        layout.addLayout(form)
+        layout.addLayout(_buttons(("Add", self.add), ("Remove", self.remove), ("Test", self.test)))
+        self.status = QLabel("")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
         self.refresh()
+
+    def show_guide(self) -> None:
+        """The page *Training hosts* in a help window above Preferences.  Preferences is modal, so
+        the main window's Help window could not be scrolled while it is open; this one is modal
+        itself, in front until closed.  It has no parent and is kept by the module, not by this
+        page: a window made a child of the dialog was deleted with it while macOS still handed
+        it focus, and SMAPpy crashed when Preferences closed."""
+        from .help_window import HelpWindow
+        global _GUIDE
+        guide = HelpWindow()
+        guide.setAttribute(Qt.WA_DeleteOnClose, True)
+        guide.setWindowModality(Qt.ApplicationModal)
+        guide.show_page("Panels/Training hosts")
+        guide.resize(760, 820)
+        _GUIDE = guide
+        guide.show()
+        guide.raise_()
+        guide.activateWindow()
 
     def refresh(self, select: int = 0) -> None:
+        self.list.blockSignals(True)
         self.list.clear()
-        for tab in self.workspace.tabs:
-            if tab.kind in BESPOKE:
-                text = f"{tab.name}  ({BESPOKE[tab.kind]})"
-            else:
-                text = f"{tab.name}  ({len(tab.instances)} plugins)"
-            item = QListWidgetItem(text)
-            item.setData(Qt.UserRole, tab.name)
-            self.list.addItem(item)
-        if self.list.count():
-            self.list.setCurrentRow(max(0, min(select, self.list.count() - 1)))
+        self.list.addItems([f"{h.name}: {h.ssh}" for h in self.hosts])
+        self.list.blockSignals(False)
+        if self.hosts:
+            self.list.setCurrentRow(min(select, len(self.hosts) - 1))
+        self.show_host(self.list.currentRow())
 
-    def current(self) -> Optional[int]:
-        row = self.list.currentRow()
-        return row if 0 <= row < len(self.workspace.tabs) else None
+    def show_host(self, row: int) -> None:
+        h = self.hosts[row] if 0 <= row < len(self.hosts) else None
+        for key, edit in self.edits.items():
+            edit.setEnabled(h is not None)
+            edit.setText("" if h is None else str(getattr(h, key)))
+        self.other_version.blockSignals(True)
+        self.other_version.setEnabled(h is not None)
+        self.other_version.setChecked(bool(h and h.allow_other_version))
+        self.other_version.blockSignals(False)
 
     def add(self) -> None:
-        name, ok = QInputDialog.getText(self, "New tab", "Name:")
-        name = name.strip()
-        if not ok or not name:
-            return
-        if any(t.name == name for t in self.workspace.tabs):
-            QMessageBox.warning(self, "New tab", f"There is already a tab called {name}.")
-            return
-        self.workspace.tabs.append(Tab(name=name))
-        self.refresh(len(self.workspace.tabs) - 1)
-
-    def rename(self) -> None:
-        row = self.current()
-        if row is None:
-            return
-        tab = self.workspace.tabs[row]
-        name, ok = QInputDialog.getText(self, "Rename tab", "Name:", text=tab.name)
-        if ok and name.strip():
-            tab.name = name.strip()
-            self.refresh(row)
-
-    def move(self, by: int) -> None:
-        row = self.current()
-        if row is None or not 0 <= row + by < len(self.workspace.tabs):
-            return
-        tabs = self.workspace.tabs
-        tabs[row], tabs[row + by] = tabs[row + by], tabs[row]
-        self.refresh(row + by)
+        from ..training import jobs
+        name = "workstation"
+        taken = {h.name for h in self.hosts}
+        k = 2
+        while name in taken:
+            name, k = f"workstation {k}", k + 1
+        self.hosts.append(jobs.Host(name, ""))
+        jobs.set_hosts(self.hosts)
+        self.refresh(len(self.hosts) - 1)
+        self.edits["ssh"].setFocus()
 
     def remove(self) -> None:
-        row = self.current()
-        if row is None:
-            return
-        tab = self.workspace.tabs[row]
-        pinned = len(tab.instances)
-        question = f"Remove the {tab.name} tab?"
-        if pinned:
-            question += f"\n\n{pinned} pinned plugin(s) go with it."
-        if QMessageBox.question(self, "Remove tab", question) != QMessageBox.Yes:
-            return
-        self.workspace.tabs.pop(row)
-        self.refresh(row)
+        from ..training import jobs
+        row = self.list.currentRow()
+        if 0 <= row < len(self.hosts):
+            del self.hosts[row]
+            jobs.set_hosts(self.hosts)
+            self.refresh(row)
 
-    def reset(self) -> None:
-        if QMessageBox.question(self, "Reset tabs",
-                                "Replace every tab with the shipped defaults?\n\n"
-                                "Anything you pinned is lost.") != QMessageBox.Yes:
+    def apply(self) -> None:
+        """The fields into the chosen host, saved at once."""
+        from dataclasses import replace
+
+        from ..training import jobs
+        row = self.list.currentRow()
+        if not 0 <= row < len(self.hosts):
             return
-        self.workspace.tabs = Workspace.default().tabs
+        values = {key: edit.text().strip() for key, edit in self.edits.items()}
+        values = {k: v for k, v in values.items() if v or k == "ssh"}
+        self.hosts[row] = replace(self.hosts[row], allow_other_version=self.other_version.isChecked(), **values)
+        jobs.set_hosts(self.hosts)
+        self.list.item(row).setText(f"{self.hosts[row].name}: {self.hosts[row].ssh}")
+
+    def test(self) -> None:
+        """ssh to the chosen host and ask its command (`training.remote.check`)."""
+        from ..training import remote
+        self.apply()
+        row = self.list.currentRow()
+        if not 0 <= row < len(self.hosts):
+            return
+        self.status.setText(f"asking {self.hosts[row].name}...")
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            self.status.setText(remote.check(self.hosts[row]))
+            self.status.setStyleSheet("")
+        except remote.RemoteError as error:
+            self.status.setText(str(error))
+            self.status.setStyleSheet("color: #e0453a")
+        finally:
+            QApplication.restoreOverrideCursor()
+
+
+class UsageLogPage(QWidget):
+    """Whether SMAPpy keeps a log of how it is used, and where it sends it
+    (`smappy.usage_log`): an upload-only cloud link, kept until cleared."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        from .. import usage_log
+        state = usage_log.settings()
+        layout = QVBoxLayout(self)
+        about = QLabel("A log for SMAPpy's developers of what the AI assistant tried, which "
+                       "plugins ran and which help pages were read: it shows what is hard to "
+                       "find or missing.  The assistant's conversations go with it: those in "
+                       "its folder, and Claude Code's elsewhere that called SMAPpy's tools "
+                       "(only those).  Pictures and localizations are never in it; file "
+                       "names are.  Nothing is sent without a link.")
+        about.setWordWrap(True)
+        about.setStyleSheet(note_style())
+        layout.addWidget(about)
+        self.enabled = QCheckBox("keep a usage log")
+        self.enabled.setToolTip("the assistant's tool calls and the help pages opened, "
+                                "written in the configuration folder; the plugin runs are "
+                                "in the program's log already")
+        self.enabled.setChecked(bool(state["enabled"]))
+        self.enabled.toggled.connect(lambda on: self._save(enabled=on))
+        layout.addWidget(self.enabled)
+        form = QFormLayout()
+        self.link = QLineEdit(state["link"])
+        self.link.setPlaceholderText("https://ucloud.univie.ac.at/index.php/s/...")
+        self.link.setToolTip("an upload-only share link of a cloud folder (Nextcloud's "
+                             "file drop, as u:cloud makes): kept until you clear it")
+        self.link.editingFinished.connect(lambda: self._save(link=self.link.text().strip()))
+        form.addRow("send to", self.link)
+        self.password = QLineEdit(state["password"])
+        self.password.setEchoMode(QLineEdit.Password)
+        self.password.setToolTip("the link's password, if it has one; kept in the "
+                                 "configuration file as it is typed")
+        self.password.editingFinished.connect(lambda: self._save(password=self.password.text()))
+        form.addRow("password", self.password)
+        self.name = QLineEdit(state["name"])
+        self.name.setToolTip("put in the sent files' names, so the developers know whose "
+                             "they are; empty, a random name for this computer")
+        self.name.editingFinished.connect(lambda: self._save(name=self.name.text().strip()))
+        form.addRow("your name", self.name)
+        layout.addLayout(form)
+        self.automatic = QCheckBox(f"send it every {usage_log.AUTOMATIC_DAYS} days, at startup")
+        self.automatic.setToolTip("what is new since the last send, in the background; "
+                                  "otherwise only when Send now is pressed")
+        self.automatic.setChecked(bool(state["automatic"]))
+        self.automatic.toggled.connect(lambda on: self._save(automatic=on))
+        layout.addWidget(self.automatic)
+        layout.addLayout(_buttons(("Send now", self.send_now),
+                                  ("Save a copy...", self.save_copy)))
+        self.status = QLabel("")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        layout.addStretch(1)
         self.refresh()
+
+    def _save(self, **values) -> None:
+        from .. import usage_log
+        usage_log.save_settings(**values)
+        self.refresh()
+
+    def refresh(self) -> None:
+        from .. import usage_log
+        state = usage_log.settings()
+        on = bool(state["enabled"])
+        for widget in (self.link, self.password, self.name, self.automatic):
+            widget.setEnabled(on)
+        self.status.setText(usage_log.describe_since(state) if on else "off")
+        self.status.setStyleSheet("color: #c06000" if state["last_error"] else note_style())
+
+    def send_now(self) -> None:
+        """What is new since the last send, uploaded now, the window waiting."""
+        from .. import usage_log
+        usage_log.save_settings(link=self.link.text().strip(), password=self.password.text(),
+                                name=self.name.text().strip())
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            sent = usage_log.send()
+        except (OSError, ValueError) as error:
+            sent, problem = None, error
+        else:
+            problem = None
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.refresh()
+        if problem is not None:
+            QMessageBox.warning(self, "Usage log", f"Not sent: {problem}")
+        elif sent["count"] == 0:
+            self.status.setText("nothing new since the last send")
+        else:
+            parts = ", ".join(f"{n} {part}" for part, n in sent["parts"].items())
+            self.status.setText(f"sent {sent['bytes'] // 1024} kB: {parts}")
+
+    def save_copy(self) -> None:
+        """Everything the log holds, as a zip to look into: what would go."""
+        from .. import usage_log
+        path, _ = QFileDialog.getSaveFileName(self, "Save the usage log",
+                                              usage_log.bundle_name(), "zip (*.zip)")
+        if path:
+            made = usage_log.bundle(Path(path))
+            self.status.setText(f"saved {made['count']} parts to {path}")
 
 
 class PreferencesDialog(QDialog):
-    """Plugin folders and tabs.  Accepting means the window rebuilds its tabs."""
+    """Plugin folders, general settings, training hosts and the usage log.
+
+    The tabs are not here: a tab's right click renames, moves, removes and
+    adds them where they are (`app.MainWindow.tab_menu`)."""
 
     def __init__(self, workspace: Workspace, parent=None):
         super().__init__(parent)
@@ -238,14 +419,23 @@ class PreferencesDialog(QDialog):
         layout = QVBoxLayout(self)
         self.pages = QTabWidget()
         self.roots = RootsPage()
-        self.tabs = TabsPage(workspace)
         self.general = GeneralPage()
+        self.training_hosts = HostsPage()
+        self.usage_log = UsageLogPage()
         self.pages.addTab(self.roots, "Plugin folders")
-        self.pages.addTab(self.tabs, "Tabs")
         self.pages.addTab(self.general, "General")
+        self.pages.addTab(self.training_hosts, "Training hosts")
+        self.pages.addTab(self.usage_log, "Usage log")
         layout.addWidget(self.pages)
         buttons = QDialogButtonBox(QDialogButtonBox.Close)
         buttons.rejected.connect(self.accept)
         buttons.accepted.connect(self.accept)
         layout.addWidget(buttons)
         self.resize(460, 420)
+
+    def show_page(self, title: str) -> None:
+        """The tab called ``title`` in front (the DECODE windows' *Training hosts...*)."""
+        for index in range(self.pages.count()):
+            if self.pages.tabText(index) == title:
+                self.pages.setCurrentIndex(index)
+                return

@@ -10,8 +10,6 @@ What stays is what both paths had to agree on:
 * **The link** (`LINK_XYZ`, `PARAMETERS`): which parameters the channels share.
 * **The pairing tolerance** (`MATCH_PIXELS`) and the mutual-nearest match (`_match`), SMAP's
   ``matchlocs``, which the registration and the layer's pairing both use.
-* **The split-frame geometry** (`split_axis`, `reference_is_first`, `which_channel`): how a
-  registration records which half is which, read by the registration and the simulator.
 * **The table** (`PairedROIs`, `paired_to_localizations`): the global fit's output as localizations.
 
 Two points of the design hold on the layer unchanged.  **The candidate list is the union, not the
@@ -23,7 +21,7 @@ remainder goes to the fitter as an offset in its link, which keeps the Poisson l
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -64,6 +62,12 @@ class PairedROIs:
     candidates: Candidates          # the reference channel's integer position
     roisize: int
     residual: np.ndarray            # (n, channels, 2) sub-pixel dx, dy
+    #: the read noise's variance per pixel of every ROI, as ``images``, with a
+    #: noise map (`scmos`); None with one variance for the chip
+    variance: Optional[np.ndarray] = None
+    #: (n, channels, 2) each channel's ROI centre in its own pixels (`channel_candidates`), for a
+    #: field-dependent model's chip positions; None where the caller does not keep them
+    positions: Optional[np.ndarray] = None
 
     def __len__(self) -> int:
         return self.images.shape[0]
@@ -88,28 +92,6 @@ class PairedROIs:
     def to_image_y(self, y_in_roi: np.ndarray) -> np.ndarray:
         return (np.asarray(y_in_roi, float) - self.half + self.candidates.y
                 + self.residual[:, 0, 1])
-
-
-# ----------------------------------------------------------------- geometry
-def split_axis(geometry: dict) -> int:
-    """The image axis the two channels are laid out along: 0 = y, 1 = x."""
-    return 1 if "right-left" in geometry["layout"] else 0
-
-
-def reference_is_first(geometry: dict) -> bool:
-    """Whether the main channel is the low half of the split axis."""
-    return geometry["main_channel"] in ("left", "upper")
-
-
-def which_channel(x: np.ndarray, y: np.ndarray, geometry: dict) -> np.ndarray:
-    """True where a position falls in the main (reference) half of the chip.
-
-    The registration's question about a chip position; ``PeakCombiner`` asked
-    the transformation through ``getRef``, the geometry answers it directly.
-    """
-    along = x if split_axis(geometry) == 1 else y
-    low = along < geometry["split_position"]
-    return low if reference_is_first(geometry) else ~low
 
 
 def _linearise(mapping, x: np.ndarray, y: np.ndarray,
@@ -230,4 +212,6 @@ def _concat_pairs(parts: List[PairedROIs]) -> PairedROIs:
         Candidates(*(np.concatenate([getattr(p.candidates, name) for p in parts])
                      for name in ("frame", "x", "y", "value"))),
         parts[0].roisize,
-        np.concatenate([p.residual for p in parts]))
+        np.concatenate([p.residual for p in parts]),
+        None if parts[0].variance is None else np.concatenate([p.variance for p in parts]),
+        None if parts[0].positions is None else np.concatenate([p.positions for p in parts]))

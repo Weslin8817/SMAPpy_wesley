@@ -2,7 +2,7 @@
 title: Regions tab
 summary: The shape every analysis ROI shares, and the way into the ROI manager and the steps that measure every ROI.
 widget: smappy.gui.roi_tab.ROIHeader
-covers: [smappy.roi_manager.core.ROIProject.set_geometry, smappy.roi_manager.core.ROIProject.indices, smappy.roi_manager.core.ROIProject.geometry, smappy.roi_manager.core.ROIProject.evaluate, smappy.roi_manager.core.ROIProject.latest, smappy.roi_manager.core.ROIProject.evaluations, smappy.regions.inside_polygon, smappy.roi_manager.core.ROIProject.sync, smappy.roi_manager.pipeline.default_block, smappy.gui.region_filter_panel.RegionFilterPanel]
+covers: [smappy.roi_manager.core.ROIProject.set_geometry, smappy.roi_manager.core.ROIProject.indices, smappy.roi_manager.core.ROIProject.geometry, smappy.roi_manager.core.ROIProject.evaluate, smappy.roi_manager.core.ROIProject.latest, smappy.roi_manager.core.ROIProject.evaluations, smappy.roi_manager.core.ROIProject.groups, smappy.roi_manager.core.ROIProject.browse_steps, smappy.roi_manager.core.ROIProject.measure_group, smappy.roi_manager.core.ROIProject.adopt_group, smappy.roi_manager.core.ROIProject.kept_runs, smappy.gui.region_groups.RunGroups, smappy.regions.inside_polygon, smappy.roi_manager.core.ROIProject.sync, smappy.roi_manager.pipeline.default_block, smappy.gui.region_filter_panel.RegionFilterPanel, smappy.gui.region_results_window.RegionResultsWindow]
 ---
 
 ## What it does
@@ -23,10 +23,12 @@ shape and size.  Below the tab's own controls sit the ROI plugins pinned to
 it.  By default these are
 the one that finds ROIs -- [Segment regions](plugin:Analysis/Regions/Segment regions), by a circle
 template (a ring for nuclear pores, a disc for pits and other compact
-structures), beads, an id column or positions from a file -- and
-[Export table](plugin:Analysis/Regions/Summarize/Export table), which writes
-what was measured in every ROI to a file.  The summaries, such as
-[Histograms of ROI results](plugin:Analysis/Regions/Summarize/Histograms), and
+structures), beads, an id [attribute](plugin:Panels/Glossary) (one value
+every localization carries), positions from a file, or like a few ROIs
+put on good examples.  What was measured in every ROI is a table in
+the *Results table...* window ([Region results](plugin:Panels/Region results)),
+which also saves it to a file.  The summaries, such as
+[Histogram](plugin:Analysis/Measure/Histogram) with *source* on region results, and
 [NPC Analysis](plugin:Analysis/Regions/Workflow/NPC Analysis), which finds
 the pores, measures them and fits their
 [labelling efficiency](plugin:Panels/Glossary) (also called degree of
@@ -37,7 +39,7 @@ An ROI sees what the image shows: the localizations of its file that pass a
 layer's filter, with blinks merged if that layer merges them.  A
 [layer](plugin:Panels/Glossary) is one picture of the localizations, with its
 own filter and colours; its [filter](plugin:Panels/Glossary) (also called
-bounds) is the lowest and highest values of columns a localization must lie
+bounds) is the lowest and highest values of attributes a localization must lie
 between; [merge blinks](plugin:Panels/Glossary) (also called grouping or
 linking) combines the localizations in consecutive frames that come from one
 blinking event into one localization.  So clean the data in the
@@ -74,18 +76,17 @@ nearest = gap.min(axis=1)
 roi = rois[int(np.argmin(np.where(nearest > 250, nearest, np.inf)))]
 cx, cy = roi.center
 size = project.size_nm
-view = 3 * size                                   # ROI view left at its default
+view = 2 * size                                   # ROI view left at its default
 render = RenderSettings(sigma_settings=SigmaSettings(factor=0.5))
 display = DisplaySettings(contrast=2.5)
 ```
 
 **1. ROIs.**  ROIs are made in the ROI manager: found automatically, clicked
-by hand, or taken from a region drawn in the 2D view (*Add the drawn region as
-an ROI*).  Each ROI is a centre in one file; its outline is the shape and
-size set here, the same for all of them, unless the ROI has an outline of its
-own (a polygon).
+by hand, or taken from a region drawn in the 2D view (*Add drawn region*).  Each ROI is a centre in one file; its outline is the shape and
+size set in the ROI manager (*shape*, *size*), the same for all of them,
+unless the ROI has an outline of its own (a polygon or an ellipse).
 
-```figure Left: simulated nuclear pores, with the ROIs Segment regions proposed on them with its defaults (discs of 30 to 150 nm), each a circle of the default 300 nm.  Right: one ROI as the ROI manager shows it -- a field three ROIs wide around it, with its neighbour outside.
+```figure Left: simulated nuclear pores, with the ROIs Segment regions proposed on them with its defaults (discs of 30 to 150 nm), each a circle of the default 300 nm.  Right: one ROI as the ROI manager shows it -- a field two ROIs wide around it, with its neighbour outside.
 fig.set_size_inches(7.5, 3.4)
 a, b = fig.subplots(1, 2)
 whole = FieldOfView.from_range((0, 10000), (0, 10000), 20.0)
@@ -138,20 +139,42 @@ show(axes[3], "drawn polygon", Polygon(outline, fill=False, lw=0.8))
 roi.polygon = None
 ```
 
-**3. Measuring.**  *per-region steps*, under *geometry*, is a list of
+**3. Measuring.**  *per-region steps* is a list of
 steps that run once in every included ROI of every file -- plugins that measure a
 region and return a row of numbers for it, such as Localization Statistics,
 the same plugin as on the whole view.  One row per ROI, the rows together
-are the *results table*, which the summaries such as Histograms of ROI results read.  The
+are the *results table*, which the summaries such as Histogram on region results read.  The
 list is a *block*, as in a [chain](plugin:Panels/Glossary) (also called a
-pipeline or workflow: plugins run one after another as one): it can repeat
-over the [regions](plugin:Panels/Glossary) of an id column instead (a region
-is a set of localizations measured together -- an ROI, or a cluster that a
-column such as `cluster_id` names; *for each*), write columns it makes back
-into the table, and hold a block of its own.  Run measures every ROI; with
+pipeline or workflow: plugins run one after another as one), repeated over
+the ROIs of the ROI manager.  To measure the
+[regions](plugin:Panels/Glossary) of an id attribute instead -- every cluster
+that `cluster_id` names, every track -- use a chain with a block over that
+attribute (`plugin:Panels/Batch window`), or
+[Region statistics](plugin:Analysis/Measure/Region statistics) for the
+quick numbers of all of them at once.  *Measure all* measures every ROI
+(or, while several are selected in the ROI manager, those); with
 *measure the selected ROI* ticked, an ROI is also measured as soon as it is
 selected or added in the ROI manager, and its numbers appear under the
-steps.
+steps -- and so is a draft, before it is added, so its numbers decide
+whether to add it.
+
+**Proposals.**  Some steps say not only what they measured but what the
+ROI could be: the [Trace inspector](plugin:Analysis/Tracking/Trace inspector)
+proposes a track's direction as the ROI's angle, its axis as the line
+*axis*, its centre; [Trace statistics](plugin:Analysis/Tracking/Trace statistics)
+the trace's direction as the angle and, with a tail rule, the range after
+its tail; [Circle fit](plugin:Analysis/Measure/Circle fit) the fitted
+centre.  Under the selected ROI's numbers, a line per step says what
+it proposes for the ROI ("Trace inspector proposes for the ROI: angle 37°,
+line axis, its centre"), and *Apply* sets it on the ROI -- on the ROIs selected in the ROI
+manager's list, or all of them when none is, each ROI its own proposals --
+as one step of the ROI manager's undo.  What was set by hand (an angle
+turned, a range set, a line drawn) is left alone.  Once applied, they are
+the ROIs' own properties, as if set by hand or by
+[Write results](plugin:Analysis/Regions/Write results); nothing is
+applied by measuring alone.  In a chain,
+[Apply proposals to ROIs](plugin:Analysis/Regions/Accept proposals) does the
+same.
 
 **4. What is still true.**  Each stored measurement remembers what it was made
 from: the file's data, the ROI and its geometry, the filter, the merge
@@ -161,6 +184,15 @@ an ROI sees change -- a new size here, a new filter bound, a drift correction
 until the ROIs are measured again.  A measurement belongs to its ROI, whether
 the per-region steps or a chain made it, and steps under different
 names stand side by side in the results table.
+
+**5. Browsing what a chain measured.**  A chain with a block over the ROIs
+-- *NPC Analysis* -- measures every pore inside the chain.  Its results are
+listed under the steps, a folded section per chain (*from chains and
+scripts*): step through the ROIs in the ROI manager and each step's result
+for the ROI is shown with its state, its numbers under *measured values*
+and, ticked, its figure in the ROI results window -- drawn with the chain's
+own settings, so nothing has to be added to the per-region steps by hand.
+A file opened later shows the same.
 
 ## In detail
 
@@ -182,18 +214,23 @@ by the first localization layer's bounds, with blinks merged if that layer
 merges them.  With blinks merged an ROI's count is a count of blinks, and its
 photons are the blinks' summed photons.
 
-**A drawn region.**  *Add the drawn region as an ROI* turns the region drawn
+**A drawn region.**  *Add drawn region*, in the ROI manager, turns the region drawn
 in the 2D view into an ROI of the file chosen in the ROI manager: a rectangle
 becomes its four corners, a line the rectangle of its width around it, a
 polygon its vertices.  The ROI's centre is the mean of the vertices.  Such an
 ROI keeps its outline when the shape or size is changed here.
 
 **What is out of date.**  A stored measurement is signed with a digest of its
-inputs -- the data's fingerprint (row count, columns and a sample of the
-positions; not the columns written from regions' results, such as those of
-*Regions to column*), the ROI's geometry, the filter bounds, whether blinks
+inputs -- the data's fingerprint (row count, attributes and a sample of the
+positions; not the attributes written from regions' results, such as those of
+*Write results* (to the localizations)), the ROI's geometry, the filter bounds, whether blinks
 are merged and with which settings -- together with the step's plugin, its
-version and its settings, but not its name.  A step is *current* when that
+version and its settings, but not its name -- and, for a step after one
+that changed the ROI's table (a filter in the same block), with that step
+too, since what it measured is what the filter left.  A result a chain made
+is checked against the run of the chain that made it, kept in the file:
+it stays current while the ROI's data do, whatever the per-region steps
+are now.  A step is *current* when that
 signature matches what it would be now, and *stale* when not; the check is
 per step, so changing one step's settings leaves the others' numbers
 standing.  The results table is looser: it holds every measurement still
@@ -214,17 +251,100 @@ where each ROI is shown with what the per-region steps measured in it (also
 Ctrl+R).  Under the button, the file chosen there and
 how many of its ROIs there are and are used.
 
+### Results table...
+Opens the [Region results](plugin:Panels/Region results) window: what was
+measured in every region -- the ROIs, or the clusters, tracks or traces of
+an id attribute -- as one table, a row per region and a column per value.
+Sort it, copy it to a spreadsheet, or colour the localizations by a column
+from its header's right click.  The ROI manager's list header offers it too.
+
 ### per-region steps
-Folded when the tab opens; unfold it to choose and run the steps.  Which steps run, in what order, with which settings: the same editor as any
-chain's, opened on the one block.  *check* times them in a few ROIs, and
-Run measures what is out of date and carries the rest forward.  While it
-measures, Run is Stop: the ROI being measured is finished, the ones measured
-so far are kept, and the rest wait for the next Run.  A new list starts with
-the general measurements, once each, with their own defaults; a specialised
-one, such as NPC Corners, is added there when the data call for it.  A run
-that will take more than a minute says how long before it starts.  The list
-is saved in the file with the results, because the results table's columns
-mean nothing without it, and *save as...* keeps it as a chain.
+Folded when the tab opens; unfold it to choose and run the steps.  At the
+top is what applies to every step: *Measure all*, *Measure this ROI* and
+*add...*, and the ticks that measure and draw the ROI selected in the ROI
+manager.  *Measure all* runs the steps in every ROI whose result is
+missing or out of date, and carries the rest forward.  While two or more
+ROIs are selected in the ROI manager's list it says *Measure n selected*
+and runs them in those of them with *use* ticked; one selected ROI is only
+the ROI being looked at, and stepping through the ROIs selects each, so it
+does not narrow the run.  For the quick numbers of every ROI at once --
+counts, spreads, medians of attributes -- [Region
+statistics](plugin:Analysis/Measure/Region statistics) with *regions* set
+to *ROIs* takes a second where the steps take an ROI at a time.  While it measures,
+it is Stop: the ROI being measured is finished, the ones measured so far are
+kept, and the rest wait for the next *Measure all*.  The grey line under them says
+how far a run has got -- the share and number of ROIs
+measured, how many a second and about how long is left -- and, after a
+Stop or a failure, how many are still to measure.  A run that will take
+more than a minute says how long before it starts.
+
+Below them, the steps: each a folded section with a tick in its title.
+Ticked, the step runs; unticked, it stays in the list with its settings and
+is skipped.  Unfolding a step shows its settings, and a right click on its
+title renames, moves or removes it.  A step reads each layer as the Render
+tab shows it, blinks merged or not as that layer merges them -- unless the
+plugin needs one or the other, which it then gets; there is no choice to
+make here.  With an ROI selected in the ROI
+manager, a step's title says how its result for that ROI stands --
+*(stale)*, *(failed)* -- and says nothing when it is current.  A new list
+starts with the general measurements, once each, with their own defaults;
+a specialised one, such as NPC Corners, is added there when the data call
+for it.  The list is saved in the file with the results, because the
+results table's columns mean nothing without it; a file opened without
+steps of its own takes the ones shown here.  The **⋯** menu in the
+section's title bar opens a saved list (*Open chain...*: a chain's steps, or
+a block's) and keeps this one as a chain (*Save as...*).
+
+### from chains and scripts
+What a chain, a batch or a script measured in the ROIs with steps of its
+own -- *NPC Analysis* runs NPC Corners in every pore it finds -- shown under
+the steps, a folded section per chain: *From NPC Analysis · 412 ROIs*, and
+*· 1 stale* when some of its results for the selected ROI are out of date.
+Inside, a line per step that left results, with how its result stands for
+the ROI selected in the ROI manager (*current*, *out of date*, *failed*,
+*not on this ROI*).  Its tick is *draw*: ticked, the step has a tab of its
+own in the ROI results window (*draw its figures*), named after the step
+and the chain -- *NPC Corners · NPC Analysis* -- and drawn when looked at,
+with the chain's settings and after the steps that came before it in the
+chain, as it ran.  Every step is ticked at first; the ticks are kept with
+the file.
+
+Selecting an ROI never measures a chain's steps; *Measure this ROI* does,
+where they are out of date, with the chain's settings.  The section's
+*Measure all* runs the chain's per-region steps again in every used ROI
+whose result is missing or out of date -- not the chain's other steps: no
+segmenting, no summary.  *Add to per-region steps* copies the chain's
+per-region steps, with their settings and names, into the steps above:
+from then on they are yours to edit, and the section no longer lists them.
+A step whose name the steps above already have is not added.
+
+A result says which run made it.  A step of the steps above shows its
+results in its own title, never here; a step taken out of them leaves its
+results as *earlier per-region steps*, and results whose run said nothing
+about who made it are *a script*'s.  Only the runs that made a result
+still on an ROI are saved with the file.
+
+### add...
+Adds a plugin as a step, after the step last opened; the chooser offers
+the plugins that can measure an ROI.  A right click lists the plugins used
+last -- run from their panels or added as steps -- that can, newest first,
+so a measurement tried on the view becomes a step in one click.
+
+A list saved by an earlier version repeating over an id attribute
+(`cluster_id`) says so above the steps, with a button *over the ROIs*
+that makes it repeat over the ROIs again.
+
+What a step measures in an ROI stays with that ROI, in the results table.
+To make a measured value one of the ROIs' own properties -- its angle, a
+range, a line, a keyword -- run
+[Write results](plugin:Analysis/Regions/Write results) after the
+steps; to write it onto each ROI's localizations, as an attribute to filter
+or colour by, run [Write results](plugin:Analysis/Regions/Write results).
+A step's own *write ...* settings (Trace statistics' rotated track, say)
+change only the ROI's working copy of the localizations, which the next
+steps of the same ROI read.  A project saved by an earlier version with
+*write back* or *write values* set shows those two fields here, and still
+writes them until they are emptied.
 
 Under it, how many ROIs have a complete, current row in the results table,
 and, once an ROI is selected in the ROI manager, a table of what was
@@ -236,53 +356,52 @@ in the ROI manager (*annotate*) are listed with them.
 On by default.  An ROI selected or added in the ROI manager is measured at
 once: the steps whose result for it is missing or out of date run, and what
 they measure is stored, so the same work is not done on the next visit.
+A draft -- a click in the ROI manager's zoom, before *Add* -- is measured
+too, a moment after it last moved: its numbers appear here under *draft,
+not added*, nothing is stored, and *Add* keeps them for the new ROI rather
+than measuring it again.  A draft moved or dropped takes its numbers with it.
 Untick it to scroll a large project without anything being computed behind
-you; the numbers are then shown as stored.
+you; the numbers are then shown as stored.  Adding a step to the per-region
+steps ticks it again, and *draw its figures* too: a step just added is to be
+seen working on the selected ROI.
+
+### Apply proposals
+At the top of the per-region steps, beside *Measure all*: sets on the ROIs
+what the steps proposed for them (see *Proposals* above) -- on the ROIs
+selected in the ROI manager, all of them when none is, each its own -- as
+one undo step.  With several steps proposing, it asks which, or all.
+Greyed while no step has proposed anything.  The line under a selected
+ROI's numbers does the same for that one step.
+
+### Measure this ROI
+Runs the steps on the ROI selected in the ROI manager now, whether or not
+*measure the selected ROI* is ticked: the steps whose result for it is
+missing or out of date, which a step whose settings were just changed is --
+and the out-of-date results of the chains below (*from chains and scripts*),
+each with its chain's settings.
+It is the way to see what a new setting gives on the ROI being looked at
+before running all of them.
 
 ### draw its figures
 Opens the *ROI results* window beside the ROI manager (and the manager, if
 it is not open): what the steps draw for the selected ROI, a tab per
-enabled step, redrawn in place by the next ROI.  The step whose tab is open
-runs on every selection, measured or not, because a figure cannot be stored.
-Closing that window unticks it.
+enabled step and per step ticked under *from chains and scripts*, redrawn
+in place by the next ROI.  A step that keeps the data
+its figure is drawn from with its result -- Localization Statistics,
+Binding kinetics -- draws it from what is stored, without measuring again;
+any other step whose tab is open runs again for its figure.  Ticking it
+brings the window to the front with the keyboard, so ↑ and ↓ step through
+the ROIs from there (← and → through the tiles), as they do in the ROI
+manager; redrawn as the ROIs are stepped, from either window, it never takes
+the keyboard from the one the keys are pressed in.  Closing that window
+unticks it.
 
-### geometry
-What every ROI's outline is, unless it has a polygon of its own.  First
-and open when the tab opens: it is what a click in the ROI manager makes.
-Under the two sections, a line, and the tab's plugins with + to add one.
-
-### shape
-*circle* for round structures; *square* for structures that are square or
-when the corners do not matter.  A square of side $d$ is 27 % larger in area
-than a circle of diameter $d$, so its corners reach further towards a
-neighbour.
-
-*track* is not an outline: a click in the ROI manager then drafts an ROI of
-the [track](plugin:Panels/Glossary) whose line passes nearest it -- that
-track's localizations and none of those crossing it -- and *Add* keeps it.
-The tracks are those of the column the layer draws them by (the Render
-tab's *track id*), and every ROI that has an outline keeps it.  Until a
-shape is chosen here, *track* is what the list shows whenever the layer is
-rendered as *tracks*, and the shape otherwise.
-
-### size
-The circle's diameter, or the square's side.  Start at about twice the
-structure's diameter: the default 300 nm fits a nuclear pore (about 110 nm)
-with room for the localization scatter and a misplaced centre.  Too small,
-and the edge of the structure is cut off where the centre is off; too large,
-and neighbours and background come in.  Changing it applies to every
-circle and square ROI and puts their measurements out of date.
-
-### ROI view
-A display setting only: it changes nothing that is measured.  The width of
-the field the ROI manager shows around the selected ROI.  At 0 it is three
-times the ROI size.  Wider shows more context; narrower, more detail of the
-ROI.
-
-### Add the drawn region as an ROI
-Draw a rectangle, a circle, a line or a polygon in the 2D view first.  Useful for
-structures that are not round, or a region the automatic finder would not
-propose; the outline is kept as it is.
+### measured values
+What the steps -- and the chains, scripts and earlier steps -- measured
+in the ROI selected in the ROI manager, a row per value, and the keywords
+given it; a value whose step's result is out of date says so, and stays
+until it is measured again.  Shown once an ROI is selected; click the title to fold it
+away while stepping through the ROIs.
 
 ### region filter
 Keeps the localizations of the [regions](plugin:Panels/Glossary) whose
@@ -297,7 +416,7 @@ in no region of a filtered source is dropped.  Folded when the tab opens.
 From the top: the conditions applied, each with how many regions it keeps
 of how many (click one to show its value, × to remove it); a warning where
 results are out of date; a search box and the tree of everything that can
-be filtered -- the ROIs and each id column, each evaluation, its values,
+be filtered -- the ROIs and each id attribute, each evaluation, its values,
 and the statistics of one quantity (`cfr` › `median`) as a level of their
 own; and the chosen value's distribution over all the regions, with the
 range to keep, or for a keyword or a flag (an ROI's *use*) the texts to

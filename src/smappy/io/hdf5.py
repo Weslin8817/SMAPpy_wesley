@@ -19,6 +19,7 @@ import h5py
 import numpy as np
 
 from ..locs import Localizations
+from . import embedded
 
 FORMAT_VERSION = 1
 
@@ -64,8 +65,9 @@ class LocalizationWriter:
     def _write_metadata(self) -> None:
         # a key with a leading underscore is the process's own -- the 3D
         # view's cache token (`view3d.table_token`) -- and meaningless on disk
+        # the calibration the table was fitted with is bytes, an HDF5 image: a group of its own (`embedded`)
         small = {k: v for k, v in self._metadata.items()
-                 if k not in LARGE and not k.startswith("_")}
+                 if k not in LARGE and k != embedded.KEY and not k.startswith("_")}
         rois = small.get("roi_project")
         if isinstance(rois, dict) and "tables" in rois:
             # the ROI results are columns: datasets of their own, not text in
@@ -78,7 +80,12 @@ class LocalizationWriter:
                                                   default=_json_default, indent=1)
         for key in LARGE:
             if key in self._metadata:
-                _write_large(self._file, key, self._metadata[key])
+                value = self._metadata[key]
+                if key == "files":
+                    value = _files_without_table_calibration(value, self._metadata.get(embedded.KEY))
+                _write_large(self._file, key, value)
+        if embedded.KEY in self._metadata:
+            embedded.write(self._file, self._metadata[embedded.KEY])
 
     def append(self, locs: Localizations) -> None:
         if len(locs) == 0:
@@ -97,7 +104,7 @@ class LocalizationWriter:
                 self.set_metadata(fill)
         elif set(self._datasets) != set(locs.keys()):
             raise ValueError(
-                "columns changed between blocks: "
+                "attributes changed between blocks: "
                 f"{sorted(set(self._datasets) ^ set(locs.keys()))}")
 
         n = len(locs)
@@ -145,6 +152,25 @@ class LocalizationWriter:
 # into `metadata` under the same keys, so nothing else knows the difference.
 
 LARGE = ("frame_tags", "acquisition", "files")
+
+
+#: a file entry's calibration that is the table's (`embedded.GROUP`), written once rather than twice
+SAME_AS_TABLE = "the table's"
+
+
+def _files_without_table_calibration(files, table):
+    """The file list (``metadata["files"]``) with each entry's calibration that is the table's -- the first
+    file's always is -- replaced by `SAME_AS_TABLE`: it is in the file once, as `embedded.GROUP`."""
+    if not table or not isinstance(files, list):
+        return files
+    same = embedded.plain({embedded.KEY: table})[embedded.KEY]
+    out = []
+    for entry in files:
+        own = entry.get("metadata") if isinstance(entry, dict) else None
+        if isinstance(own, dict) and own.get(embedded.KEY) in (same, table):
+            entry = dict(entry, metadata=dict(own, **{embedded.KEY: SAME_AS_TABLE}))
+        out.append(entry)
+    return out
 
 
 def _write_large(f, key: str, value) -> None:
@@ -262,7 +288,7 @@ def save_localizations(path, locs: Localizations,
 GUI_GROUP = "gui"
 GUI_STATE = "gui/state"
 # the rest of the session beside the tabs -- layers, views, windows
-# (`handoff.session_block`) -- for *File > Open and restore*; a file without
+# (`handoff.session_block`) -- for *File > Restore saved session*; a file without
 # it restores its tabs alone
 GUI_SESSION = "gui/session"
 
@@ -367,7 +393,7 @@ def load_results(path) -> Dict[str, object]:
 # Pixel images kept with the table: the camera frames a fit kept
 # (`smappy.rawframes`) and any image a layer showed when the file was saved.
 # One group each under /images, the pixels in a dataset chunked by plane and
-# the placement in its attributes, so that a plane is read without the rest.
+# the grid in its attributes, so that a plane is read without the rest.
 #
 # Written with mode "a", after the table: `save_localizations` starts the file
 # again, and anything written before it would be gone.
@@ -402,9 +428,6 @@ def save_images(path, images) -> None:
                             "path": str(im.path or ""),
                             "metadata": json.dumps(im.metadata or {},
                                                    default=_json_default)})
-            if im.placement is not None:
-                # where Transform moved it (`ImageData.placement`)
-                g.attrs["placement"] = np.asarray(im.placement, np.float64)
 
 
 class StoredStack:
@@ -461,34 +484,69 @@ def load_images(path) -> List:
                 data = g["data"]
                 a = g.attrs
                 px, py = float(a.get("pixelsize", 1.0)), float(a.get("pixelsize_y", 0) or 0)
-                out.append(ImageData(
+                image = ImageData(
                     data=StoredStack(path, f"{IMAGES}/{key}/data", data.shape, data.dtype),
                     pixelsize=px, pixelsize_y=py if py and py != px else None,
                     x0=float(a.get("x0", 0.0)), y0=float(a.get("y0", 0.0)),
                     name=str(a.get("name", "")), path=str(a.get("path", "")) or None,
                     kind=str(a.get("kind", "image")),
                     frames=g["frames"][()] if "frames" in g else None,
-                    metadata=json.loads(a.get("metadata", "{}")),
-                    placement=(np.asarray(a["placement"], np.float64)
-                               if "placement" in a else None)))
+                    metadata=json.loads(a.get("metadata", "{}")))
+                if "placement" in a:
+                    image = _placed(image, np.asarray(a["placement"], np.float64))
+                out.append(image)
     except (OSError, KeyError, ValueError, TypeError):
         return out
     return out
 
 
-def load_localizations(path) -> Localizations:
-    """Read a table written by :class:`LocalizationWriter`."""
+def _placed(image, placement: np.ndarray):
+    """An image a file saved with an affine placement (Transform moved images
+    that way until 2026-11), resampled where it was placed: on a plain grid
+    of its pixel size around the placed corners, read in full."""
+    from ..transformation import transform_image
+    ny, nx = image.shape
+    px, py = image.pixelsize_xy
+    placed = placement @ image.grid
+    corners = placed @ np.array([[0, nx, 0, nx], [0, 0, ny, ny], [1, 1, 1, 1]], float)
+    x0, y0 = corners[0].min(), corners[1].min()
+    shape = (max(1, int(np.ceil((corners[1].max() - y0) / py - 1e-9))),
+             max(1, int(np.ceil((corners[0].max() - x0) / px - 1e-9))))
+    grid = np.array([[px, 0.0, x0], [0.0, py, y0], [0.0, 0.0, 1.0]])
+    from ..transformation import Transformation
+    image.data = transform_image(np.asarray(image.data, np.float32), placed,
+                                 Transformation(), None, grid, shape)
+    image.x0, image.y0 = float(x0), float(y0)
+    return image
+
+
+def load_localizations(path, columns=None) -> Localizations:
+    """Read a table written by :class:`LocalizationWriter`.
+
+    ``columns``, a test of a column's name, reads only those it passes.
+    Each is read as it was saved, never narrowed (`io.column_types`): smappy
+    wrote it so, and the region results signed against its values must find
+    them again."""
     with h5py.File(path, "r") as f:
         if not isinstance(f.get("locs"), h5py.Group):
             what = ("a table in one dataset, as Picasso writes"
                     if isinstance(f.get("locs"), h5py.Dataset) else "no /locs group")
             raise ValueError(f"{Path(path).name} is not a smappy localization "
                              f"file: it has {what}")
-        columns = {name: f["locs"][name][()] for name in f["locs"]}
+        keep = columns
+        columns = {name: f["locs"][name][()] for name in f["locs"]
+                   if keep is None or keep(name)}
         metadata = {}
         if "metadata" in f.attrs:
             metadata = json.loads(f.attrs["metadata"])
         metadata.update(_read_large(f))
+        carried = embedded.read(f)
+        if carried is not None:
+            metadata[embedded.KEY] = carried
+            for entry in metadata.get("files") or []:
+                own = entry.get("metadata") if isinstance(entry, dict) else None
+                if isinstance(own, dict) and own.get(embedded.KEY) == SAME_AS_TABLE:
+                    own[embedded.KEY] = carried
         if isinstance(metadata.get("roi_project"), dict):
             tables = _read_regions(f)
             if tables:
@@ -509,4 +567,8 @@ def _json_default(obj):
         return obj.tolist()
     if isinstance(obj, Path):
         return str(obj)
+    if isinstance(obj, (bytes, bytearray)):
+        # an embedded calibration nested where it was not expected: never a megabyte of repr in the JSON;
+        # it has a place of its own (`embedded`)
+        return None
     return str(obj)

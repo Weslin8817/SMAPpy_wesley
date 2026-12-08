@@ -1,9 +1,10 @@
 # Scanned PSFs: confocal, ISM, STED and MINFLUX beams, and phase masks
 
-November 2026.  A study, not a plan yet: what it takes for uipsf to learn the PSFs of scanning microscopes --
+November 2026 (§8a: the first real scans and the plan, December 2026).  Begun as a study: what it takes
+for uipsf to learn the PSFs of scanning microscopes --
 an excitation beam focused into the sample, a pinhole in front of the detector, and for MINFLUX and STED a
 phase mask or SLM that makes the beam's zero.  It also covers phase masks in the pupil in general, which
-widefield engineered PSFs (double helix, tetrapod) need as well.  No code has been written.  It extends the
+widefield engineered PSFs (double helix, tetrapod) need as well.  Since built: S2, S3 and C1 (§9).  It extends the
 roadmap's "Excitation PSFs" and "Phase masks in the pupil" ideas (`roadmap.md`), and draws on three sources:
 
 - uipsf's forward model as built (`model/psf.py`, `optics/`);
@@ -77,9 +78,12 @@ is the excitation field.  Only two things change:
 - the Fresnel coefficients are those for light going from the immersion through the coverslip into the
   sample.  They differ from detection's by the ratio of n·cos θ in the two end media;
 - the apodisation (√cos θ_imm / cos θ_med in k-space, `grid.apodisation`) should be the same by
-  reciprocity.  It is worth pinning against an oracle: Leutenegger's library applies only 1/cos θ inside
-  the aperture (`SimuFLUX/python/psfs/library/modifiers.py:64`), with an "air-lens" transmission
-  elsewhere.  The two conventions should be compared numerically, not by reading.
+  reciprocity.  **Compared (S2, November 2026):** Leutenegger's library weights by 1/cos θ_imm and its
+  "air-lens" transmission (`SimuFLUX/python/psfs/library/modifiers.py:64`, `transmission.py`); uipsf keeps
+  √cos θ_imm / cos θ_med, which the reciprocity argument gives exactly up to n_imm/n_med.  About 1 % of the
+  peak for a Gaussian, 0.12 against 0.06 of the peak at a top-hat's zero.  Weighted as the library weights,
+  uipsf reproduces its fields to 0.05 % at 256 pupil samples -- once the library's E_z, n_m too small, is
+  corrected (architecture.md, "The excitation beam").
 
 A z position works as in a bead stack: kz_imm·z for the stage, kz_med·depth in the sample, the layered
 model with a tilt.  Unlike the widefield case, defocus of the *beam* has two physically different sources:
@@ -335,8 +339,10 @@ twin from the model:
   one way or the other depending on the astigmatism's sign relative to the charge, so a 2-D donut in focus
   should see astigmatism's sign.  Not spherical's or defocus's, which are rotationally symmetric.
 
-Vectorial light adds little: the twin also conjugates the polarisation (circular L ↔ R), which changes
-nothing for linear input and, for a vortex with circular light, flips both together.
+Vectorial light: the twin also conjugates the polarisation (circular L ↔ R).  That changes nothing for
+linear input.  For circular input it matters as soon as the handedness is known: a model with the λ/4
+held cannot reach the twin, and the measurements below show that this alone breaks it for a Gaussian beam
+(an expectation of this section that S3 corrected: it had said vectorial light adds little).
 
 **Measured** (November 2026, `benchmarks/uipsf/synthetic/single_plane_twin.py`, results in
 `benchmarks/uipsf/results/single_plane_twin.jsonl`).  The detection PSF -- vectorial, unpolarised, NA 1.45 --
@@ -374,7 +380,60 @@ mirrored).  Δ is what the twin start's optimum is worse by, over the 20 beads:
   4× worse than three planes (8 against 2 mrad), as their first-order effect on a focused image vanishes at
   zero; the vortex keeps them at 4 mrad.  So precision is not what a single plane lacks; it is the sign.
 
+**Measured for scanned beams** (S3, November 2026, `benchmarks/uipsf/synthetic/scanned_single_plane.py`,
+results in `benchmarks/uipsf/results/scanned_single_plane.jsonl`; the model is `model/scanned.py`).  The
+excitation at 640 nm through NA 1.4 oil, SimuFLUX's fill, the same aberrations and mask offset as above; dyes
+behind an open detector, scanned 33 × 33 at 25 nm, N = 3·10⁴ (about 10⁴ counts in a Gaussian's scan), one
+background count per position.  KL is nats per emitter between the truth's expected scan and the
+alternative's, in one plane at focus; the fits are 20 emitters, the phase (order 4), the mask's centre and the
+emitters free, started from the truth and from the twin with the λ/4 held:
+
+| beam | twin, handedness flipped | twin, λ/4 held | fit from the twin (oil): Δ, nats | water: Δ |
+| --- | --- | --- | --- | --- |
+| Gaussian, circular | 0 | 327 | 0, **back at the truth** | 0, back at the truth |
+| vortex, circular | 2791 | 2865 | 0, back at the truth | 0, back at the truth |
+| top-hat, circular | 0.9 | 25 | 208, a poor local optimum | 366, poor local optimum |
+| half-moon, x along its line | 0 | 0 | 0, **at the twin** | 55, stays at the twin |
+
+- *The exact twin includes the handedness*: with it flipped, a Gaussian, a top-hat and a half-moon give the
+  same scan in focus (0–0.9 nats per emitter in oil; 8–29 in water, the mismatch breaking it weakly).
+- *A known circular handedness breaks it.*  A model with the λ/4 held cannot flip it, and that alone costs the
+  twin 327 nats per emitter for a Gaussian and 25 for a top-hat: from the twin the Gaussian's fit walks back to
+  the truth.  The handedness is known when the vortex's zero is dark (a vortex is dark only with one of the two,
+  below) or from the setup.  The top-hat's fit from the twin stops in a poor local optimum, as the tetrapod's
+  did above: **fit from both starts**.
+- *Linear polarisation keeps the twin*: the half-moon with x light ends at the twin, the even modes flipped and
+  the centre at −c, at the truth's objective.  It needs the even modes held, a vortex or circular scan of the
+  same path, or planes.
+- *The vortex breaks it outright* (its charge cannot flip), as in widefield; but in one plane its centre
+  trades with coma (CRLB 8·10⁻³ of the pupil radius against 2·10⁻³ in three planes; coma 14 against 4 mrad), so
+  a fit lands near the truth, not on it.
+- *Precision* (CRLB, 20 emitters): one plane determines every mode to 4–15 mrad and spherical to 14–22, about 2–4
+  × the CRLB of three planes at −300, 0, +300 nm of known beam defocus (the SLM's diversity; on the coverslip
+  the same as a stage).  Holding the even modes leaves the odd modes' CRLB unchanged except for the top-hat's
+  coma (6–8 → 4 mrad).  A half-moon's centre along its step line is not determined at all, the mask being the
+  same all along it: only the centre across the line (2·10⁻³) means anything.
+
+**What fills a vortex's zero** (`--zero`, the minimum within 100 nm of the axis against the crest, one cause at
+a time from a perfect beam; SimuFLUX's ε = 0.005 is the scale):
+
+| cause | zero / crest |
+| --- | --- |
+| none, or spherical 0.1 rad (symmetric) | 0 |
+| wrong handedness: dye, fluorescent bead, gold | 0.86, 0.76, 0.61 |
+| λ/4 off by 5° (χ = 40°) | 0.0069 |
+| 20, 40, 100 nm bead | 0.0029, 0.012, 0.073 |
+| astigmatism 0.1 rad | 0.0047 |
+| coma 0.1 rad | 0.0014 |
+| mask 0.05 of the pupil radius off | 0.0086 |
+
+So a 40 nm bead already fills the zero beyond SimuFLUX's ε: 20 nm beads are what the zero needs, or the bead's
+size fitted.  The three samples differ through E_z's weight (`model.scanned.sample_weights`: gold 0.65 of the
+in-plane components', a fluorescent bead's fixed dyes 0.85, a rotating dye 1).
+
 **Ways to break it without moving the stage**, in order of preference:
+0. **Circular light of known handedness** (measured above): free for a Gaussian beam and a vortex; a top-hat
+   needs both starts.
 1. **Hold the even modes from a widefield calibration of the objective** (step 1 above).  The twin is
    then not in the model, and the single plane learns the mask's parameters, the odd modes and
    corrections.  The diagnostic use (is the mask centred?) needs no more than this.
@@ -443,6 +502,107 @@ Module by module, as a sketch for discussion:
 
 **Platform.**  Nothing needs an operation CUDA, MPS and the CPU lack, if masks stay analytic (above).
 
+## 8a. The PhaseFLUX confocal (December 2026): what four bead scans said, and the plan
+
+### What was measured
+
+The lab's custom PhaseFLUX confocal, which records no optics in its files (Micro-Manager TIFFs: the scan step
+as galvo volts, `Confocal-StepX/Y`, times 1324 / 1907 nm per V; each plane's stage `z_pos`; the SLM's label,
+`KopinSLM-Label`).  Excitation 640 nm: laser - iris Ø 1.1 mm - SLM - f250 - f500 - scanner - scan lens f100 -
+tube lens f200 - objective f1.8, NA 1.45 oil.  Detection: objective - tube lens - scan lens - scanner,
+dichroic - f75 - pinhole (Ø 2 mm, open) - f100 - f30 - APD Ø 180 µm.  So SLM to back aperture ×4 (1 NA unit
+0.45 mm at the SLM, the back aperture's radius 2.61 mm), sample to pinhole ×83.3, pinhole to APD ×0.3, sample
+to APD ×25: the APD is the pinhole, 7.2 µm in the sample.  One bead per scan:
+
+| scan | pattern | planes | ½ deviance per position | NA (the iris) | lit aberration |
+| --- | --- | --- | --- | --- | --- |
+| gauss | SLM bypassed, Gaussian beam | 41, ±2 µm | 3.54 | 0.946 | 17 nm RMS, Strehl 0.97 |
+| patx | half-moon (x donut) | 21, ±1 µm | 0.65 | 1.101 | 10 nm, 0.99 |
+| zpat29px | top-hat (z donut) | 21, ±1 µm | 1.05 | 1.210 | 13 nm, 0.98 |
+| patz | top-hat, another bead | 11, ±1 µm | 0.68 | 1.204 | 12 nm, 0.99 |
+
+Scripts in `benchmarks/uipsf/real/`: `confocal_gauss_stack.py` (the fit, `--redraw-pupil` and `--redraw-tilt`
+from the saved parameters), `confocal_report.py` (a PDF per scan), `confocal_aberrations.py` (the fits'
+phases on common discs), `tophat_iris_study.py` (the iris away from the SLM, simulated) and
+`confocal_beam_path.py` (the unfolded path); the result lines in `results/confocal_gauss_stack.jsonl` and
+`results/confocal_slm_stacks.jsonl`.
+
+### What the model needed
+
+- **The iris as a Fresnel shadow, not a hard disc.**  It sits 40-50 mm before the SLM, in the collimated beam
+  (Fresnel number ≈ 10): a soft disc propagated to the SLM by the angular spectrum (`FresnelIris`), its
+  magnitude and phase on the pupil.  At +45 mm (forward, uipsf's exp(2πi k_z z)) it won every scan, gauss
+  from 657 567 to 583 817; −45 mm lost (770 314).  Its phase is 0.015 waves RMS, mostly defocus: left out of
+  the model it would be read as aberration.
+- **The APD as an effective disc of 3.6 µm in the sample** (90 µm at ×25), not its nominal 7.2: profiled,
+  and open why (the APD out of focus behind the relay, a relay not quite ×0.3, a smaller sensitive area).
+- A Gaussian fill, photons and bleaching per plane, elliptical polarisation, the SLM pattern's centre, radius
+  and step (top-hat) or centre, rotation and step (half-moon), all learnt.
+
+### What it said
+
+- **The focus tilts because the beam enters the objective off axis**: the iris sits 0.17-0.22 mm off the
+  objective's axis at the back aperture (in y).  The tilt measured from the beam's core (within 0.5 µm,
+  slopes over ±0.8 µm) agrees with the model within 4 nm/µm (gauss +96 against +92 nm/µm in y) and falls to
+  −4 to +16 with the beam put on the axis in the model: not coma.  The whole field's centre is pulled by the
+  out-of-focus halo 0.5-1 µm from the beam, at the scan field's edge, where data and model differ by a few
+  per cent of the halo -- pixel by pixel within the noise (½ deviance 0.7 in every plane), 20 nm in a
+  centroid.  What the halo misses is open: the scan's distortion at the edge, or the shadow's detail.
+- **The top-hat's step is 1.15-1.18 π on both beads**, above π: the SLM's phase calibration at 640 nm.  A step
+  above π moves the zero along z (about −100 nm per 0.1 π) rather than filling it.
+- **Top-hat and iris are centred on each other** within 0.03 pupil radii (0.08 mm at the back aperture,
+  20 µm at the SLM).  The top-hat's radius is 0.69 of the lit radius against the design's 0.71.
+- **The iris away from the SLM** (`tophat_iris_study.py`, an ideal objective): with the top-hat's radius
+  retuned the zero stays at ~0.01 % to 800 mm; untuned it costs 0.2 % at 45 mm and 5 % at 800 mm, and the
+  tolerance is ±0.005 pupil radii for < 0.1 %.  A low-NA camera in the first image plane can tune the
+  radius, with a bias of 0.2-0.5 % at the objective.
+- **The aberrations** on a common disc (gauss's lit disc, NA 0.95; `confocal_aberrations.py`): the three SLM
+  scans agree (astig 0 −4 nm, coma y +3 to +4, coma x +1 to +3, spherical +2.7, trefoils ~0); gauss differs
+  (coma y +12, coma x −7, astig 45 +6, astig 0 0).  Coma y's difference is explained by a different
+  spherical (+35 to +46 nm over the whole pupil) about the objective's axis seen by the off-centre lit disc
+  -- a collimation or depth that differs between the bypass and the SLM path, or the days; not by where the
+  beam enters (that would need 0.3-0.6 mm, against 0.04 mm between the fitted irises).  Astig 45 and half
+  of coma x stay a path's own.
+
+### The plan (decided with Jonas, 2026-12-03)
+
+Purpose as in C4: characterising and aligning the beam, by the lab every day and by others later; no
+localisation from raster scans.
+
+1. **The microscope's optical path, as an option of its database entry** (`docs/microscope-database.md`,
+   "Optical paths"): each path's elements at their real positions, parsed once by paraxial ray matrices into
+   the effective numbers the model takes -- the SLM-to-back-aperture magnification, the iris's NA and its
+   distance from the nearest pupil plane, the detector back-projected into the sample, the relays'
+   collimation.  **The model stays the effective one**: the fit never traces the path, and without a path
+   the same fields are typed.  The path also draws the figure of `confocal_beam_path.py` for any microscope,
+   for the report and for discussions, and keeps, with the entry's dated versions, a record of each
+   re-alignment.  Worth having only if it does not slow the work: it is the first step because the numbers
+   above check it (×4, 0.45 mm per NA, ×83.3, ×25), and the rest does not wait for it.
+2. **uipsf**: the iris shadow as a component of the excitation beam (an aperture at a distance before a
+   pupil plane); the benchmark's fit as `workflows/scan_beads.py` -- photons and bleaching per plane, the
+   detector as a disc, the Hessian's errors, the core's tilt, the alignment in µm at any plane the path
+   names; recovered to the CRLB on simulated scans, then the four scans' numbers above again.
+3. **SMAPpy: *scanned* as a source in the PSF calibration window**, the form below switching to its samples
+   (a bead z stack, a single plane) and methods (open detector, confocal), the other modes' forms
+   untouched; Qt-free entries in `calibrate/psf_methods.py` as the others are, so a run without the window
+   (a chain, a script) is the same.  If it would crowd the window, a plugin of its own on the same
+   entries.  Reading: Micro-Manager TIFFs with the scanner's volts-to-nm and the SLM's label from the
+   microscope entry, `.msr` through `io/msr.py`.
+4. **The report**: the PDF's pages as the window's results (fit quality; the pupil map in µm at the back
+   aperture and at the SLM, ÷4, and after the f250-f500 relay ÷2; planes and side views; the tilt; the
+   pupil and its Zernikes), exported as a PDF.
+5. **A log per microscope**: each day's numbers -- iris and pattern offsets, step, radius, coma and
+   spherical on a fixed disc, the detector's offset -- over time, marked at the entry's versions, so drift
+   shows before a measurement suffers.
+6. **Export**: a model file as the widefield one (`export/model_file.py`) with a modality field, the beam's
+   parameters and the path; SimuFLUX reads it later.
+7. **Several scans in one fit**: the objective's phase shared, a term per path (bypass, SLM), as the
+   comparison above asks.
+
+Open: why the APD acts as 90 µm; patx's NA 1.10 against the top-hats' 1.21; patx's x tilt, which no
+alignment in the model explains; the halo at the field's edge.  Needed from the lab: the elements'
+positions along each path and their clear apertures, roughly to start.
+
 ## 9. Suggested milestones
 
 Each one ends, as uipsf's do, in parameters recovered from simulated data to their CRLB, then real data.
@@ -450,12 +610,65 @@ Each one ends, as uipsf's do, in parameters recovered from simulated data to the
 | | what | data | depends on |
 | --- | --- | --- | --- |
 | S1 | analytic phase masks, detection side: tetrapod and double helix; centre, rotation, scale, α held, each freeable as a diagnostic | simulated z stacks; widefield beads with a mask | the builder |
-| S2 | excitation focusing: fields, input beam, Jones pupil, normalisation; the oracle | Leutenegger's library through SimuFLUX, PyFocus, as fixtures | S1 for the masks |
-| S3 | beam scans with an open detector: Gaussian, vortex, top-hat, half-moon; bead size; w_z; ε's causes.  **First: the single-plane study (§7a)** -- which parameters one plane determines, with and without held even modes and with SLM defocus diversity, by Fisher information on simulations | simulated, then 20–40 nm fluorescent and 80 nm gold scans | S2 |
+| S2 | excitation focusing: fields, input beam, Jones pupil, normalisation; the oracle.  **Built** (`model/excitation.py`) | Leutenegger's library through SimuFLUX, as fixtures (`scripts/uipsf/make_oracles_focus.py`) | S1 for the masks |
+| S3 | beam scans with an open detector: Gaussian, vortex, top-hat, half-moon; bead size; w_z; ε's causes.  **First: the single-plane study (§7a)** -- which parameters one plane determines, with and without held even modes and with SLM defocus diversity, by Fisher information on simulations.  **Model and single-plane study built** (November 2026, `model/scanned.py`, §7a); real scans next | simulated, then 20–40 nm fluorescent and 80 nm gold scans | S2 |
 | S4 | scanned single molecules: one shared height, a factor per line, blinking and bleaching masked, fixed dipoles as an option | simulated, then molecules on glass | S3 |
-| S5 | confocal: pinhole, product, λ_em, shared OPD Zernikes, scanner geometry, dead time | Abberior confocal bead scans (`.msr`) | S3 |
+| S5 | confocal: pinhole, product, λ_em, shared OPD Zernikes, scanner geometry; dead time later.  **Next, before S4** (C1-C4 below) | Abberior confocal bead scans (`.msr`) and a custom microscope without metadata | S3 |
 | S6 | ISM: SPAD elements as channels on a lattice | a SPAD-array dataset (Vicidomini lab, BrightEyes) | S5 |
 | later | user masks as images | | S1 |
+
+**Confocal raster scans first (decided November 2026).**  The next application is confocal-like raster scans,
+and its purpose is **characterising the beam** -- its aberrations, polarisation, fill and the pinhole's
+alignment -- not localising molecules in raster images; that may stay the only use.  So S5's confocal model
+comes before S4, and the output is a report of the beam, not a spline for SMAPpy's fitter.  The steps:
+
+- **C1, the confocal model** (**built**, `model/confocal.py`; architecture.md): μ(r_s) = N·I_exc(r_e − r_s)·D(r_e − r_s) + b, D the emission PSF at λ_em (a
+  `VectorPSF` intensity) convolved with the pinhole's disc back-projected into the sample (its size in Airy
+  units of λ_em/NA, its offset learnable), descanned.  One pupil for both paths, Zernikes in nm of OPD turned
+  into phase at each wavelength; path terms only if the data ask.  Checked in its limits (pinhole → 0:
+  I_exc·I_em; pinhole → ∞: S3's open detector) and against SimuFLUX's confocal model with its E_z and its
+  wavelength corrected.
+- **C2, reading scans:** Abberior `.msr` images with their scan step from the metadata, and a custom microscope
+  with **no metadata**, whose scan step (and wavelengths, NA, pinhole) are typed: every acquisition setting
+  must be enterable by hand.  Beads found by SMAPpy's bead detection and cut out; one plane or an xyz stack;
+  the bidirectional line shift as a parameter.  The detectors are APDs with dead times under 100 ns, run
+  below saturation: **dead time is not modelled** for now (scanned-psfs.md §5 keeps it as a later option).
+
+  **A first look at real data (2026-11-06,** `benchmarks/uipsf/real/confocal_bead.py`, its runs in
+  `results/confocal_bead.jsonl`): one 120 nm bead on an Abberior system, oil objective NA 1.4, medium 1.38,
+  640 → ~680 nm, 30 nm pixels -- a donut overview and a 7-plane filled-beam stack 200 nm apart, fitted
+  together through one pupil phase (Noll 5-11), each scan its own bead.  What it said:
+  - *Handedness* +1 by 340 nats on the donut alone, the same from three starts: circular light of known
+    handedness is decidable from one plane, as §7a predicts.
+  - *The beam is flat*: a free Gaussian fill ran off to a top-hat; a flat beam beats SimuFLUX's 2.15 by 34-43.
+    With the minimal pupil (γ = 0) the learnt NA is 1.37 at 1 AU (90 nats), just below the medium's 1.38 --
+    a cut by the medium or a smaller aperture, not told apart.
+  - *Pinhole* 1 AU over 0.87 by 70-200, all from the stack; the donut alone prefers 0.87 by 93.
+  - *Aberrations*: coma y 0.3 rad and spherical 0.15-0.23 hold in every fit; coma x and trefoil trade with
+    the pinhole and between the scans.  A learnt vortex centre trades with coma (0.14 pupil radii against
+    0.28 rad) and left the aperture in two of twelve fits: hold it centred until a scan separates them.
+  - *The two scans disagree*: sharing the pupil costs the donut 58-200 nats against fitting it alone -- the
+    donut's own path (the vortex plate) or something the model misses.
+  - *The misfit*: at 400-600 nm defocus the model draws a ring with a dark middle where the data show a
+    filled disc; neither the fill nor the NA nor the pinhole removes it.  Suspects: the thin-bead approximation
+    at 120 nm, too few modes, or the stack's z step.  Line-to-line stripes (the file's "vibrations") remain in
+    the residuals: the line shift is still to model.
+  - *How far a stack is worth taking*: at 1 AU a bead keeps 14-22 % of its in-focus counts at 600 nm, 5-8 % at
+    1 µm and 2-3 % at 1.5 µm, there spread over a few µm against the background: ±1 µm in 100 nm steps carries
+    the information, the planes beyond little.
+  The joint fit is L-BFGS through autograd over two `ForwardModel` s, outside the solver; a model of several
+  scans sharing parameters is the step that brings it in.
+- **C3, simulations, then the lab's example data** (to come): recovered to the CRLB with §7a's rules -- the
+  even modes held from a widefield calibration or two to three planes for linear light, one plane for
+  circular light of known handedness.
+- **C2-C4 on the PhaseFLUX confocal** (December 2026): §8a, its findings and the plan.
+- **C4, the report:** the beam's parameters with their CRLBs, the pupil, the scan against the model and the
+  residuals, the pinhole's offset.  The PSF calibration window's *modality* choice comes with it, not before.
+  **Later, a check of the descanning** (Jonas, November 2026): the pinhole's offset fitted per bead (an
+  emitter-scope ``pinhole.offset`` beside the shared one) and plotted against where the bead is in the field.
+  A perfect descan gives one offset everywhere; a constant offset is a misaligned pinhole; an offset growing
+  with the distance from the scan's centre is a descan whose gain or rotation does not match the scan's.  It
+  waits for data with beads spread over the field.
 
 **S1 paused (November 2026).**  The mask machinery is built and tested (`model/mask.py`, the model file,
 `start_from`, the twin study §7a), and fitted on real double-helix beads (§6), but it is not in the GUI.  The

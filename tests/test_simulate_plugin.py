@@ -150,8 +150,10 @@ def test_two_colour_pores_as_a_split_camera_are_fitted_by_the_two_colour_fitter(
     fit.output = OutputSettings(path=str(tmp_path / "pores.hdf5"))
     fit.camera = CameraSettings(conversion=0.5, offset=100.0, pixelsize_um=0.1)
     updates = fitter.react("source.path", fit)
-    assert updates["transform.path"] == str(tmp_path / "pores_2ct.h5")
-    fit.transform.path = updates["transform.path"]
+    assert updates["model.registration.path"] == str(tmp_path / "pores_2ct.h5")
+    assert updates["model.registration.map"] == "file"           # taken, not measured
+    fit.model.registration.path = updates["model.registration.path"]
+    fit.model.registration.map = updates["model.registration.map"]
     locs = fitter.run(Context(), fit).locs
     got, want = [], []
     for f in np.unique(locs["frame"]):
@@ -245,8 +247,8 @@ def _dual_calibration(path, main_channel="upper", split=32, shape=(64, 64)):
 
     shift = split if main_channel == "upper" else -split
     transformation = np.array([[1., 0., -0.37], [0., 1., -shift + 0.21], [0., 0., 1.]])
-    geometry = {"layout": "up-down", "main_channel": main_channel, "split_position": split,
-                "image_shape": list(shape), "coordinate_system": "camera-chip"}
+    from smappy.calibrate.dual import split_geometry
+    geometry = split_geometry("up-down", main_channel, shape, split_position=split)
     save_dual_color_calibration(path, DualColorCalibration(
         spline(0.6), spline(-0.6), transformation, geometry, {}))
     return path
@@ -278,8 +280,8 @@ def test_a_split_camera_with_a_dual_calibration_takes_its_halves_and_registratio
     made = Simulate().run(Context(), settings)
     assert open_stack(made.written).shape == (64, 64)
     truth = made.files[0][0]
-    # the truth where the fit puts it: in the main (lower) half's own pixels, from its corner
-    assert 0 <= truth["y_nm"].min() and truth["y_nm"].max() < 3200
+    # the truth where the fit puts it: on the chip, in the main (lower) half
+    assert 3200 <= truth["y_nm"].min() and truth["y_nm"].max() < 6400
     # the calibration carries the registration: none written, Spline 3D 2C takes it
     assert recipe_transform(made.written) is None
     assert recipe_calibration(made.written) == ("dual", str(calibration))

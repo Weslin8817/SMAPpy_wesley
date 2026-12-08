@@ -4,6 +4,7 @@ import os
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from smappy import plugins
@@ -14,6 +15,7 @@ from smappy.assistant.tools import INSTRUCTIONS, Assistant, Image, ToolError
 # a small simulation: a second or so for everything a test does with it
 SIMULATION = {"n_frames": 5000}
 STATISTICS = "Analysis/Measure/Localization Statistics"
+CLUSTERS = "Analysis/Regions/Find clusters"
 
 
 def simulated(tmp_path, mode="act"):
@@ -74,25 +76,75 @@ def test_a_setting_the_plugin_does_not_have_is_refused_with_the_ones_it_has(tmp_
         a.call("session_state", {"verbose": True})
 
 
-def test_files_are_written_under_the_output_folder_and_nowhere_else(tmp_path):
+def test_files_are_written_where_the_user_asks_but_only_data_and_never_in_system_folders(tmp_path):
+    """A picture saved where the user chose had been refused as outside the
+    output folder (2026-11), and the script written around it overwrote the
+    user's pictures."""
     a = simulated(tmp_path)
-    with pytest.raises(ToolError, match="outside the output folder"):
-        a.call("run_plugin", {"path": "File/Export/Image",
-                              "settings": {"path": str(tmp_path / "elsewhere.png")}})
+    a.call("run_plugin", {"path": "File/Export/Image",
+                          "settings": {"path": str(tmp_path / "elsewhere" / "view.png")}})
+    assert (tmp_path / "elsewhere" / "view.png").is_file()
     with pytest.raises(ToolError, match="writes a file"):
         a.call("run_plugin", {"path": "File/Export/Image"})
     a.call("run_plugin", {"path": "File/Export/Image", "settings": {"path": "view.png"}})
     assert (tmp_path / "out" / "view.png").is_file()
-    with pytest.raises(ToolError, match="outside"):
-        a.call("save", {"path": "../escaped.h5"})
+    # never a script or a setting, never in a hidden or a system folder
+    for path in (tmp_path / "run.sh", Path.home() / ".zshrc.png",
+                 Path.home() / "Library" / "LaunchAgents" / "x.png", Path("/etc/x.png")):
+        with pytest.raises(ToolError, match="SMAPpy writes only|hidden|system"):
+            a.call("run_plugin", {"path": "File/Export/Image", "settings": {"path": str(path)}})
     exporting = ("steps:\n  - plugin: File/Export/Image\n    values: {path: %s}\n")
-    with pytest.raises(ToolError, match="outside"):
-        a.call("run_chain", {"chain": exporting % (tmp_path / "chain.png")})
     with pytest.raises(ToolError, match="absolute"):
         a.call("run_chain", {"chain": exporting % "chain.png"})
-    a.call("run_chain", {"chain": exporting % (tmp_path / "out" / "chain.png")})
-    assert (tmp_path / "out" / "chain.png").is_file()
+    a.call("run_chain", {"chain": exporting % (tmp_path / "chain.png")})
+    assert (tmp_path / "chain.png").is_file()
     assert Path(a.call("save", {"path": "table.h5"})["saved"]).is_file()
+
+
+def test_a_file_there_is_kept_without_a_window_and_overwritten_only_on_the_users_word(tmp_path):
+    a = simulated(tmp_path)
+    theirs = tmp_path / "theirs.png"
+    theirs.write_bytes(b"the user's picture")
+    answer = a.call("run_plugin", {"path": "File/Export/Image", "settings": {"path": str(theirs)}})
+    # no window to ask in: kept, and the picture written under the next free name
+    assert theirs.read_bytes() == b"the user's picture"
+    assert (tmp_path / "theirs_2.png").is_file() and "theirs_2.png" in answer["files"][0]
+    # SMAPpy's dialog: the user's click, whatever the model says
+    asked = []
+    a.ask_overwrite = lambda paths: asked.append(paths) or "cancel"
+    with pytest.raises(ToolError, match="cancelled"):
+        a.call("run_plugin", {"path": "File/Export/Image",
+                              "settings": {"path": str(theirs)}, "confirm": True})
+    assert asked and theirs.read_bytes() == b"the user's picture"
+    a.ask_overwrite = lambda paths: "overwrite"
+    answer = a.call("run_plugin", {"path": "File/Export/Image", "settings": {"path": str(theirs)}})
+    assert theirs.read_bytes() != b"the user's picture" and "agreed" in answer["files"][0]
+    # written now, it is the session's: written again without asking
+    a.ask_overwrite = lambda paths: pytest.fail("asked about a file the session wrote")
+    a.call("run_plugin", {"path": "File/Export/Image", "settings": {"path": str(theirs)}})
+
+
+def test_the_data_is_never_overwritten_and_a_calibration_goes_beside_its_beads(tmp_path):
+    """A calibration saved beside its beads had been refused (2026-11)."""
+    import shutil
+    a = simulated(tmp_path)
+    a.ask_overwrite = lambda paths: "overwrite"          # even then
+    data = tmp_path / "data"
+    data.mkdir()
+    shutil.copy(a.call("save", {"path": "table.h5"})["saved"], data / "measured.h5")
+    a.call("load", {"path": str(data / "measured.h5")})
+    a.call("save", {"path": str(data / "measured_drift.h5")})          # beside it: new
+    assert (data / "measured_drift.h5").is_file()
+    a.call("save", {"path": str(data / "measured_drift.h5")})          # its own, again
+    with pytest.raises(ToolError, match="open in the session"):
+        a.call("save", {"path": str(data / "measured.h5")})            # the data itself
+    from smappy import plugins
+    beads = tmp_path / "beads" / "stack1"
+    beads.mkdir(parents=True)
+    cls = plugins.get("Localize/PSF calibration")
+    settings = a._settings(cls, {"stacks": str(beads),
+                                 "save_as": str(beads.parent / "stack1_3Dcal.h5")})
+    assert a._writes(cls, settings) == [beads.parent / "stack1_3Dcal.h5"]
 
 
 def test_a_plugins_question_comes_back_before_it_runs_and_confirm_runs_it(tmp_path,
@@ -135,6 +187,43 @@ def test_figures_and_the_picture_come_back_as_png(tmp_path):
     assert a.call("picture", {"pixelsize_nm": 40}).png.startswith(b"\x89PNG")
     with pytest.raises(ToolError, match="no result"):
         a.call("figure", {"result": "r999"})
+
+
+def test_held_bytes_counts_an_array_once_through_views_and_closures_not_the_shared():
+    from smappy.assistant.tools import held_bytes
+    big = np.zeros(1_000_000)                  # 8 MB
+    view = big[::2]
+
+    def draw():
+        return big.sum() + view.sum()
+    result = {"plot": draw, "parts": [view, big[10:]], "small": np.zeros(10)}
+    assert held_bytes(result) == big.nbytes + 80
+    assert held_bytes(result, shared={id(big)}) == 80
+
+
+def test_heavy_results_are_let_go_past_the_memory_limit_and_can_be_forgotten(
+        tmp_path, monkeypatch):
+    """Issue #172: fifty kept PSF calibrations, gigabytes each, took a GUI to
+    71 GB.  Results are held to MAX_RESULT_BYTES, the newest always kept."""
+    from smappy.assistant import tools
+    a = simulated(tmp_path)
+    monkeypatch.setattr(tools, "held_bytes", lambda result, shared=(): 2 ** 30)
+    ids = [a.call("run_plugin", {"path": STATISTICS})["result"] for _ in range(4)]
+    assert [k.id for k in a.results] == ids[-2:]          # 2 GB: two of 1 GB
+    with pytest.raises(ToolError, match="let go.*run it again"):
+        a.call("figure", {"result": ids[0]})
+    state = a.call("session_state", {})
+    assert state["results_kept"]["n"] == 2
+    assert state["results_kept"]["memory_mb"] == 2048
+    with pytest.raises(ToolError, match="no kept result r999"):
+        a.call("forget_results", {"results": ["r999"]})
+    gone = a.call("forget_results", {"results": [ids[-2]]})
+    assert gone["forgotten"] == [ids[-2]] and gone["freed_mb"] == 1024
+    assert a.call("forget_results", {})["kept_n"] == 0
+    monkeypatch.setattr(tools, "held_bytes", lambda result, shared=(): 5 * 2 ** 30)
+    one = a.call("run_plugin", {"path": STATISTICS})["result"]
+    assert [k.id for k in a.results] == [one]            # over the limit, still kept
+    assert a.call("figure", {"result": one}).png.startswith(b"\x89PNG")
 
 
 def test_a_chain_is_validated_tried_and_saved_where_the_tree_finds_it(tmp_path,
@@ -269,13 +358,33 @@ def test_the_server_answers_initialize_list_and_call_as_mcp_says(tmp_path):
         {"jsonrpc": "2.0", "method": "notifications/initialized"})) is None
     listed = _ask(server, "tools/list")["result"]["tools"]
     # headless there is no view to move, no window and no menu: `show`,
-    # `open_plugin`, `open_window` and the actions are the GUI's
+    # `open_plugin`, `open_window`, the actions, reading the windows and a guide are the GUI's
     assert {t["name"] for t in listed} == set(Assistant.specs()) - {
-        "show", "open_plugin", "open_window", "list_actions", "do_action"}
+        "show", "open_plugin", "open_window", "list_actions", "do_action",
+        "read_gui", "set_gui", "focus_gui", "write_guide", "read_guide"}
     called = _ask(server, "tools/call", {"name": "list_plugins",
                                          "arguments": {"prefix": "Analysis/Drift"}})
     assert not called["result"]["isError"]
     assert "Analysis/Drift/RCC" in called["result"]["content"][0]["text"]
+
+
+def test_a_long_page_comes_back_as_its_outline_and_one_section_on_request(tmp_path):
+    from smappy.assistant.tools import LONG_PAGE
+    a = Assistant(output=tmp_path)
+    outline = a.call("read_doc", {"path": "Panels/Render tab"})
+    assert len(outline) < LONG_PAGE and "## What it does" in outline
+    assert "read_doc(path, section=...)" in outline and "- Controls (" in outline
+    controls = a.call("read_doc", {"path": "Panels/Render tab", "section": "controls"})
+    assert controls.startswith("## Controls") and "## References" not in controls
+    # a phrase under no heading of its own: the section that says it
+    said = a.call("read_doc", {"path": "Panels/Render tab", "section": "Copy settings"})
+    assert "Copy settings" in said and len(said) < len(outline)
+    assert len(a.call("read_doc", {"path": "Panels/Render tab", "section": "all"})) > LONG_PAGE
+    # a short page is whole, as before
+    short = a.call("read_doc", {"path": "Analysis/Process/Collapse by id"})
+    assert "read_doc(path, section=...)" not in short and short.count("\n## ") >= 2
+    with pytest.raises(ToolError, match="no section"):
+        a.call("read_doc", {"path": "Analysis/Drift/RCC", "section": "zzz-nothing"})
 
 
 def test_a_refused_call_is_a_tool_error_the_model_reads_not_a_protocol_error(tmp_path):
@@ -317,6 +426,155 @@ def test_a_real_mcp_client_lists_the_tools_and_gets_a_picture(tmp_path):
     assert gui_only >= {"show", "open_plugin", "open_window"}
     assert names == set(Assistant.specs()) - gui_only
     assert not picture.is_error and picture.content[0].type == "image"
+
+
+def test_own_code_is_recorded_in_the_history_and_the_log_with_its_script(tmp_path):
+    """Recorded in suggest mode too: it is a record of what was done, not a
+    change to the data, and the user should see it in either mode."""
+    a = simulated(tmp_path, mode="suggest")
+    a.own_code = tmp_path / "assistant" / "own-code.md"
+    script = tmp_path / "ratio.py"
+    script.write_text("print('ratio of cluster sizes')\n")
+    answer = a.call("record_own_code", {
+        "what": "ratio of cluster sizes between the halves of the field",
+        "why": "Compare groups compares files, not halves of one",
+        "used": [CLUSTERS], "script": str(script)})
+    entry = a.session.history[-1]
+    assert entry["what"] == "own code" and "halves of the field" in entry["text"]
+    assert "Compare groups compares files" in entry["text"]
+    assert entry["used"] == [CLUSTERS] and entry["script"] == str(script)
+    log = Path(answer["file"]).read_text()
+    assert "## " in log and f"- built on: {CLUSTERS}" in log
+    copy = Path(answer["copy"])
+    assert copy.parent == a.own_code.parent / "own-code"
+    assert copy.read_text() == script.read_text()
+    a.call("record_own_code", {"what": "a figure", "why": "a layout for a paper"})
+    assert Path(answer["file"]).read_text().count("\n## ") == 2          # appended
+    assert "- built on: no plugin" in Path(answer["file"]).read_text()
+    with pytest.raises(ToolError, match="list_plugins"):
+        a.call("record_own_code", {"what": "x", "why": "y", "used": ["Analysis/Nope"]})
+    with pytest.raises(ToolError, match="why no plugin"):
+        a.call("record_own_code", {"what": "x", "why": " "})
+
+
+def test_the_best_plugins_found_come_with_settings_a_run_takes(tmp_path):
+    a = simulated(tmp_path)
+    found = a.call("find_plugins", {"query": "find clusters dbscan"})
+    sketched = [f for f in found if "settings" in f]
+    assert sketched == [f for f in found if f["kind"] == "plugin"]      # every one
+    clusters = next(f for f in sketched if f["path"] == CLUSTERS)
+    fields = a.call("describe_plugin", {"path": CLUSTERS})["fields"]
+    names = [n for n in clusters["settings"] if n != "..."]
+    assert names and all(n in fields for n in names)
+    # the defaults as given run as they are
+    settings = {n: v for n, v in clusters["settings"].items() if n != "..."}
+    assert a.call("run_plugin", {"path": CLUSTERS, "settings": settings})["result"]
+
+
+def test_a_word_the_query_negates_counts_for_nothing():
+    """"Without beads" once put the bead plugins above COMET and RCC."""
+    assert index.search("drift correction without beads") == index.search("drift correction")
+    assert index.search("drift correction, no fiducials or beads") == index.search(
+        "drift correction")
+    assert index.wanted_words("clusters without noise in the nucleus") == ["clust", "nucleus"]
+    top = [e["path"] for e in index.search("drift correction without beads", 4)]
+    assert "Analysis/Drift/COMET" in top and "Analysis/Drift/RCC" in top
+
+
+def test_the_function_index_finds_what_code_of_ones_own_would_rewrite():
+    """An agent wrote in numpy which beads to trust and a table collapsed
+    per id; the functions that do it are found by the question's words."""
+    a = Assistant()
+    found = a.call("find_functions", {"queries": [
+        "which beads are bad", "combine localizations of a group into one row",
+        "link localizations into tracks"]})
+    assert [f["query"] for f in found] == ["which beads are bad",
+                                           "combine localizations of a group into one row",
+                                           "link localizations into tracks"]
+    names = [[e["name"] for e in f["found"][:5]] for f in found]
+    assert "smappy.beads.select_beads" in names[0]
+    assert "smappy.group.combine" in names[1]
+    assert "smappy.tracking.link.link_tracks" in names[2]
+    beads = next(e for e in found[0]["found"] if e["name"] == "smappy.beads.select_beads")
+    assert beads["signature"].startswith("(t, positions, bead, names=None, *, knot=10.0")
+    assert beads["doc"] == "Choose the beads and fit the drift they agree on."
+    # a name it gives is one read_source takes
+    assert "def select_beads" in a.call("read_source", {"name": beads["name"]})["text"]
+
+
+def test_the_function_index_leaves_out_the_private_the_gui_and_the_plugin_classes():
+    from smappy.assistant import functions
+    names = [e.name for e in functions.entries()]
+    assert not [n for n in names if any(p.startswith("_") for p in n.split("."))]
+    assert not [n for n in names if n.startswith(("smappy.gui.", "smappy.assistant."))]
+    clusters = [e for e in functions.entries() if e.name.startswith("smappy.plugins.clusters.")]
+    assert clusters and all(e.kind == "function" for e in clusters)
+    assert "smappy.plugins.clusters.dbscan" in {e.name for e in clusters}
+
+
+def test_a_docstrings_first_sentence_is_not_its_first_line_nor_cut_at_an_abbreviation():
+    from smappy.assistant.functions import first_sentence
+    assert first_sentence("Each bead's offset\nand one spline.  Then more.") == \
+        "Each bead's offset and one spline."
+    assert first_sentence("Voronoi (Levet et al. 2015), e.g. this.  Next") == \
+        "Voronoi (Levet et al. 2015), e.g. this."
+    assert first_sentence("A label per point, 1, 2, ...; -1 none.\n\nMore.") == \
+        "A label per point, 1, 2, ...; -1 none."
+
+
+def test_the_function_index_imports_nothing_it_lists():
+    """Parsed, never imported: torch and the GUI stay unloaded."""
+    import subprocess
+
+    import smappy
+    code = ("import sys; from smappy.assistant import functions; "
+            "assert functions.search('which beads are bad'); "
+            "print(sorted(m for m in sys.modules if m.split('.')[0] in "
+            "('smappy', 'numpy', 'scipy', 'torch', 'PySide6')))")
+    env = {**os.environ, "PYTHONPATH": str(Path(smappy.__file__).parents[1])}
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True,
+                         text=True, check=True).stdout
+    assert eval(out) == ["smappy", "smappy.assistant", "smappy.assistant.functions",
+                         "smappy.assistant.index"]
+
+
+def test_the_instructions_put_the_plugins_first_and_name_tools_that_exist():
+    assert "Plugins first" in INSTRUCTIONS
+    for name in ("find_plugins", "find_functions", "record_own_code", "run_plugin",
+                 "validate_chain"):
+        assert name in INSTRUCTIONS and name in Assistant.specs()
+
+
+def test_the_instructions_fit_where_claude_code_cuts_them_with_the_guis_note():
+    """Claude Code keeps the first 4096 characters of a server's
+    instructions; the GUI's note and where the code is had been cut off."""
+    pytest.importorskip("PySide6")
+    from smappy.assistant.tools import INSTRUCTIONS_LIMIT, source_note
+    from smappy.gui.assistant_server import GUI_NOTE
+    # a Windows user's site-packages is longer than this checkout's path
+    margin = 120
+    assert len(INSTRUCTIONS + source_note() + GUI_NOTE) + margin <= INSTRUCTIONS_LIMIT
+
+
+def test_find_plugins_takes_several_phrasings_and_answers_with_the_sentences(tmp_path):
+    a = Assistant(output=tmp_path)
+    hits = a.call("find_plugins", {"queries": ["drift from selected origamis",
+                                               "undrift from picked"]})
+    top = hits[0]
+    assert top["path"] == "Analysis/Drift/Fiducials" and top["found_by"] == 2
+    assert top["matches"] and "settings" in top
+    assert a.call("find_plugins", {"query": "Ripley's K"})[0]["path"] == \
+        "Analysis/Measure/Spatial statistics"
+    with pytest.raises(ToolError, match="queries"):
+        a.call("find_plugins", {})
+
+
+def test_the_assistants_folder_holds_the_plugin_catalog(tmp_path):
+    from smappy.assistant import launch
+    launch.prepare_folder(tmp_path)
+    text = (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
+    assert "@@" not in text
+    assert "\nAnalysis/Drift/RCC [RCC drift correction]: " in text
 
 
 def test_a_missing_tool_is_noted_for_the_developers_and_goes_with_a_bug_report(tmp_path):
@@ -435,3 +693,83 @@ def test_in_suggest_mode_loading_an_image_and_colouring_a_layer_are_proposals(tm
         a.carry_out(proposal.id)
     assert any(im.name == "wf.tif" for im in a.session.images)
     assert a.session.layers[0].get_display().lut == "green"
+
+
+# ---------------------------------------------------------- the drawn ROI
+
+def test_the_drawn_roi_is_reported_apart_from_the_roi_managers_and_set_by_a_tool(tmp_path):
+    a = simulated(tmp_path)
+    state = a.call("session_state")
+    assert state["roi"] is None and state["roi_manager_rois"] == 0
+    (x0, x1), (y0, y1) = state["extent_nm"]["x"], state["extent_nm"]["y"]
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    drawn = a.call("set_roi", {"kind": "rect",
+                               "points": [[x0, y0], [cx, cy]]})["roi"]
+    assert drawn["kind"] == "rect" and drawn["corners"][1] == [round(cx, 1), round(cy, 1)]
+    whole = state["layers"][0]["shown"]
+    assert 0 < drawn["shown_in_roi"][0] < whole
+    assert a.call("session_state")["roi"]["shown_in_roi"][0] == drawn["shown_in_roi"][0]
+    circle = a.call("set_roi", {"kind": "circle", "points": [[cx, cy]],
+                                "radius": (x1 - x0) / 10})["roi"]
+    assert circle["radius"] == round((x1 - x0) / 10, 1)
+    with pytest.raises(ToolError, match="radius"):
+        a.call("set_roi", {"kind": "circle", "points": [[cx, cy]]})
+    # an ellipse, kept in the ROI manager as an ellipse it edits
+    answer = a.call("set_roi", {"kind": "ellipse", "points": [[cx, cy]],
+                                "axes": [(x1 - x0) / 8, (x1 - x0) / 16], "tilt": 20, "keep": True})
+    assert answer["roi"]["kind"] == "ellipse" and answer["kept"]["shape"] == "ellipse"
+    assert a.call("session_state")["roi_manager_rois"] == 1
+    with pytest.raises(ToolError, match="axes"):
+        a.call("set_roi", {"kind": "ellipse", "points": [[cx, cy]]})
+    assert a.call("set_roi", {"clear": True})["roi"] is None
+    assert a.session.roi is None
+
+
+def test_set_roi_is_a_proposal_in_suggest_mode_headless(tmp_path):
+    a = simulated(tmp_path, mode="suggest")
+    answer = a.call("set_roi", {"kind": "rect", "points": [[0, 0], [1000, 1000]]})
+    assert "proposed" in answer and a.session.roi is None
+
+
+def test_read_values_reads_the_rows_inside_the_drawn_roi(tmp_path):
+    a = simulated(tmp_path)
+    a.call("set_grouped", {"on": False})
+    state = a.call("session_state")
+    (x0, x1), (y0, y1) = state["extent_nm"]["x"], state["extent_nm"]["y"]
+    xm = (x0 + x1) / 2
+    a.call("set_roi", {"kind": "rect", "points": [[x0, y0], [xm, y1]]})
+    read = a.call("read_values", {"columns": ["frame", "x_nm"]})
+    locs = a.session.locs
+    inside = ((locs["x_nm"] >= x0) & (locs["x_nm"] <= xm)
+              & (locs["y_nm"] >= y0) & (locs["y_nm"] <= y1)
+              & a.session.layers[0].filter.mask)
+    assert read["rows"] == int(inside.sum()) and "drawn" in read["from"]
+    frames = read["columns"]["frame"]
+    assert frames["n"] == read["rows"]
+    assert sum(frames["histogram"]["counts"]) == read["rows"]
+    assert read["columns"]["x_nm"]["max"] <= xm
+    everything = a.call("read_values", {"columns": ["frame"], "where": "all"})
+    assert everything["rows"] == len(locs)
+    with pytest.raises(ToolError, match="no attribute"):
+        a.call("read_values", {"columns": ["nonsense"]})
+    picture = a.call("read_values", {"columns": ["frame"], "plot": True})
+    assert isinstance(picture, Image) and picture.png.startswith(b"\x89PNG")
+    assert json.loads(picture.caption)["rows"] == read["rows"]
+
+
+def test_read_values_counts_the_clusters_in_the_drawn_roi(tmp_path):
+    a = simulated(tmp_path)
+    a.call("run_plugin", {"path": CLUSTERS, "apply": True})
+    state = a.call("session_state")
+    (x0, x1), (y0, y1) = state["extent_nm"]["x"], state["extent_nm"]["y"]
+    xm = (x0 + x1) / 2
+    a.call("set_roi", {"kind": "rect", "points": [[x0, y0], [xm, y1]]})
+    a.call("set_grouped", {"on": False})
+    a.call("set_filter", {"column": "cluster_id", "lo": 1})
+    read = a.call("read_values", {"columns": ["cluster_id"]})
+    locs = a.session.locs
+    x, y, ids = (np.asarray(locs[c]) for c in ("x_nm", "y_nm", "cluster_id"))
+    inside = (x >= x0) & (x <= xm) & (y >= y0) & (y <= y1) & (ids >= 1)
+    expected = np.unique(ids[inside]).size
+    assert expected > 1
+    assert read["columns"]["cluster_id"]["n_unique"] == expected

@@ -26,7 +26,7 @@ alignment puts every slice where its emitter was -- z from the fitted
 geometry (stage drift and z scale included), x and y from each channel's own
 position (`ForwardModel.positions`, the transform included) -- by linear
 interpolation onto the nominal slices, so the average is centred whatever
-the beads' offsets.  On the slices learnt from (every n-th, `Batch.thinned`).
+the beads' offsets.  On the slices learnt from (every n-th within the learnt range, `uipsf.workflows.calibrate.learning_batch`).
 """
 from __future__ import annotations
 
@@ -34,6 +34,8 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 import numpy as np
+
+from .dual import mirror_axis
 
 #: the z step the *Model vs data* page aims for between its planes: few enough to read, close enough to
 #: follow an astigmatic PSF through focus
@@ -86,7 +88,7 @@ def average_views(result, dual: bool = False) -> ModelViews:
         data = [np.asarray(v, float) for v in r.channel_raw_psfs]
         model = [np.asarray(c.psf, float) for c in r.channel_calibrations]
         calibration, titles, mirror = r.channel_calibrations[0], ["main", "secondary"], \
-            result.beads.geometry.get("mirror_axis_xy")
+            mirror_axis(result.beads.geometry)
     else:
         r = result
         data, model = [np.asarray(r.raw_psf, float)], [np.asarray(r.calibration.psf, float)]
@@ -166,11 +168,11 @@ def pupil_views(run) -> ModelViews:
     import torch
 
     from uipsf.device import on_model_device
-    from uipsf.workflows.beads import MAX_DZ_NM
+    from uipsf.workflows.calibrate import learning_batch
     from uipsf.workflows.scoring import localise, shared_values
     cal, batch, noise = run.cal, run.rois.batch, run.rois.noise
     model = cal.model
-    batch = on_model_device(batch, model).thinned(MAX_DZ_NM)
+    batch = learning_batch(on_model_device(batch, model), cal.options)
     used = list(cal.beads.used)
     parts = [(used, cal.result.params)]
     others = [r.bead for r in cal.beads.rows if r.bead not in used]
@@ -184,7 +186,7 @@ def pupil_views(run) -> ModelViews:
     pixel = [model.channels[c].psf.grid.optics.pixel_size_nm for c in range(model.n_channels)]
     C = model.n_channels
     views = ModelViews([], [], z_nm, ["main", "secondary"][:C] if C > 1 else [""],
-                       mirror_axis=None if run.rois.geometry is None else run.rois.geometry.get("mirror_axis_xy"))
+                       mirror_axis=None if run.rois.geometry is None else mirror_axis(run.rois.geometry))
     for ids, params in parts:
         data, expected, z_slice, xy = _bead_images(model, noise, batch.subset(torch.tensor(ids)), params)
         for j, bead in enumerate(ids):

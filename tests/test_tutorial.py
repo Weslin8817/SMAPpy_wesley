@@ -48,7 +48,8 @@ def test_the_page_carries_its_steps_and_cannot_be_closed_early_by_them(tmp_path)
 
 
 @pytest.mark.parametrize("topic", ["quickstart", "layout", "fitting", "fitting_3d", "two_colour", "two_colour_3d", "rendering", "plugins", "measuring",
-                                   "drift_correction", "own_plugins", "batch", "simulation", "assistant"])
+                                   "drift_correction", "own_plugins", "batch", "simulation", "assistant",
+                                   "minflux"])
 @pytest.mark.slow
 def test_every_tutorial_builds_from_the_real_gui(tmp_path, topic):
     """The whole storyboard, run as a user would, on the offscreen platform.
@@ -155,3 +156,10 @@ def test_the_script_numbers_the_steps_as_the_page_does():
     text = player.script(steps, "The tour")
     assert "## Start" in text and "**1.** *card:* **Hello**" in text
     assert "> One" in text and "> - a" in text and "**2.** Click Run." in text
+
+
+def test_every_frame_says_the_data_is_simulated_unless_a_tutorial_says_otherwise(tmp_path):
+    page = player.write(tmp_path, [_step("one")], "Title").read_text()
+    assert '<div class="data-note" id="dataNote">simulated data</div>' in page
+    page = player.write(tmp_path, [_step("one")], "Title", data_note="").read_text()
+    assert 'id="dataNote" hidden>' in page

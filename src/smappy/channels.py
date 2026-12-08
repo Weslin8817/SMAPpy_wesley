@@ -59,6 +59,8 @@ from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from .params import param
+
 
 @dataclass
 class ChannelLayout:
@@ -172,6 +174,49 @@ class ChannelLayout:
             xy[:, 1] = h - 1 - xy[:, 1]
         return xy + (x0, y0)
 
+    def frame_matrix(self, channel: int) -> np.ndarray:
+        """`on_frame` as a 3x3: a channel's own pixels onto the frame."""
+        x, y, w, h = self.regions[channel]
+        fx, fy = self.flips[channel]
+        return np.array([[-1. if fx else 1., 0., x + (w - 1 if fx else 0)],
+                         [0., -1. if fy else 1., y + (h - 1 if fy else 0)],
+                         [0., 0., 1.]])
+
+    def nominal_map(self, channel: int) -> np.ndarray:
+        """3x3, channel ``channel``'s positions on the frame onto channel 0's: its own pixels, the
+        layout's map, back on the frame.  For a split's halves with no map, where a molecule's
+        second image would be if the splitter were perfect -- the start a registration refines."""
+        return self.frame_matrix(0) @ self.maps[channel] @ np.linalg.inv(self.frame_matrix(channel))
+
+    def channel_at(self, x, y) -> np.ndarray:
+        """Which channel's rectangle each frame position (x, y) lies in, -1 for none."""
+        x, y = np.asarray(x, float), np.asarray(y, float)
+        out = np.full(x.shape, -1, np.int8)
+        for c, (rx, ry, w, h) in enumerate(self.regions):
+            inside = (x >= rx - 0.5) & (x < rx + w - 0.5) & (y >= ry - 0.5) & (y < ry + h - 0.5)
+            out[inside & (out < 0)] = c
+        return out
+
+    def from_frame(self, channel: int, xy) -> np.ndarray:
+        """Positions on the frame, in a channel's own pixels: `on_frame` undone."""
+        xy = np.asarray(xy, float).reshape(-1, 2) - self.regions[channel][:2]
+        _, _, w, h = self.regions[channel]
+        fx, fy = self.flips[channel]
+        if fx:
+            xy[:, 0] = w - 1 - xy[:, 0]
+        if fy:
+            xy[:, 1] = h - 1 - xy[:, 1]
+        return xy
+
+    def frame_extent(self, channel: int) -> Tuple[float, float, float, float]:
+        """``imshow``'s extent (left, right, bottom, top) that draws a channel's own image where it
+        lies on the frame, its flip undone: pixel centres on whole frame pixels."""
+        x, y, w, h = self.regions[channel]
+        fx, fy = self.flips[channel]
+        left, right = x - 0.5, x + w - 0.5
+        top, bottom = y - 0.5, y + h - 0.5
+        return ((right, left) if fx else (left, right)) + ((top, bottom) if fy else (bottom, top))
+
     # ---------------------------------------------------------------- record
     def to_dict(self) -> dict:
         out = {"name": self.name, "regions": [list(r) for r in self.regions],
@@ -229,6 +274,44 @@ class ChannelLayout:
         return self._with(regions, origins)
 
 
+def split_halves(arrangement: dict, roi, name: str = "") -> ChannelLayout:
+    """A two-way split as a layout on the chip, for frames with camera ROI ``roi`` (x0, y0, width,
+    height): the arms' ``regions`` by half where the arrangement has them (a microscope's entry,
+    `microscope_db.Microscope.arrangement`), else the frame cut at
+    ``arrangement["split_position"]`` -- a chip position, None for the frame's middle -- along the
+    ``layout``'s axis.  The ``main_channel`` half first; the other flipped against it as the
+    halves' ``mirrors`` say, else along the split's axis when ``mirrored``.  The words are the
+    chip settings' (`calibrate.dual.resolve_arrangement`)."""
+    x0, y0, width, height = (int(v) for v in roi)
+    across = arrangement["layout"].startswith("right-left")
+    halves = ("left", "right") if across else ("upper", "lower")
+    main = arrangement["main_channel"]
+    other = halves[1] if main == halves[0] else halves[0]
+    regions = arrangement.get("regions")
+    if regions:
+        rects = [tuple(int(v) for v in regions[main]), tuple(int(v) for v in regions[other])]
+    else:
+        start, extent = (x0, width) if across else (y0, height)
+        split = arrangement.get("split_position")
+        split = int(round(start + extent / 2 if split is None else split))
+        if not start < split < start + extent:
+            raise ValueError(f"the split at {split} px is outside the frame "
+                             f"({start} to {start + extent} px)")
+        if across:
+            low, high = (x0, y0, split - x0, height), (split, y0, x0 + width - split, height)
+        else:
+            low, high = (x0, y0, width, split - y0), (x0, split, width, y0 + height - split)
+        rects = [low, high] if main == halves[0] else [high, low]
+    mirrors = arrangement.get("mirrors")
+    if mirrors:
+        a, b = str(mirrors.get(main) or ""), str(mirrors.get(other) or "")
+        flip = (("x" in a) != ("x" in b), ("y" in a) != ("y" in b))
+    else:
+        mirrored = arrangement.get("mirrored", arrangement["layout"].endswith("mirrored"))
+        flip = (across, not across) if mirrored else (False, False)
+    return ChannelLayout(rects, [(False, False), flip], name=name)
+
+
 def describe_map(matrix, size: Tuple[int, int]) -> dict:
     """A channel's map read about its centre: the shift there (px), the
     scale along x and y, the rotation (mrad) and the projective part's
@@ -283,6 +366,80 @@ def from_corners(x: Sequence[int], y: Sequence[int], width: int, height: int,
 #: ``mirror4pi=[0 0 1 1]``).
 YALE_4PI = from_corners([151, 389, 1474, 1713], [0, 0, 0, 0], 168, 168,
                         flip_x=[False, False, True, True], name="4Pi-SMS (Yale)")
+
+
+# ----------------------------------------------------------------- 4Pi's channels part
+#: where a 4Pi's phase channels are on the chip, in the words its *channels* part offers
+FOURPI_LAYOUTS = (("auto", "the file's, the microscope's or the model's"), ("microscope", "the microscope's"),
+                  ("file", "as the file lays them out"), ("typed", "typed corners"),
+                  ("yale", "4Pi-SMS (Bewersdorf lab)"))
+FOURPI_TYPED = ("x_corners", "y_corners", "width", "height", "mirrored")
+
+
+@dataclass
+class FourPiChannelsSettings:
+    """Where a 4Pi's phase channels are on the chip: the *channels* part of Spline 4Pi and of the PSF
+    calibration window's 4Pi beads, one part so that the two read a chip alike (`fourpi_layout`).
+    The maps between the channels are not here: they are the model's, learnt with the PSF."""
+    layout: str = param("auto", label="layout", choices=FOURPI_LAYOUTS,
+                        help="where the phase channels are: the file's own layout, the "
+                             "microscope's (the database), typed, or the 4Pi-SMS design; "
+                             "auto: the file's, else the microscope's, else the model's")
+    x_corners: str = param("0, 200, 400, 600", label="x corners", unit="px",
+                           help="each channel's left edge on the chip, comma-separated")
+    y_corners: str = param("0, 0, 0, 0", label="y corners", unit="px",
+                           help="each channel's top edge on the chip")
+    width: int = param(200, label="width", unit="px", min=8,
+                       help="one channel's width")
+    height: int = param(200, label="height", unit="px", min=8, beside=True,
+                        help="one channel's height")
+    mirrored: str = param("", label="mirrored in x",
+                          help="the channels mirrored left-right, by number from 1, "
+                               "comma-separated; empty: none")
+
+    def choice(self, own) -> str:
+        """The layout chosen, *auto* spelt out: the file's own where it lays its channels out."""
+        if self.layout == "auto":
+            return "file" if own is not None else "microscope"
+        return self.layout
+
+    def title(self) -> str:
+        return "channels: " + dict(FOURPI_LAYOUTS).get(self.layout, self.layout)
+
+    def shown(self) -> dict:
+        """The typed corners only while the channels are typed."""
+        typed = self.layout == "typed"
+        return {name: typed for name in FOURPI_TYPED}
+
+
+def _numbers(text: str) -> list:
+    return [int(round(float(w))) for w in str(text).replace(";", ",").split(",") if w.strip()]
+
+
+def fourpi_layout(part: FourPiChannelsSettings, own=None, roi=(0, 0), microscope=None) -> ChannelLayout:
+    """The phase channels on the frames: the file's own layout ``own`` (quadrant files), the microscope's
+    (``microscope``, the chip layout its database entry gives, or None), typed, or 4Pi-SMS -- the last three
+    on the chip, put on the frames of a camera ROI with corner ``roi``."""
+    choice = part.choice(own)
+    if choice == "file":
+        if own is None:
+            raise ValueError("this file does not lay out its channels itself (only the "
+                             "quadrant .mat files do): use the microscope's, or type them")
+        return own
+    if choice == "microscope":
+        if microscope is None:
+            raise ValueError("the microscope database gives no channel rectangles for this "
+                             "file's microscope and camera: add them to its entry (a region "
+                             "per channel), or type the corners")
+        return microscope.on_camera(roi)
+    if choice == "yale":
+        return YALE_4PI.on_camera(roi)
+    x, y = _numbers(part.x_corners), _numbers(part.y_corners)
+    if len(x) != len(y) or not 1 <= len(x) <= 4:
+        raise ValueError("give one x and one y corner per channel, one to four of them")
+    mirrored = set(_numbers(part.mirrored))
+    return from_corners(x, y, part.width, part.height,
+                        flip_x=[c + 1 in mirrored for c in range(len(x))]).on_camera(roi)
 
 
 def maps_from_uipsf_v1(T, centre, transpose: bool = True) -> List[np.ndarray]:
@@ -482,12 +639,23 @@ def _shift(reference: np.ndarray, other: np.ndarray) -> np.ndarray:
                      iy - c.shape[0] // 2 + vertex(c[:, ix], iy)])
 
 
-def register_channels(projections, settings=None, match_px: float = 3.0) -> Registration:
+def _spread(points: np.ndarray) -> float:
+    """How far (x, y) ``points`` reach along their narrowest direction: the rms about
+    their mean along it, px."""
+    centred = np.asarray(points, float) - np.mean(points, axis=0)
+    return float(np.linalg.svd(centred, compute_uv=False)[-1] / np.sqrt(len(centred)))
+
+
+def register_channels(projections, settings=None, match_px: float = 3.0,
+                      min_spread_px: float = 3.0) -> Registration:
     """Maps of every channel onto channel 0 from bead projections.
 
     ``projections`` is one (C, h, w) array per bead acquisition: each
     channel's image summed over the stack (`bead_projections`).  Beads of
-    every acquisition are pooled.
+    every acquisition are pooled.  Beads that reach less than
+    ``min_spread_px`` (rms) along some direction give a shift alone: a
+    rotation or scale needs beads apart, and at 20 mrad it moves the
+    channels by less than a tenth of a pixel over the 3 px they reach.
     """
     from .calibrate.dual import bead_registration, fit_dual_transform
     from .dualfit import _match
@@ -509,7 +677,14 @@ def register_channels(projections, settings=None, match_px: float = 3.0) -> Regi
         if len(source) == 0:
             raise ValueError(f"no bead of channel {c + 1} pairs with one of channel 1: "
                              "check the layout, or the beads' brightness")
-        if len(source) >= settings.min_pairs:
+        if len(source) >= 3 and _spread(source) < min_spread_px:
+            # pairs that all sit in one place fix a shift and nothing else: the one-bead scans of
+            # the 2017 tubulin data, the same bead three times within a pixel, made an "exact"
+            # affine map that turned the channels by radians a few pixels away (docs/4pi.md §26)
+            matrix = np.eye(3)
+            matrix[:2, 2] = np.mean(target - source, axis=0)
+            kind = "translation"
+        elif len(source) >= settings.min_pairs:
             matrix = fit_dual_transform(source, target, settings).transformation
             kind = "projective"
         elif len(source) >= 3:

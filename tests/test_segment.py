@@ -110,7 +110,9 @@ def test_the_form_shows_only_the_chosen_methods_part_and_what_keep_can_name():
         for key in ("circle", "beads", "ids", "file"):
             assert state.shown[key] == (key == method)
         measured = method in ("circle", "beads")
-        assert state.shown["keep"] == state.shown["keep_rejected"] == measured
+        assert state.shown["keep"] == measured
+        # an id attribute's own keep (ids.keep) may add what it rejects, unused
+        assert state.shown["keep_rejected"] == (measured or method == "ids")
         assert ("NPC", "NPC") in state.choices["preset"]
     ring = SegmentRegions().describe(None, SegmentSettings(
         circle=CircleSettings(shape="ring")))
@@ -394,3 +396,45 @@ def test_positions_are_read_by_the_csv_readers_conventions(tmp_path):
     (tmp_path / "bad.csv").write_text("a,b\n1,2\n")
     with pytest.raises(ValueError, match="no column for x_nm, y_nm"):
         segmentation.read_positions(tmp_path / "bad.csv")
+
+
+def test_tracks_kept_by_their_region_table_get_their_pairing_as_the_colours_keyword():
+    # four tracks of two colours, as Classify tracks leaves them: three walk;
+    # one alone, one only near its partner, one moving with it
+    centres = ((0, 0), (3000, 0), (0, 3000), (3000, 3000))
+    locs = blobs(centres, per=20)
+    track = np.asarray(locs["cluster_id"])
+    meta = {"id_regions": {"track_id": [{
+        "label": "Classify tracks", "ids": ["1", "2", "3", "4"],
+        "values": {"class": [1, 1, 1, 2], "walker": [1, 1, 1, 0],
+                   "together": [0, 1, 1, 0], "comoving": [0, 0, 1, 0]}}]}}
+    session = session_of(Localizations({**locs.columns, "track_id": track,
+                                        "channel": (track % 2).astype(np.int64)}, meta))
+    settings = SegmentSettings(method="ids", ids=ColumnROIsSettings(
+        column="track_id", min_size=2, membership="id", keep="walker == 1"))
+    # keep names what the region table holds, and says so
+    state = SegmentRegions().describe(session.context(), settings)
+    assert "walker" in state.notice.text and "comoving" in state.notice.text
+    made = SegmentRegions().run(session.context(), settings).rois
+    words = {r.ids["track_id"]: r.annotations["colours"] for r in made}
+    assert words == {1: "single", 2: "apart", 3: "dual"}
+    # a name the region tables lack is a fault, naming what they hold
+    typo = SegmentRegions().describe(session.context(), SegmentSettings(
+        method="ids", ids=ColumnROIsSettings(column="track_id", keep="walkr == 1")))
+    assert typo.notice.kind == "warning" and "walkr" in typo.notice.text
+    assert "walker" in typo.notice.text and "n_locs" not in typo.notice.text
+    # a name nothing measures is refused, naming the region table's too
+    with pytest.raises(ValueError, match="walker"):
+        SegmentRegions().run(session.context(), SegmentSettings(method="ids", ids=ColumnROIsSettings(
+            column="track_id", min_size=2, membership="id", keep="speed > 1")))
+
+
+def test_keep_naming_a_region_table_not_made_yet_is_said_plainly_not_as_a_fault():
+    # the Kinesin tracking chain's form, before Classify tracks has run: no
+    # region table yet, so walker is not a typo and the line is grey
+    settings = SegmentSettings(method="ids", ids=ColumnROIsSettings(keep="walker == 1"))
+    state = SegmentRegions().describe(None, settings)
+    assert state.notice.kind == "info"
+    assert "walker" in state.notice.text and "Classify tracks" in state.notice.text
+    assert "n_locs" not in state.notice.text
+

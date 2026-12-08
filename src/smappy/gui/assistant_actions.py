@@ -12,7 +12,9 @@ A menu item is either here or in `LEFT_OUT` with the reason, and
 `tests/test_assistant_gui.py` walks the real menus to keep it so: a new item
 that is neither fails there rather than being out of the assistant's reach
 without anyone deciding it.  The Plugins menu is `open_plugin`'s and
-`run_plugin`'s, and the windows are `open_window`'s too.
+`run_plugin`'s, and the windows are `open_window`'s too; what is inside a
+window -- its fields and buttons -- is `window_actions.py`'s, by the window's
+name ("PSF calibration/Detect"), or a reason it has none.
 """
 from __future__ import annotations
 
@@ -20,6 +22,7 @@ from pathlib import Path
 from typing import Dict, List
 
 from ..assistant.tools import Action, ToolError
+from ..workspace import tab_sets
 
 PATH = {"type": "string", "description": "the file"}
 PATHS = {"type": ["string", "array"], "items": {"type": "string"},
@@ -36,9 +39,10 @@ OPEN_AS = {"type": "string", "enum": ["auto", "image", "stack"],
 LEFT_OUT = {
     "File/Save": "writes over the open file: the save tool writes under the output folder",
     "File/Save as": "the save tool, which writes under the output folder",
-    "File/Workspace/Save": "writes a file outside the output folder",
-    "File/Workspace/Save as": "writes a file outside the output folder",
-    "File/Workspace/Recent": "a list: File/Workspace/Open takes the file",
+    "File/Open recent": "a list: File/Open takes the file",
+    "View/Workspace/Save": "writes a file outside the output folder",
+    "View/Workspace/Save as": "writes a file outside the output folder",
+    "View/Workspace/Recent": "a list: View/Workspace/Open takes the file",
     "File/Preferences": "a modal dialog: the user's own settings",
     "File/Quit": "ends the program, and the assistant's connection with it",
     "Edit/Undo steps": "Edit/Undo takes how many",
@@ -47,19 +51,25 @@ LEFT_OUT = {
     "Assistant": "the assistant's own connection and settings",
     "Help/Tutorials": "videos in the user's browser",
     "Help/Save a bug report": "a dialog asking where to save it",
+    "Help/Send usage log": "Preferences, a modal dialog: the user's own decision to send",
     "Help/Check for updates": "a dialog that may install and restart",
     "Help/About SMAPpy": "a modal dialog",
 }
 
 
-#: The plugins' own window buttons (`Plugin.window`, `window_buttons`), by
+#: The plugins' own window buttons (`Plugin.window`, `window_buttons`, `part_windows`), by
 #: the opener they name in `Session.window_openers`: the action or the
 #: tool that does the same.
 WINDOW_BUTTONS = {
     "open files": "File/Open",
     "add files": "File/Add",
-    "bead calibration": "open_window",
-    "psf calibration": "open_window",
+    "psf calibration": "PSF calibration/State",       # and the window's other actions
+    "decode training": "open_window",
+    "training hosts": "File/Preferences",
+    "decode model": "describe_plugin",          # its notice: the model in a line, or how it differs
+    # Save stack's *Play*: a preview to watch, which a model cannot; it
+    # writes the movie itself, and looks at a frame of it
+    "player": "run_plugin",
 }
 
 
@@ -68,8 +78,27 @@ def menu_name(text: str) -> str:
     return text.replace("&", "").removesuffix("...").strip()
 
 
+def _tab_index(window, name: str) -> int:
+    """The place of the tab called ``name``; a ValueError naming the tabs there are."""
+    names = [tab.name for tab in window.workspace.tabs]
+    if name not in names:
+        raise ValueError(f"no tab {name!r}: the tabs are {', '.join(names)}")
+    return names.index(name)
+
+
+def _show_tab(window, name: str, shown: bool = True):
+    """*Tabs*: a tab of the workspace shown or hidden, a tab set added."""
+    if any(tab.name == name for tab in window.workspace.tabs):
+        return window.show_tab_named(name, bool(shown))
+    if shown and name in tab_sets():
+        return window.add_tab_set(name)
+    raise ValueError(f"no tab {name!r}: the tabs are "
+                     + ", ".join(t.name for t in window.workspace.tabs)
+                     + "; the tab sets " + ", ".join(tab_sets()))
+
+
 def menu_items(window) -> List[str]:
-    """Every item of the window's menus, by path ("File/Workspace/Open"):
+    """Every item of the window's menus, by path ("View/Workspace/Open"):
     what the test checks the actions and `LEFT_OUT` against."""
     out: List[str] = []
 
@@ -104,9 +133,9 @@ def _paths(path) -> List[str]:
 
 def _render_tab(window):
     from .render_tab import RenderTab
-    for i in range(window.tabs.count()):
-        if isinstance(window.tabs.widget(i), RenderTab):
-            return i, window.tabs.widget(i)
+    for i, page in enumerate(window._tab_widgets()):
+        if isinstance(page, RenderTab):
+            return i, page
     raise ToolError("the workspace has no Render tab")
 
 
@@ -127,7 +156,10 @@ def actions_of(window) -> Dict[str, Action]:
                      "open_as says otherwise: " + "; ".join(decided))
         return note
 
-    def restore_open():
+    def restore(path=None):
+        if path:                       # the open file's, or another opened for it
+            window.restore_session(_paths(path)[0])
+            return
         path = session.path
         if not path or Path(path).suffix.lower() not in (".h5", ".hdf5"):
             raise ToolError("the open file is not a smappy HDF5 file: only those "
@@ -155,17 +187,17 @@ def actions_of(window) -> Dict[str, Action]:
                                else float(frame_time_ms))
 
     def show_tab(name):
-        names = [window.tabs.tabText(i) for i in range(window.tabs.count())]
+        names = [tab.name for tab in window.workspace.tabs]
         found = [i for i, n in enumerate(names) if n.lower() == str(name).strip().lower()]
         if not found:
             raise ToolError(f"no tab {name!r}; there are {', '.join(names)}")
-        window.tabs.setCurrentIndex(found[0])
+        window.show_tab(found[0])
         window.show()
         window.raise_()
 
     def render_tab():
         index, tab = _render_tab(window)
-        window.tabs.setCurrentIndex(index)
+        window.show_tab(index)
         return tab
 
     def select_layer(layer):
@@ -213,6 +245,18 @@ def actions_of(window) -> Dict[str, Action]:
         if not done:
             raise ToolError("nothing to copy")
 
+    def copy_settings():
+        try:
+            return window.copy_settings()
+        except ValueError as e:
+            raise ToolError(str(e))
+
+    def paste_settings():
+        try:
+            return window.paste_settings()
+        except ValueError as e:
+            raise ToolError(str(e))
+
     a = [
         # ---- File
         Action("File/Open", "File > Open with these files: localization tables "
@@ -226,12 +270,10 @@ def actions_of(window) -> Dict[str, Action]:
                "open -- tables as more files, images as sources.",
                lambda path, open_as="auto": opened(path, True, open_as),
                {"path": PATHS, "open_as": OPEN_AS}, ("path",)),
-        Action("File/Open and restore", "Open a smappy HDF5 file in place of what "
-               "is open and bring back the session it was saved with: tabs, "
-               "layers, views, windows.", lambda path: window.open_and_restore(
-                   _paths(path)[0]), {"path": PATH}, ("path",)),
-        Action("File/Restore saved session", "The session the open smappy HDF5 "
-               "file was saved with: tabs, layers, views, windows.", restore_open),
+        Action("File/Restore saved session", "The session a smappy HDF5 file was "
+               "saved with: tabs, layers, views, windows.  Without a path the open "
+               "file's; another file is opened in place of what is open first.",
+               restore, {"path": PATH}),
         Action("File/Session name", "Name the session, and colour it (a name of "
                "Session.COLOURS, '' for none): every window's title says it.",
                lambda name, colour=None: session.rename(name, colour),
@@ -244,14 +286,54 @@ def actions_of(window) -> Dict[str, Action]:
                ("frame_time_ms",)),
         Action("File/Open in a new window", "The session as it is now in a new "
                "instance of the program.", lambda: window.open_in_new_window()),
-        Action("File/Workspace/Open", "A saved workspace: its tabs and their "
+        Action("View/Workspace/Open", "A saved workspace: its tabs and their "
                "values replace these.", lambda path: window.load_gui_from(
                    _paths(path)[0]), {"path": PATH}, ("path",)),
-        Action("File/Workspace/Reset", "The shipped workspace, now and at the "
+        Action("View/Workspace/Reset", "The shipped workspace, now and at the "
                "next start.", window.load_default_gui),
-        Action("File/Workspace/From data file", "The workspace a localization "
+        Action("View/Workspace/Tabs", "A tab shown or hidden (a hidden tab "
+               "keeps its plugins and values), or a tab set -- a shipped one, the "
+               "plugins of one technique, or a tab the user saved -- added "
+               "beside the tabs there are.",
+               lambda name, shown=True: _show_tab(window, name, shown),
+               {"name": {"type": "string", "description": "a tab's name, or one of "
+                         "the tab sets: " + ", ".join(tab_sets())},
+                "shown": {"type": "boolean", "description": "default true"}},
+               ("name",)),
+        Action("View/Workspace/Detach tab", "A tab in a window of its own; "
+               "attached again when that window is closed, or by attach.",
+               lambda tab, attach=False: (window.attach_tab(tab) if attach else
+                                          window.detach_tab(_tab_index(window, tab))),
+               {"tab": {"type": "string"}, "attach": {"type": "boolean"}}, ("tab",)),
+        # a tab's right click (`MainWindow.tab_menu`): no menu bar item
+        Action("View/Workspace/Rename tab", "A tab given another name.",
+               lambda tab, name: window.rename_tab(_tab_index(window, tab), name),
+               {"tab": {"type": "string"}, "name": {"type": "string"}}, ("tab", "name")),
+        Action("View/Workspace/Move tab", "A tab moved left (-1) or right (1).",
+               lambda tab, by: window.move_tab(_tab_index(window, tab), int(by)),
+               {"tab": {"type": "string"}, "by": {"type": "integer"}}, ("tab", "by")),
+        Action("View/Workspace/Remove tab", "A tab removed with what is pinned in "
+               "it; Tabs hides one and keeps them, and brings a technique's back.",
+               lambda tab: window.remove_tab(_tab_index(window, tab), ask=False),
+               {"tab": {"type": "string"}}, ("tab",)),
+        Action("View/Workspace/New tab", "An empty tab, after the tab named or "
+               "at the end; its + pins plugins.",
+               lambda name, after=None: window.new_tab(
+                   _tab_index(window, after) + 1 if after else len(window.workspace.tabs),
+                   name),
+               {"name": {"type": "string"}, "after": {"type": "string"}}, ("name",)),
+        Action("View/Workspace/Save tab to Tabs list", "A tab, with its plugins "
+               "and their values, saved to the user's own Tabs list, offered "
+               "under Tabs in any workspace; a saved tab of its name replaced.",
+               lambda tab: str(window.save_tab_to_list(_tab_index(window, tab), ask=False)),
+               {"tab": {"type": "string"}}, ("tab",)),
+        Action("View/Workspace/Delete saved tab", "A tab the user saved "
+               "taken off the Tabs list; a tab of its name in the workspace stays.",
+               lambda name: window.delete_saved_tab(name, ask=False),
+               {"name": {"type": "string"}}, ("name",)),
+        Action("View/Workspace/From data file", "The workspace a localization "
                "file was saved with.", workspace_from, {"path": PATH}, ("path",)),
-        Action("File/Microscope manager", "The microscope entries' window.",
+        Action("Plugins/Microscope manager", "The microscope entries' window.",
                window.open_microscope_manager, shows=True),
         # ---- Edit
         Action("Edit/Undo", "Undo changes to the table.", undo,
@@ -266,6 +348,14 @@ def actions_of(window) -> Dict[str, Action]:
         Action("Edit/Copy window as image", "The window last in front, as a "
                "picture, to the clipboard.",
                lambda: copied(window.copy_window_image()), shows=True),
+        Action("Edit/Copy settings", "The settings of what is in front, as text on "
+               "the clipboard: the layers and blink merging with the Render tab in "
+               "front, else the open section's plugin or the plugin window's.  For "
+               "another instance to paste.", copy_settings),
+        Action("Edit/Paste settings", "What Copy settings put on the clipboard: "
+               "layers onto this session's layers (its data, image layers and view "
+               "stay), a plugin's settings into that plugin's section and window.",
+               paste_settings),
         # ---- View
         Action("View/2D view", "The render window, in front.", window.show_2d,
                shows=True),
@@ -303,4 +393,7 @@ def actions_of(window) -> Dict[str, Action]:
     # the plugin and the button: the Load plugin's two are File/Open and Add
     out["File/Load/Load: Open"] = out["File/Open"]
     out["File/Load/Load: Add"] = out["File/Add"]
+    # inside the windows a button opens: their fields and buttons (`window_actions.py`)
+    from .window_actions import window_actions
+    out.update(window_actions(window))
     return out

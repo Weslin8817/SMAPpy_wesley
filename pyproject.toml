@@ -12,8 +12,8 @@ build-backend = "setuptools.build_meta"
 # package (a Smappee energy-monitor wrapper, last released in 2018).  The import
 # name is unaffected: `pip install smappy-smlm`, then `import smappy`.
 name = "smappy-smlm"
-version = "0.5.10"
-description = "Single-molecule localization fitting pipeline (Python port of the SMAP fast-simple workflow)"
+version = "0.7.15"
+description = "Single-molecule localization microscopy in Python: fitting, PSF calibration, analysis and a GUI"
 readme = "README.md"
 license = "BSD-3-Clause"
 license-files = ["LICENSE"]
@@ -40,6 +40,9 @@ dependencies = [
     "tifffile>=2022.7.28",
     "h5py>=3.10",
     "pyyaml>=6.0.1",    # camera configs: CameraMetadata.from_yaml
+    # BLAS's threads capped at run time when the computer is shared with an
+    # acquisition (`smappy.resources`); pure Python, 20 kB
+    "threadpoolctl>=3.1",
     # The GUI is how smappy is used, so it installs by default: `pip install
     # smappy-smlm` has to be the whole story, and an extra is opt-in by
     # definition -- there is no "on unless excluded" in the metadata, and uv
@@ -119,6 +122,17 @@ clusters = ["hdbscan>=0.8.44"]
 # libraries, 0.1 GB on a Mac or Windows.  So it is asked for, not installed by default, and the
 # window that uses it says what to type (docs/uipsf/plan.md §7.4).
 uipsf = ["torch>=2.4"]
+# decode_smlm (src/decode_smlm), the port of DECODE to current PyTorch (docs/decode/poc-plan.md),
+# likewise; tqdm for its training and inference loops' progress bars; threadpoolctl to hold BLAS to
+# one thread for the test set's joint bounds, whose factors of a few hundred parameters were three
+# times slower on OpenBLAS's four (smappy.training.joint_crlb).  TensorBoard stays optional:
+# the training writes its own log.  The package is GPL-3.0, DECODE's (THIRD_PARTY_NOTICES.md).
+decode = ["torch>=2.4", "tqdm>=4.60", "threadpoolctl>=3.1"]
+# The optional plugins (smappy/optional_plugins.py), maintained in packages of their own and
+# installed from the Plugins menu's *(not installed)* items -- an extra each, so that the command
+# line can ask for one and an update keeps it (updater.extras_present).
+# LocMoFit (Analysis > Measure), in LocMoFitPy's own repository; brings JAX, about 0.2 GB.
+locmofit = ["LocMoFitPy"]
 # What the test suite needs beyond the package: `pip install -e .[test]`.
 # pytest-xdist is for the whole suite before a PR: `pytest tests --slow -n auto`.
 test = ["pytest>=8.4", "pytest-timeout>=2.1", "pytest-xdist>=3.2"]
@@ -133,10 +147,17 @@ test = ["pytest>=8.4", "pytest-timeout>=2.1", "pytest-xdist>=3.2"]
 # faulthandler stays: at 240 s it prints every thread's stack, which shows
 # where a hang inside Qt is, and lets the test go on.
 timeout = 300
+# on a thread, not a signal: a test waiting inside Qt's event loop never returns to Python, so
+# the signal's handler never ran and the run hung for hours (2026-11).  The thread prints every
+# stack and ends the worker; xdist names the test and starts another.  A modal dialog left open
+# fails sooner, after 10 s, in conftest.py (`modal_guard`).
+timeout_method = "thread"
 testpaths = ["tests"]
 faulthandler_timeout = 240
 
 [project.scripts]
+# one command for all of them, `smappy fit` for `smappy-fit` (`cli/main.py`)
+smappy = "smappy.cli.main:main"
 smappy-fit = "smappy.cli.fit:main"
 smappy-drift = "smappy.cli.drift:main"
 smappy-gui = "smappy.cli.gui:main"
@@ -145,6 +166,8 @@ smappy-batch = "smappy.cli.batch:main"
 smappy-batch-gui = "smappy.gui.batch_window:main"
 smappy-plugins = "smappy.user_plugins:main"
 smappy-mcp = "smappy.assistant.server:main"
+# DECODE's training (the extra `decode`): train, stop and follow a job folder, docs/decode/poc-plan.md (f)
+smappy-decode = "decode_smlm.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -155,6 +178,11 @@ where = ["src"]
 "smappy._comet" = ["LICENSE.txt"]
 # uipsf's, likewise
 "uipsf" = ["LICENSE"]
+# decode_smlm's: DECODE's licence and the note of where it comes from, and the reference
+# parameters it fills a training's from
+"decode_smlm" = ["LICENSE.txt", "NOTICE.md", "utils/reference_files/*.yaml"]
+# decode_smlm.plex's: DECODE-Plex's Hydra configuration, which a training composes from
+"decode_smlm.plex" = ["config/*.yaml", "config/*/*.yaml", "config/*/*/*.yaml", "config/*/*/*/*.yaml"]
 # the camera database: a file that is read at run time, so it has to be in the
 # wheel and not only in the checkout
 # and the simulator's built-in structures, likewise, and the window icon,
@@ -162,9 +190,12 @@ where = ["src"]
 # the user's plugin folder is given (`smappy.user_plugins`)
 "smappy" = ["data/*.json", "data/*.gui.yaml", "data/structures/*.yaml",
             "data/csv_conversions/*.yaml", "data/segment_presets/*.yaml",
+            "data/spinna_structures/*.yaml",
             "data/simulation_presets/*.yaml", "data/simulation_components/*.yaml",
             "data/icons/*.svg", "data/icons/*.png", "data/icons/*.ico", "data/user_plugins/*.in",
-            "data/assistant/*.in"]
+            "data/assistant/*.in",
+            # licences of the work smappy ports (THIRD_PARTY_NOTICES.md)
+            "data/licenses/*.txt"]
 # the plugins' pages, read by the Help window (`smappy.docs`), one folder per
 # level of the menu tree
 "smappy.plugins" = ["*.chain.yaml", "docs/*.md", "docs/*/*.md", "docs/*/*/*.md", "docs/*/*/*/*.md"]
@@ -178,10 +209,10 @@ where = ["src"]
 # is what proves that rather than assuming it.
 build = "cp312-* cp313-* cp314-*"
 skip = "pp* *-musllinux_*"
-# Importing the modules proves only that they load.  ci/smoke.py fits a frame
+# Importing the modules proves only that they load.  scripts/ci_smoke.py fits a frame
 # with a known emitter in it, so a wheel whose compiler produced subtly wrong
 # code fails here rather than in a lab.
-test-command = "python {project}/ci/smoke.py"
+test-command = "python {project}/scripts/ci_smoke.py"
 
 # PySide6 has no wheel for Python 3.14 on manylinux_2_28: 6.9 stops at 3.13 and
 # 6.10 onwards needs glibc 2.34.  So the cp314 Linux wheel is built (and its

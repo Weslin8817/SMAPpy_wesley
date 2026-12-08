@@ -26,7 +26,8 @@ what a plugin measures: the localizations that pass the layer's filter, inside
 the drawn ROI (*plugins use the slab*).  A measurement then sees only what is inside the box, for example
 one ring of a pore picked out by its depth.
 
-Use it on tables with a `z_nm` column.  A 2D table can be opened too, but it
+Use it on tables with a `z_nm` [attribute](plugin:Panels/Glossary) (one
+value every localization carries).  A 2D table can be opened too, but it
 is flat: from the side it is a line.
 
 ## How it works
@@ -198,7 +199,9 @@ for ax, (title, az, el, mode) in zip(fig.subplots(1, 3), views):
 resolution, and from a sample of the localizations sized so that the picture
 keeps up with the mouse on the machine it runs on.  When the mouse stops,
 the full image is drawn from every localization in the slab.  An image that
-is saved is always the full one.
+is saved is always the full one.  When the full image itself is drawn in
+less than 1/27 s -- a few localizations, a small slab -- there is no preview:
+a drag or a turn draws the full image every time.
 
 **8. Rocking it.**  A still projection hides depth: two structures one
 above the other look like one.  Turned a little, the near one moves against
@@ -292,7 +295,7 @@ coordinates are $(U, V)\,t$ with $t = 1 - d/f$, and the plane fixes
 $$t = \frac{R_{22} f}{R_{22} f - (R_{02} U + R_{12} V)} .$$
 
 The data point $\mathbf{q} + R^{T} \mathbf{v}$ is then looked up in the
-image, nearest pixel, through the image's own placement.  A plane seen edge
+image, nearest pixel.  A plane seen edge
 on ($R_{22} = 0$), or behind the eye ($t \leq 0.05$), is not drawn.  A
 z-stack shows its plane nearest $q_z$, and nothing when $q_z$ is more than
 half a step beyond its first or last plane; any other image shows what the
@@ -342,7 +345,10 @@ loop.
 about 13 localizations per pixel are drawn, fewer if the last frames took
 longer than 1/27 s.  The sample is evenly spaced through the table, which is
 in acquisition order, so it is a shorter acquisition rather than a
-rearranged one.
+rearranged one.  Each full frame is timed, and while the last one of
+the engine in use took no longer than 1/27 s, a drag draws full frames
+instead; one slower full frame sends the drags back
+to the preview.
 
 **Which engine draws it.**  The plain sum (*sum*) is drawn on the GPU when
 the visible layers hold at least 100 000 localizations around the slab, and
@@ -357,10 +363,10 @@ that drives the GPU -- Metal on a Mac, Vulkan or DirectX elsewhere --
 installed with SMAPpy since 0.5.8; for an older install, `pip install
 wgpu`), or *no GPU here*, with the reason on hover.
 
-**Other axes.**  When the Render tab draws one column against another (its
+**Other axes.**  When the Render tab draws one attribute against another (its
 *axes* section), the slab is a box in those units and is rebuilt over the
 whole field when the axes change.  The scale bar is then hidden, and each arm
-of the tripod is labelled with its own column and a round length in its
+of the tripod is labelled with its own attribute and a round length in its
 units.
 
 ## Controls

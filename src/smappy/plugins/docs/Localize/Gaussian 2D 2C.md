@@ -1,6 +1,6 @@
 ---
-version: "7"
-covers: [smappy.calibrate.dual.ChannelTransform.layout, smappy.calibrate.dual.chip_halves, smappy.channels.ChannelLayout.on_camera, smappy.channels.ChannelLayout.cut, smappy.multichannel.paired_candidates, smappy.multichannel.channel_candidates, smappy.multichannel.build_link, smappy.multichannel.cut_channel_rois, smappy.multichannel.MultiChannelEngine, smappy.dualfit.paired_to_localizations, smappy.psf.GlobalGaussianPSF, smappy.detect.find_candidates, smappy.plugins.fit.DualGaussianFit, smappy.plugins.fit.calibration_blocks, smappy.plugins.fit.finish_localizations, smappy.calibrate.transform.register_channels]
+version: "14"
+covers: [smappy.calibrate.dual.ChannelTransform.layout, smappy.calibrate.dual.geometry_layout, smappy.channels.ChannelLayout.on_camera, smappy.channels.ChannelLayout.cut, smappy.multichannel.paired_candidates, smappy.multichannel.channel_candidates, smappy.pipeline.one_per_molecule, smappy.multichannel.build_link, smappy.multichannel.cut_channel_rois, smappy.multichannel.MultiChannelEngine, smappy.dualfit.paired_to_localizations, smappy.psf.GlobalGaussianPSF, smappy.detect.find_candidates, smappy.plugins.fit.DualGaussianFit, smappy.plugins.fit.calibration_blocks, smappy.multichannel.SplitEngine, smappy.plugins.fit.finish_localizations, smappy.calibrate.transform.register_channels, smappy.calibrate.dual.resolve_arrangement, smappy.microscope_db.Microscope.arrangement, smappy.plugins.fit.region_copies, smappy.plugins.fit.region_problem]
 ---
 
 ## What it does
@@ -34,8 +34,9 @@ What it needs:
   conversion and offset, exactly as for the single-channel fitter.
 * **The transformation between the halves**: where the secondary half sees
   what the main half sees -- the [registration](plugin:Panels/Glossary) of the
-  two channels, also called channel alignment or chromatic correction.  There are three ways to get it.  Tick *calibrate
-  from this movie* and it is measured from the movie itself, which is the
+  two channels, also called channel alignment or chromatic correction.  There are three ways to get it, all in the
+  *channel registration* part.  Its *map* on *from this movie*, the default,
+  measures it from the movie itself, which is the
   usual route, because in a ratiometric experiment every molecule is already
   imaged in both halves.  Or choose a file: one written by an earlier run of
   this plugin or by *Analysis/Register/Calibrate transform* (`*_2ct.h5`), or a
@@ -43,6 +44,12 @@ What it needs:
   on beads; the *PSF calibration* section of the Localize tab), whose
   transformation is used and whose PSF models are not.  With neither, the run
   asks before it starts.
+* **How the chip is split**, to measure the transformation from the movie:
+  left and right or upper and lower, whether one half is mirrored, and which
+  is the main one.  It comes from the microscope's entry
+  ([Microscope manager](plugin:Panels/Microscope manager)) for a recognised
+  microscope; for any other, choose it under *channels* (*layout*,
+  *main channel*).  It is never guessed.
 
 For 3D data with a bead calibration, use
 [Spline 3D 2C](plugin:Localize/Spline 3D 2C); for one colour,
@@ -65,9 +72,8 @@ from smappy.simulate.settings import LabellingSettings
 # a split camera, 100 x 100 px per half, main half on top: two dyes that send
 # 25 % and 75 % of their light into the lower half, behind a known map
 frames, truth = dual_camera_frames(150, seed=3, labelling=LabellingSettings(efficiency=0.1))
-geometry = {"layout": "up-down", "main_channel": "upper", "split_position": 100,
-            "image_shape": [200, 100], "coordinate_system": "camera-chip"}
-transform = ChannelTransform(dual_transformation(), geometry, {})
+from smappy.simulate.camera import dual_geometry
+transform = ChannelTransform(dual_transformation(), dual_geometry(100), {})
 layout = transform.layout()            # the two halves as channels, and the map between them
 camera = CameraMetadata(conversion=0.5, offset=100.0, pixelsize_um=0.1,
                         em_on=False, roi=(0, 0, 100, 200))
@@ -84,13 +90,13 @@ for f in np.unique(locs["frame"]):
     dye[np.flatnonzero(m)] = np.where(d < 50, truth["channel"][t][i], 0)
 ```
 
-**1. The two channels, and the map between them.**  Which half is which, and
-where the seam is, comes with the transformation (its *geometry*: up-down or
-right-left, mirrored or not, which half is the main one).  The two halves of
-the bead image it was measured on are cut apart as two channel images, the
-main one first, and a mirrored half is flipped back as it is cut -- a flip
-moves pixels, it does not resample them.  The halves need not be the same
-size: the seam is where it was measured.  The transformation maps a position
+**1. The two channels, and the map between them.**  Which half is which
+comes with the transformation (its *geometry*: the two channels' rectangles
+on the chip, the main one first, and which of them is mirrored).  The two
+halves are cut apart as two channel images, and a mirrored half is flipped
+back as it is cut -- a flip moves pixels, it does not resample them.  The
+halves need not be the same size: the split is where the microscope's
+arrangement put it when the transformation was made.  The transformation maps a position
 in the secondary channel to the position in the main channel where the same
 molecule appears.  It is a projective map -- a shift, a rotation, a
 magnification and a slight tilt of the image plane -- or, when it was
@@ -150,6 +156,16 @@ that pixel is mapped into the secondary channel and rounded again, and a box
 window: *fit box*) is cut at each.  A candidate whose two fit boxes do not
 both lie inside their own channels is dropped -- half a fit box from the
 seam too, where a fit box would reach into the other channel.
+
+A spot that is not round can give one molecule two peaks in a channel -- an
+astigmatic spot far from focus is a streak with a maximum at each end -- and
+the ends of a streak in one half need not lie near those in the other, so they
+are not paired.  Each end is then a candidate, and each fit box holds the whole
+spot.  Their fits all end on the one molecule, so after the fit two
+localizations of a frame **less than a pixel apart are one**: only the one
+nearest its own candidate, whose fit box holds most of the spot, is kept.  A
+single-emitter fit cannot place two molecules that close anyway -- two of them
+are both fitted to the middle of their light.
 
 **4. One fit for both fit boxes.**  Each fit box has its own Gaussian model, as in
 the single-channel fit, and the two are fitted at once by maximum likelihood:
@@ -257,7 +273,7 @@ fit* run over the whole table, in this order
 * **Colour assignment**, on by default:
   [Assign colours](plugin:Analysis/After fit/Assign colours) reads
   `photons_ch0` and `photons_ch1`, finds the peaks of their ratio and writes
-  a `channel` column -- 1 and 2 for the two colours, 0 for what it will not
+  a `channel` attribute -- 1 and 2 for the two colours, 0 for what it will not
   assign.  Its settings are under *colour assignment*, shown while it is
   ticked.
 * **A chain**, none by default: a saved chain of plugins, run last.
@@ -272,17 +288,20 @@ localizations are written to the file as they are fitted; when a finishing
 step changed them, the file is written once more with the finished table,
 and every step goes into its history.
 
-**Calibrating from the movie.**  With *calibrate from this movie* ticked, a
+**Calibrating from the movie.**  With the *channel registration*'s *map* on *from this movie*, a
 first pass runs before the fit.  It fits frames of the movie with a plain
-[Gaussian 2D](plugin:Localize/Gaussian 2D) fit over the whole frame, with the
-same camera and detection settings as the real fit (each half thresholded on
-its own about a provisional seam down the middle of the chip's longer side).
-Every molecule then shows up as two localizations in the same frame, and
-*Analysis/Register/Calibrate transform*'s method finds the map from those
-pairs: the vector between every two localizations of a frame is collected, the
-offset between the halves is the one that turns up over and over, the pairs
-are matched through it and a projective map is fitted, then matched again,
-more tightly, through that map and fitted again.  The frames are chosen
+[Gaussian 2D](plugin:Localize/Gaussian 2D) fit read as two channels, with the
+same camera and detection settings as the real fit: the halves are cut apart
+as the microscope's arrangement (or the one chosen in *channels*) says, each
+detected and fitted on its own, at its own threshold, and every localization
+keeps its channel.  The arrangement is never detected.
+Every molecule then shows up as two localizations in the same frame, one per
+channel, and *Analysis/Register/Calibrate transform*'s method finds the map
+from those pairs: the layout puts the second channel roughly onto the main
+one, the vector between every two localizations of a frame, one of each
+channel, is collected, the extra offset is the one that turns up over and
+over, the pairs are matched through it and a projective map is fitted, then
+matched again, more tightly, through that map and fitted again.  The frames are chosen
 carefully:
 
 * the first *skip the first* frames (500) are left out -- at the start of a
@@ -300,6 +319,18 @@ The measured transformation is used for the fit and, with *save it*, written
 beside the output, as `<acquisition>_locs_2ct.h5` by default, ready to be chosen as a file next
 time.  The output box reports how many pairs it was registered on and the
 residual in x and y.
+
+**Checking it before the fit.**  *Preview* runs the same pass, so the
+registration can be judged before a long fit is started on it: the frame is
+drawn with the measured map, and a tab *channel registration* shows the
+figures of [Calibrate transform](plugin:Analysis/Register/Calibrate transform)
+-- the vote, the residuals and where the pairs are.  The first preview takes
+as long as the pass; the measurement is then kept, so another frame's
+preview, and the run after it, use it at once.  It is measured again only
+when something it depends on changes: the movie, its frames, the camera,
+the detection, the fit or the calibration pass's own settings.  A preview
+writes no file; the run saves the transformation, and its result has the
+same tab.
 
 ## In detail
 
@@ -351,10 +382,12 @@ $N/2$ photons each and the same width, without background, that is
 $\sigma_x = \sigma_a / \sqrt{N}$ against $\sigma_a / \sqrt{N/2}$ for one half:
 the factor $\sqrt{2}$ of the figure.
 
-**What is written.**  `x_nm`, `y_nm` are the linked position, in the main
-channel's own pixels counted from its corner on the chip, whatever camera ROI
-the movie was taken with.  (Before version 7 they were the chip's pixels: for
-a main half on the right or at the bottom, the seam's position more.)  With the photons free, `photons` is
+**What is written.**  `x_nm`, `y_nm` are the linked position on the camera
+chip, where the main channel saw the molecule: its own pixels put back on
+the frame, a mirror undone, and the camera ROI's corner added -- as every
+fitter reports positions, so a whole-chip fit of the same movie puts the
+main channel's molecules at the same place.  (Versions 7 and 8 counted them
+from the main channel's corner instead.)  With the photons free, `photons` is
 $N_0 + N_1$ and `photons_err` the two errors added in quadrature; `ratio` is
 $N_1 / (N_0 + N_1)$.  With *link photons* on, one number $\hat{N}$ is fitted
 and the halves see $\hat{N}$ and $r\,\hat{N}$ for the *photon ratio* $r$;
@@ -380,7 +413,7 @@ offers a Gaussian PSF beside its spline.  Where the code departs from the public
   $(1 - f)\,h$ above).  A mirrored half is flipped back as it is cut, so $f$
   is close to 1 for any splitter.
 * **No bead calibration is needed.**  The paper builds its transformation from
-  beads; here the movie alone can give it (*calibrate from this movie*), by
+  beads; here the movie alone can give it (*map* > *from this movie*), by
   voting on the vectors between localizations of the same frame.
 * **Colour from the free photon split only.**  The paper also fits each
   molecule with the photon ratio fixed at each dye's value and keeps the most
@@ -412,41 +445,111 @@ calibration.
 ### model.link_sigma
 Worth ticking only to test whether the two halves really differ in width.
 
-### transform.path
-Ignored when *calibrate from this movie* is ticked.
+### model.registration.map
+*from this movie* by default: this fitter has no bead calibration to bring a
+map along, and a movie's thousands of pairs measure it where the splitter is
+today.  *file* uses a *transformation* file instead -- for a movie too sparse
+to register on, or to fit several movies with one map.  The calibration pass
+fits at most *at most* frames with a plain Gaussian; then the real fit runs
+over the whole movie.  The part shows only what the map chosen reads: the
+pass's settings for the movie, the file and the *move* for a file.
 
-### transform.calibrate
-The calibration pass fits at most *at most* frames with a plain Gaussian;
-then the real fit runs over the whole movie.
+### model.registration.path
+Read only when *map* is *file*.
 
-### transform.calibrate_locs
-10,000 in the dim half is usually plenty; a sparse movie runs out of frames
+### model.registration.calibrate_locs
+10,000 in the dim channel is usually plenty; a sparse movie runs out of frames
 first, and the output says so.
 
-### transform.calibrate_skip
+### model.registration.calibrate_skip
 Set it to 0 for a movie that does not start with everything on, such as a
 simulation, or one started after a bleaching phase.
 
-### transform.registration.layout
-Auto tries plain, x-mirrored and y-mirrored and keeps the sharpest vote.  Set
-it only when the automatic answer is wrong.
+### channels.layout
+*microscope* reads it from the entry of the microscope the movie was taken
+on -- the layout, the main channel and where the channels lie, its arms'
+regions or the frame's halves -- and the part says it in one line; a file no
+entry recognises stops with a message asking for it.  All the Ries lab's
+microscopes are *right-left mirrored*.  Choose a layout by hand and *split
+position* appears.  *channels* says where the two channels
+are on the chip; the map between them is the model's *registration*, whose
+*measuring* settings are only how it is measured.
+With a transformation file, the channels lie where the file says, the split
+it was measured on; a layout chosen by hand that says otherwise is not used,
+and a line under the form and a warning at the run say so.
 
-### transform.registration.model
+### channels.main_channel
+For two far-red dyes split by a long-pass dichroic, the transmitted arm is
+the brighter and the usual main channel; on *the microscope's* the entry
+names it, and its choices say which half that is.  Choose the other half to
+swap the dyes, also with the microscope's layout, whose regions and mirror
+stay.  A transformation file's own main channel wins, and the form says so.
+
+### model.registration.measure.model
 *polynomial* is refused, with a message, when the pairs are too few for its
 twenty coefficients or cover less than half of the field; the projective map
 is then kept.
 
-### transform.registration.coarse_tolerance_px
+### model.registration.measure.coarse_tolerance_px
 It has to cover what the voted offset alone cannot: a 3 degree rotation over
 512 px is 27 px at the edge.  Looser costs nothing measurable.
 
-### transform.registration.fine_tolerance_px
+### model.registration.measure.fine_tolerance_px
 About seven times the residual of a healthy registration (0.13 px); tighter
 strips the edges of the field.
+
+### model.registration.move
+Shown when the *map* is a *file*.  How far the splitter's second channel
+moved on the chip since that map was measured, on top of it: the beads' map with a translation, constant or
+over the frames.  A move of a pixel or more leaves the peaks of the two
+channels unpaired and each molecule fitted twice, once in each half, with
+the other half's box in the wrong place.  *typed* takes the rows and
+columns.  *measured* measures it from this movie, in two steps.  First a
+vote: each channel's peaks, the main channel's mapped into the second by
+the registration, every difference within 10 pixels in one histogram;
+partners pile up at the move.  That finds the move to about a pixel, enough
+to put each partner in its box -- a peak's maximum is not the PSF model's
+centre, so peaks cannot do more.  Then the fit itself, with *link x, y* off
+-- each channel its own x and y -- on *blocks* of *frames a block* spread
+through the movie: each well-fitted pair (the better half by their error)
+says where its second channel lies against the link.  The move is their
+error-weighted mean, pairs more than 3 robust standard deviations off left
+out; with *over time*, a robust smoothing spline of them over the frames.
+*Preview* measures it and draws a tab, *channel move*: each pair's shift
+against the frame with the move, and what is left after the move against
+z -- a slope there means the registration and the PSF models disagree,
+which a move cannot mend.  The measurement is kept beside the movie
+(`<movie>.channel_move.json`), so later previews and runs read it; the
+line under *move* says what was found.  Over a map from this movie there is
+no *move*: it would be the same Gaussians on the same movie, and measure
+nothing.  Only *over time* is offered there, the two channels drifting
+against each other during the acquisition, measured as above as a shift.
+*measured* is the default.  Where too few pairs are found to measure it,
+the fit goes on with the registration as it is and says so.  A constant
+move whose blocks differ by more than a quarter pixel is said to change:
+tick *over time*.  This is the two channels moving against each other; the
+sample's own drift is the same in both channels and plays no part.
+*learn* says what the correction to the beads' map learns: *shift* (the
+default), or *affine* -- the shift with a rotation, scale and shear,
+constant over the movie, from the same pairs: each pair's shift regressed
+on where its partner lies on the chip, with z as a term of its own so that
+a z-dependent offset is not taken for a turn.  Either way the correction is
+composed with the beads' map into the one transformation the fit uses, and
+the table records it (`registration_used` in its metadata: the
+transformation, where the map came from, and the move); over time, the
+transformation at the move's mean, and the curve about it.  On two of our
+movies an affine was measurable but moved no position more than 6 nm at the
+field's corners, so it is for a splitter turned since the beads.
+
 
 ### fit.roisize
 Both fit boxes of a pair have this size, and both must lie inside the frame, each
 on its own half.
+
+### fit.per_pixel_noise
+Each channel's pixels weighted by their own read noise, from the camera's noise map
+([Camera noise calibration](plugin:Localize/Camera noise calibration)), cut and
+mirrored into the channels as the frames are.  The map must cover both channels.
 
 ### finish.drift
 Their pages, [RCC](plugin:Analysis/Drift/RCC) and
@@ -461,36 +564,51 @@ chip 16 MB, so fifty of those are 800 MB -- set fewer there.
 
 ### output.show_tags
 `PIZStage` draws the piezo position, which shows at once whether the focus
-lock held.  The figure opens while the fit runs and is redrawn every 5
-seconds, so a focus lock that slips is seen during the acquisition; when the
-fit is done the same window shows the final figure.  On a microscope whose
+lock held.  The figure opens when the fit is done; a window of it still
+open from an earlier fit is redrawn every 5 seconds while the fit runs, in
+place and without coming to the front, so a focus lock that slips is seen
+during the acquisition.  On a microscope whose
 piezo has another name, put that name (or part of it) here.  Every tag that changed is kept in the file whatever this
-says; Analysis/Process/Image Tags draws any of them later.
+says; Analysis/Measure/Time Course draws any of them later.
 
 ### region.shapes
 To fit only part of the camera frame -- one cell of several, or everything
 but a bright bead or a dirty corner -- press *Preview* and draw on the
-frame it shows: the buttons above the figure draw a rectangle or a polygon
-to *fit in* (green) or to *leave out* (dashed red); *undo* and *clear* take
-shapes away.  With shapes to fit in, only the candidates inside one of them
+frame it shows.  Press *fit in: rectangle* (green) or *leave out: rectangle*
+(dashed red) above the figure and drag: the shape is drawn and the button
+lets go, so a drag with no button pressed never draws one by mistake.  A
+right-click on a button chooses its shape -- rectangle, ellipse (along x and
+y) or polygon, drawn by clicking its corners and then the first one again.
+Every shape drawn stays editable: click it and drag a handle to resize it (a
+polygon's corners one by one) or its inside to move it; right-click it to
+change its shape, to fit it in or leave it out, or to delete it.  A
+right-click on empty space offers *clear all regions*; Delete removes the
+selected shape and Ctrl+Z undoes.  The Preview's panels sit side by side,
+below each other or two by two, whichever shows the frame largest in the
+window.  With shapes to fit in, only the candidates inside one of them
 are fitted; a candidate inside a shape left out never is.  The channels
 are still filtered whole, so a dynamic cutoff is set as without a region.
-The shapes are drawn on channel 1, the main channel, in its own pixels --
-where the positions are reported -- and kept with the settings: in the
-workspace, a chain or a batch they apply to every file.  They act on the
-pairs: each channel's peaks are found and paired first, and a molecule is
-kept or left out by where it lies in channel 1 -- so a bead left out is not
-fitted from its partner in the other channel, and a molecule only the dim
-channel saw is judged where it lies.  Draw after the registration is chosen:
+The Preview's *frame* panel shows both channels where they lie on the chip,
+and a shape may be drawn on either: it marks a part of the sample, so its
+part on each channel is copied onto the other through the registration
+(dotted) -- a structure that shows best in channel 2 is outlined there, and
+a strip left out along the boundary between the channels crops both inner
+edges.  The shapes are kept with the settings: in the workspace, a chain or
+a batch they apply to every file.  They act on the pairs: each channel's
+peaks are found and paired first, and a molecule is kept or left out by
+where it lies in channel 1, by the shapes and their copies -- so a bead left
+out is not fitted from its partner in the other channel, and a molecule only
+the dim channel saw is judged where it lies.  A region that leaves a channel
+nothing to fit is said under the form, in the Preview and at the run.  Draw after the registration is chosen:
 without one the Preview shows the frame as the camera wrote it.
 
 ## Output
 
 The table, one row per molecule and frame:
 
-| column | meaning |
+| attribute | meaning |
 | --- | --- |
-| `x_nm`, `y_nm` | the position, in the main channel's own pixels from its corner on the chip |
+| `x_nm`, `y_nm` | the position on the camera chip, where the main channel saw it |
 | `x_err_nm`, `y_err_nm`, `xy_err_nm` | its precision (CRLB), from both halves |
 | `photons`, `photons_err` | the photons of both halves together |
 | `photons_ch0`, `photons_ch1` | the photons in the main and the secondary half, and `photons_err_ch0`, `photons_err_ch1` |
@@ -510,12 +628,19 @@ drift curve -- open with the fit's result.
 
 What to check:
 
-* **The preview.**  It shows the two channels side by side, with the peaks
+* **The preview.**  It shows the whole frame, both channels where they lie on
+  the chip, beside channel 2 in its own pixels, with the peaks
   found in each (circles), the second channel's peaks mapped onto the first
   with the transformation (crosses), and the fitted positions in both.  A
   cross that sits on its partner's circle is a good registration; a cross
   beside it shows the error directly.  The line above gives each channel's
   cutoff, the one detection applied to that frame.
+* **The registration**, when it was measured from the movie: the tab
+  *channel registration* of the preview or the result.  A sharp, single peak
+  in the vote and residuals of a few hundredths of a pixel, from pairs that
+  cover the field, are a good one; a vote with no clear peak, or pairs only
+  in one corner, are not -- detect more (a lower cutoff, more *localizations
+  wanted*) or choose a transformation from beads.
 * **The ratio histogram** should show one clear peak per dye.  Peaks that
   merge mean too few photons or dyes too alike; a pile-up at 0 or 1 is
   molecules whose partner fit box held only background -- a dye that sends almost
@@ -551,8 +676,9 @@ fitter in *PSF free* mode)
   earlier registration (`RegisterLocs2`, cross-correlating rendered images).
   Here it can be measured in the same run, by voting on the vectors between
   localization pairs, weighted by their precision.
-* **Detection per half.**  The dynamic cutoff is set for each half on its
-  own; SMAP's workflows run one peak finder over the whole frame.
+* **Detection per channel.**  Each half is a channel of its own, and the
+  dynamic cutoff is set for each on its own; SMAP's workflows run one peak
+  finder over the whole frame.
 * **Raw frames by number, not by spacing.**  SMAP's CameraConverter keeps
   every `diffrawframes`-th frame after the average; here a number of frames
   is kept, spaced evenly over the fitted range, so that a long acquisition

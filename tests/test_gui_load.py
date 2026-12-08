@@ -114,6 +114,8 @@ def test_a_long_file_name_does_not_push_the_clock_off_the_status_bar(app, tmp_pa
     moves -- were elided away, so a load that was running looked stuck."""
     from smappy.gui.app import ControlWindow, RenderWindow
 
+    from smappy.gui.activity import activity
+    activity().clear()                 # no earlier test's outcome beside it
     session = Session()
     control = ControlWindow(session, RenderWindow(session))
     bar = control.statusBar()
@@ -176,7 +178,10 @@ def test_a_large_file_opens_at_once_and_shows_no_localizations_until_its_blinks_
     hint = render.view.merge_hint
     assert not hint.isHidden() and hint.text().startswith("merging blinks")
     assert control._shown_text() == "merging blinks"            # not "0 of 0 shown"
+    from smappy.gui.activity import activity
+    assert "merging blinks" in [name for name, _ in activity().tasks()]   # the coloured mark
     _run_until(app, lambda: not control.merger.busy)
+    assert "merging blinks" not in [name for name, _ in activity().tasks()]
 
     assert not layer.state.waiting and session.tables.is_current and hint.isHidden()
     assert "n_in_group" in session.locs                          # written back

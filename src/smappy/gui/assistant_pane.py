@@ -20,10 +20,21 @@ is here is SMAPpy's side of it, shaped by what is looked at how often:
   configuration (`preferences`).
 
 A proposal to run a plugin or a chain is never run from here: *Open* shows
-the plugin's own window filled in (`PluginPanel.take_settings`), the user
-runs it with its Run, and that run carries the proposal out
-(`AssistantServer.watch`): it is done, and the assistant can read its result.
-The rest -- open a file, undo, save -- is one click, *Do it*.
+the plugin's panel filled in -- its section where it is pinned, else its
+window -- with the settings the assistant set outlined (`PluginPanel.take_settings`,
+`guide_panel.open_in_panel`), the user runs it with its Run, and that run
+carries the proposal out (`AssistantServer.watch`): it is done, and the
+assistant can read its result.  The rest -- open a file, undo, save -- is
+one click, *Do it*.
+
+**A proposal is a guide's step of one** (`smappy.guide`, `Proposal.step`):
+the card is written as a guide's step is (`guide_panel.step_html`) -- why,
+the values (the first few), what to look at -- and after the user's run
+its checks show, the plugin's warnings and notice and the assistant's
+condition on the numbers.  One whose checks are troubled stays on the list
+until dismissed, with *Ask the assistant*; one that ran cleanly goes.  What
+a proposal does not borrow: a list of steps, progress, *Save as chain* --
+it often arrives unasked, from suggest mode, and is no lesson.
 """
 from __future__ import annotations
 
@@ -72,7 +83,7 @@ NEW_STYLE = "font-weight: bold; color: #c06000;"
 
 DEFAULTS = {"client": "", "command": "", "folder": "", "output": "",
             "mode": "suggest", "allow_at_start": False, "pre_allow": True,
-            "show_runs": True}
+            "show_runs": True, "close_terminal": True}
 
 
 def preferences() -> Dict:
@@ -108,23 +119,37 @@ def _is_table(path) -> bool:
     return kind_of(path) == LOCS
 
 
+def _file_name(path) -> str:
+    """A file as a proposal's heading names it: its name alone -- a whole path
+    has nowhere to wrap and was cut off at the overlay's edge; the card's
+    tooltip has it whole (`full_paths`)."""
+    return Path(str(path)).name or str(path)
+
+
+def full_paths(proposal) -> str:
+    """The files a proposal names, whole: the heading's tooltip."""
+    a = proposal.arguments
+    return "\n".join(str(a[k]) for k in ("path",) if a.get(k)
+                     and proposal.tool in ("load", "save"))
+
+
 def describe(proposal) -> str:
     """A proposal in a line, as the user reads it."""
     a = proposal.arguments
     if proposal.tool == "run_plugin":
-        values = a.get("settings") or {}
-        shown = ", ".join(f"{k} = {v}" for k, v in values.items())
+        # the values are the card's, under it (`step_html`): a line of them
+        # all ran off the overlay's edge
         layer = f" on layer {a['layer']}" if a.get("layer") else ""
-        return f"Run {_name_of(a.get('path'))}{layer}" + (f": {shown}" if shown else "")
+        return f"Run {_name_of(a.get('path'))}{layer}"
     if proposal.tool == "run_chain":
         return "Run a chain of plugins"
     if proposal.tool == "load":
-        return ("Add " if a.get("append") else "Open ") + str(a.get("path"))
+        return ("Add " if a.get("append") else "Open ") + _file_name(a.get("path"))
     if proposal.tool == "undo":
         n = a.get("steps", 1)
         return f"Undo {n} step{'s' if n != 1 else ''}"
     if proposal.tool == "save":
-        return f"Save the localizations as {a.get('path')}"
+        return f"Save the localizations as {_file_name(a.get('path'))}"
     if proposal.tool == "save_chain":
         return f"Keep the chain as {a.get('name')!r}"
     if proposal.tool == "set_filter":
@@ -187,12 +212,20 @@ class AssistantControls(QObject):
         self._reconnect_check.setInterval(6000)
         self._reconnect_check.timeout.connect(self._check_reconnected)
         server.changed.connect(self._server_changed)
+        # the assistant's guide, beside the panels (`gui.guide_panel`)
+        from .guide_panel import GuideControls
+        self.guides = GuideControls(self, self)
+        server.assistant.guides = self.guides
         self._about_connecting = False      # `message` says a client is awaited
 
     # ---------------------------------------------------------------- state
     def live(self):
+        """The proposals on the list: those waiting, and those done whose
+        checks the user should see -- a failed condition, a warning -- until
+        dismissed."""
         return [p for p in self.server.assistant.proposals
-                if p.status in ("proposed", "opened")]
+                if p.status in ("proposed", "opened")
+                or (p.status == "done" and not p.seen and _troubled(p))]
 
     def client_label(self) -> str:
         names = self.server.client_names()
@@ -262,19 +295,25 @@ class AssistantControls(QObject):
             return
         if prefs["client"] == "claude-app" and not self._may_write_project(folder):
             return
-        if client.terminal and launch.raise_terminal():
-            # the terminal of a SMAPpy quit and started again: its conversation
-            # goes on, and its connection comes back by itself
-            # (`attach._Forwarder`) once this listens
+        settings = config.config_dir() / "assistant"
+        running = client.terminal and launch.terminal_running(settings)
+        if running:
+            # one assistant for all the windows: the one running -- in another
+            # window, or waiting since its window quit -- comes here, with its
+            # conversation, and is told so (`attach`, "One assistant")
+            self.server.call_assistant_here()
+            launch.raise_terminal()
+        if running or (client.terminal and launch.raise_terminal()):
+            # (a terminal of a SMAPpy before this version, found on a Mac by
+            # its window: it reconnects by itself once this listens)
             self.show_proposals()
-            self.say("Your assistant's terminal is still open: it reconnects in a moment.")
+            self.say("Your assistant is open already: it comes to this window in a moment.")
             self._about_connecting = True
             self._reconnect_check.start()
             return
         terminal = self._column()
         try:
-            line = launch.start(prefs["client"], folder,
-                                config.config_dir() / "assistant", os.getpid(),
+            line = launch.start(prefs["client"], folder, settings, os.getpid(),
                                 own=prefs["command"], pre_allow=prefs["pre_allow"],
                                 bounds=terminal, also=[self.server.assistant.output])
         except Exception as error:
@@ -288,9 +327,10 @@ class AssistantControls(QObject):
         try:
             if not self.server.clients:
                 self._about_connecting = True     # cleared if it comes late
-                self.say("The open terminal did not reconnect (a Claude started "
-                         "before this version?).  Type /mcp in it and reconnect "
-                         "smappy-gui, or close it and press Start assistant again.")
+                self.say("Your assistant has not come yet: it finishes what it is "
+                         "doing first.  If it does not come, type /mcp in it and "
+                         "reconnect smappy-gui, or close it and press Start "
+                         "assistant again.")
         except Exception:
             traceback.print_exc()
 
@@ -385,12 +425,21 @@ class AssistantControls(QObject):
             later.fail(f"did not start: {panel.status.text() or 'see its panel'}")
         return later
 
-    def show_plugin(self, path: str, settings=None) -> Optional[QWidget]:
-        """A plugin's window, its settings filled in; nothing run."""
-        window = self.open_plugin(path)
-        if window is not None and settings is not None:
-            window.panel.take_settings(settings)
-        return window
+    def show_plugin(self, path: str, settings=None, fields=(), ident=None) -> str:
+        """The assistant's `open_plugin`: the plugin's panel where the user would
+        work -- its section in its tab where it is pinned, else its window --
+        filled in, ``fields`` outlined; nothing run.  With ``ident``, a
+        proposal opened at once, whose run the panel's next one is.  Says
+        where, for the assistant to tell the user."""
+        from .guide_panel import open_in_panel
+        panel, said = open_in_panel(self, path, settings, fields)
+        if ident is not None:
+            self.server.watch(panel, ident)
+            self.reveal()
+        if said:
+            self.say(said)
+        self.changed.emit()
+        return where_is(panel)
 
     def open_proposal(self, ident: str) -> Optional[QWidget]:
         """The proposal's plugin in its window, filled in; nothing run.  Its
@@ -398,27 +447,29 @@ class AssistantControls(QObject):
         from ..assistant.tools import ToolError
         assistant = self.server.assistant
         proposal = assistant.proposal(ident)
+        from .guide_panel import open_in_panel
+        said = ""
         try:
             if proposal.tool == "run_chain":
                 from ..chain import chain_class
                 cls = chain_class(assistant._chain(proposal.arguments["chain"]))
-                window = self._own_window(cls.path or "chain", cls)
-                settings = None
+                panel = getattr(self._own_window(cls.path or "chain", cls), "panel", None)
             else:
                 path = proposal.arguments["path"]
                 settings = assistant.settings_for(path, proposal.arguments.get("settings"))
-                window = self.open_plugin(path)
-        except ToolError as error:
+                panel, said = open_in_panel(self, path, settings,
+                                            proposal.step().outlined())
+        except (ToolError, RuntimeError) as error:
             self.say(f"could not open it: {error}")
             return None
-        if window is None:
+        if panel is None:
             return None
-        if settings is not None:
-            window.panel.take_settings(settings)
-        self.server.watch(window.panel, ident)
+        self.server.watch(panel, ident)
         proposal.status = "opened"
+        if said:
+            self.say(said)
         self.changed.emit()
-        return window
+        return panel
 
     def do_proposal(self, ident: str) -> None:
         proposal = self.server.assistant.proposal(ident)
@@ -435,8 +486,28 @@ class AssistantControls(QObject):
         self.changed.emit()
 
     def dismiss(self, ident: str) -> None:
-        self.server.assistant.proposal(ident).status = "dismissed"
+        proposal = self.server.assistant.proposal(ident)
+        if proposal.status == "done":
+            proposal.seen = True        # its checks seen: done it stays
+        else:
+            proposal.status = "dismissed"
         self.changed.emit()
+
+    def ask(self, ident: str) -> str:
+        """*Ask the assistant* about a done proposal whose checks are troubled."""
+        from .guide_panel import ask_assistant
+        proposal = self.server.assistant.proposal(ident)
+        outcome = proposal.outcome or {}
+        lines = [f"Your proposal {ident} ({describe(proposal)}) did not come out "
+                 "as expected."]
+        if outcome.get("passed") is False:
+            lines.append(f"Its check: {outcome.get('said')}.")
+        if outcome.get("warnings"):
+            lines.append("It warned: " + "; ".join(outcome["warnings"]))
+        lines.append("Please look at it (list_proposals, figure) and help me.")
+        text = "  ".join(lines)
+        self.say(ask_assistant(text))
+        return text
 
     def _own_window(self, path: str, cls=None):
         """A plugin window kept here, when there is no main window's."""
@@ -452,6 +523,23 @@ class AssistantControls(QObject):
             self._windows[path] = window
         window.show()
         return window
+
+
+def where_is(panel) -> str:
+    """Where a panel is, as the assistant tells the user: its tab, or its window."""
+    from .plugin_panel import PluginWindow
+    window = panel.window()
+    if isinstance(window, PluginWindow):
+        return "its own window"
+    tabs = getattr(window, "tabs", None)
+    if tabs is not None and tabs.currentIndex() >= 0:
+        return f"the {tabs.tabText(tabs.currentIndex()).replace('&', '')} tab"
+    return ""
+
+
+def _troubled(proposal) -> bool:
+    outcome = proposal.outcome or {}
+    return outcome.get("passed") is False or bool(outcome.get("warnings"))
 
 
 class ProposalList(QWidget):
@@ -487,9 +575,11 @@ class ProposalList(QWidget):
         self.text = QLabel("")
         self.text.setWordWrap(True)
         self.text.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        # the step written out: why, the values, what to look at, the checks
         self.why = QLabel("")
         self.why.setWordWrap(True)
-        self.why.setStyleSheet(note_style())
+        self.why.setTextFormat(Qt.RichText)
+        self.why.setTextInteractionFlags(Qt.TextSelectableByMouse)
         card.addWidget(self.text)
         card.addWidget(self.why)
         actions = QHBoxLayout()
@@ -506,9 +596,14 @@ class ProposalList(QWidget):
         actions.addStretch(1)
         self.go = QPushButton("Open")
         self.go.clicked.connect(self._go)
+        self.ask = QPushButton("Ask the assistant")
+        self.ask.setToolTip("put a question about this on the clipboard and bring the "
+                            "assistant's window forward")
+        self.ask.clicked.connect(self._ask)
         self.dismiss = QToolButton(text="\u00d7")
         self.dismiss.setToolTip("dismiss: off the list; the assistant can see you did")
         self.dismiss.clicked.connect(self._dismiss)
+        actions.addWidget(self.ask)
         actions.addWidget(self.go)
         actions.addWidget(self.dismiss)
         card.addLayout(actions)
@@ -591,10 +686,18 @@ class ProposalList(QWidget):
             return
         self._index = ids.index(self.current)
         proposal = live[self._index]
+        from .guide_panel import step_html
         self.text.setText(describe(proposal)
-                          + ("  (opened)" if proposal.status == "opened" else ""))
-        self.why.setText(proposal.reason)
-        self.why.setVisible(bool(proposal.reason))
+                          + {"opened": "  (opened)", "done": "  (done)"}.get(proposal.status, ""))
+        self.text.setToolTip(full_paths(proposal))
+        detail = step_html(proposal.step(), fold=3, heading=False)
+        self.why.setText(detail)
+        self.why.setVisible(bool(detail))
+        done = proposal.status == "done"
+        self.ask.setVisible(done)
+        self.go.setVisible(not done)
+        self.dismiss.setToolTip("seen: off the list; it stays done" if done else
+                                "dismiss: off the list; the assistant can see you did")
         several = len(live) > 1
         for widget in (self.previous, self.page, self.next):
             widget.setVisible(several)
@@ -628,6 +731,10 @@ class ProposalList(QWidget):
     def _dismiss(self) -> None:
         if self.current is not None:
             self.controls.dismiss(self.current)
+
+    def _ask(self) -> None:
+        if self.current is not None:
+            self.controls.ask(self.current)
 
 
 class FirstStart(QWidget):
@@ -983,7 +1090,13 @@ class AssistantSettings(QWidget):
                                   "section or window, fills it in and presses Run, so you "
                                   "see it, its progress and its figures, and can stop it")
         self.show_runs.toggled.connect(self._show_runs)
-        for box in (self.at_start, self.pre_allow, self.show_runs):
+        self.close_terminal = QCheckBox("close its terminal when SMAPpy quits")
+        self.close_terminal.setChecked(prefs["close_terminal"])
+        self.close_terminal.setToolTip("left open, it keeps SMAPpy's files in use, which "
+                                       "holds up an update or a restart")
+        self.close_terminal.toggled.connect(
+            lambda on: save_preferences({"close_terminal": on}))
+        for box in (self.at_start, self.pre_allow, self.show_runs, self.close_terminal):
             column.addWidget(box)
 
         # for "one I start myself": what to give that client
@@ -1053,6 +1166,8 @@ class AssistantSettings(QWidget):
         for widget in (self.folder_label, self.folder, self.folder_button, self.default):
             widget.setVisible(key != "manual")      # it starts wherever its user does
         self.pre_allow.setVisible(key == "claude")
+        from ..assistant.launch import CLIENTS
+        self.close_terminal.setVisible(key in CLIENTS and CLIENTS[key].terminal)
         self.refresh()
 
     def _show_runs(self, on: bool) -> None:

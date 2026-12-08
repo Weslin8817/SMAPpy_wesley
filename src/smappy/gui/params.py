@@ -10,14 +10,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFormLayout, QSizePolicy,
                                QHBoxLayout, QLabel, QLineEdit, QSpinBox,
                                QToolButton, QVBoxLayout, QWidget)
 
 from ..plugins import ParamSpec, param_specs
 from . import folders
-from .widgets import CollapsibleSection, note_style
+from .layout_items import widget_at
+from .widgets import CollapsibleSection, fixed_font, note_style
 
 
 class _Field(QWidget):
@@ -66,7 +66,7 @@ class _Field(QWidget):
             # something read back character by character -- an expression --
             # where the 80 px a number gets would show a fifth of it
             self.widget = QLineEdit()
-            self.widget.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
+            self.widget.setFont(fixed_font())
             self.widget.editingFinished.connect(self.changed)
             row.addWidget(self.widget, 1)
             self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
@@ -111,6 +111,8 @@ class _Field(QWidget):
             if isinstance(box, QCheckBox):
                 box.setMinimumWidth(box.sizeHint().width() + 12)
         self.set(spec.default)
+        if info.type_over:
+            self.type_over()
 
     def _fill(self, choices) -> None:
         """Put ``choices`` in the box.  Used to build it and to refresh it."""
@@ -297,12 +299,18 @@ class _Field(QWidget):
         # empty: what the plugin suggests (`set_hint`), the localization
         # file's folder and name for a file to write
         current = self.widget.text() or self.widget.placeholderText()
-        if not current or Path(current).parent == Path("."):
+        if not current:
+            current = folders.data_start()      # beside the data being fitted
+        elif Path(current).parent == Path("."):
             current = folders.start(current)    # nothing better to go on
         if kind == "open_file":
             path, _ = QFileDialog.getOpenFileName(self, self.spec.name, current, name_filter)
         elif kind == "save_file":
             path, _ = QFileDialog.getSaveFileName(self, self.spec.name, current, name_filter)
+            if path:
+                # the dialog asked about an existing file; Run need not ask again (`overwrite`)
+                from ..overwrite import confirmed_in_dialog
+                confirmed_in_dialog(path)
         else:
             path = QFileDialog.getExistingDirectory(self, self.spec.name, current)
         if path:
@@ -663,56 +671,174 @@ class ColumnsField(QWidget):
     leaves every name unticked on screen (``_none``) until one is ticked,
     rather than the next refresh ticking them all again, which is what made
     it look like a second *all*.
+
+    With the field's ``popup``, the list is behind a button that names what
+    is ticked and opens it below itself: a list of extras most runs leave
+    alone (*Region statistics*' attributes) takes one row of the form, not
+    a box of a table's thirty columns.
+
+    With the field's ``groups``, the names are shown under headers -- a
+    group's members the session offers, then *other* for the rest -- whose
+    tick ticks or unticks every member and shows whether all, some or none
+    are.  The headers are no names: `value` never holds one.  A ticked
+    group member the session does not offer is kept in the value but not
+    shown: a group names what tables may have, and a 2D file's list should
+    not end in *z_nm (not there)*.
     """
 
     changed = Signal()
 
     def __init__(self, spec: ParamSpec):
         super().__init__()
-        from PySide6.QtWidgets import QListWidget, QPushButton
+        from PySide6.QtWidgets import QFrame, QListWidget, QPushButton
         self.spec = spec
+        self.popup = bool(getattr(spec.info, "popup", False))
         layout = QVBoxLayout(self)
         layout.setContentsMargins(2, 0, 6, 0)
+        if self.popup:
+            # a Qt.Popup frame closes on a click outside it, as a menu does,
+            # and stays open while names are ticked, as a menu does not
+            self.box = QFrame(self, Qt.Popup)
+            self.box.setFrameShape(QFrame.StyledPanel)
+            inner = QVBoxLayout(self.box)
+            inner.setContentsMargins(4, 4, 4, 4)
+            self.button = QPushButton("none")
+            self.button.setStyleSheet("text-align: left; padding: 2px 6px;")
+            self.button.clicked.connect(self._open)
+            layout.addWidget(self.button)
+        else:
+            self.box, inner = self, layout
         self.list = QListWidget()
-        self.list.setMaximumHeight(140)
-        self.list.itemChanged.connect(lambda _: self.changed.emit())
-        layout.addWidget(self.list)
+        self.list.setMaximumHeight(
+            (360 if getattr(spec.info, "groups", None) else 240) if self.popup else 140)
+        self.list.itemChanged.connect(self._item_changed)
+        self.groups = [(str(g), tuple(m)) for g, m in (getattr(spec.info, "groups", None)
+                                                        or ())]
+        inner.addWidget(self.list)
         row = QHBoxLayout()
         for label, on in (("all", True), ("none", False)):
             button = QPushButton(label)
             button.clicked.connect(lambda _=False, on=on: self._tick_all(on))
             row.addWidget(button)
         row.addStretch(1)
-        layout.addLayout(row)
+        inner.addLayout(row)
         if spec.info.help:
             self.setToolTip(spec.info.help)
         self._names: List[str] = []
+        self._unseen: List[str] = []
         self._value: List[str] = list(spec.default() if callable(spec.default)
                                       else spec.default or [])
         self.empty_is_all = getattr(spec.info, "empty_is_all", True)
         self._none = False
+        self._name_ticked()
+
+    def _items(self, headers: bool = False):
+        """The list's name items (or its group headers)."""
+        items = [self.list.item(i) for i in range(self.list.count())]
+        return [it for it in items if (it.data(Qt.UserRole) is None) == headers]
 
     def _tick_all(self, on: bool) -> None:
         self._none = not on
+        if not on:
+            self._unseen = []
         blocked = self.list.blockSignals(True)
-        for i in range(self.list.count()):
-            self.list.item(i).setCheckState(Qt.Checked if on else Qt.Unchecked)
+        for item in self._items():
+            item.setCheckState(Qt.Checked if on else Qt.Unchecked)
+        self._show_groups()
         self.list.blockSignals(blocked)
+        self._changed()
+
+    def _item_changed(self, item) -> None:
+        """A header ticks or unticks its members; a name, its header's state."""
+        blocked = self.list.blockSignals(True)
+        members = item.data(Qt.UserRole + 1)
+        if item.data(Qt.UserRole) is None and members is not None:
+            on = item.checkState() != Qt.Unchecked
+            if not on:
+                # unticked, the group's members this table lacks go too
+                whole = dict(self.groups).get(item.text(), ())
+                self._unseen = [n for n in self._unseen if n not in whole]
+            for other in self._items():
+                if other.data(Qt.UserRole) in members:
+                    other.setCheckState(Qt.Checked if on else Qt.Unchecked)
+        self._show_groups()
+        self.list.blockSignals(blocked)
+        self._changed()
+
+    def _show_groups(self) -> None:
+        """Each header ticked, partly ticked or not, as its members are."""
+        names = {it.data(Qt.UserRole): it for it in self._items()}
+        for header in self._items(headers=True):
+            states = [names[m].checkState() == Qt.Checked
+                      for m in header.data(Qt.UserRole + 1) if m in names]
+            header.setCheckState(Qt.Checked if states and all(states) else
+                                 Qt.PartiallyChecked if any(states) else Qt.Unchecked)
+
+    def _changed(self) -> None:
+        self._name_ticked()
         self.changed.emit()
+
+    def _open(self) -> None:
+        """The list below the button, at least as wide as it."""
+        self.box.setMinimumWidth(max(self.button.width(), 180))
+        self.box.adjustSize()
+        self.box.move(self.button.mapToGlobal(self.button.rect().bottomLeft()))
+        self.box.show()
+        self.list.setFocus()
+
+    def _name_ticked(self) -> None:
+        """The button says what is ticked: the names while they are few,
+        else how many; the tooltip names them all."""
+        if not self.popup:
+            return
+        value = self.value()
+        if self.empty_is_all and not value and not self._none:
+            text, names = "all", []
+        else:
+            names = [n for n in value if n not in self._unseen]
+            text = (", ".join(names) if len(", ".join(names)) <= 28
+                    else f"{len(names)} ticked") if names else "none"
+        self.button.setText(text + "  \u25be")
+        self.button.setToolTip(", ".join(names) or self.spec.info.help or "")
 
     def _fill(self, names: List[str], ticked: List[str]) -> None:
         from PySide6.QtWidgets import QListWidgetItem
         blocked = self.list.blockSignals(True)
         self.list.clear()
         everything = self.empty_is_all and not ticked and not self._none
-        shown = list(names) + [n for n in ticked if n not in names]
-        for name in shown:
-            item = QListWidgetItem(name if name in names else f"{name} (not there)")
-            item.setData(Qt.UserRole, name)
-            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-            item.setCheckState(Qt.Checked if everything or name in ticked else Qt.Unchecked)
-            self.list.addItem(item)
+        vocabulary = {n for _, members in self.groups for n in members}
+        self._unseen = [n for n in ticked if n not in names and n in vocabulary]
+        shown = list(names) + [n for n in ticked if n not in names
+                               and n not in self._unseen]
+        sections = [(None, shown)]
+        if self.groups:
+            sections = [(g, [n for n in members if n in shown])
+                        for g, members in self.groups]
+            grouped = {n for _, members in sections for n in members}
+            sections.append(("other", [n for n in shown if n not in grouped]))
+        for group, members in sections:
+            if group is not None:
+                if not members:
+                    continue
+                header = QListWidgetItem(group)
+                font = header.font()
+                font.setBold(True)
+                header.setFont(font)
+                header.setData(Qt.UserRole, None)
+                header.setData(Qt.UserRole + 1, tuple(members))
+                header.setFlags(header.flags() | Qt.ItemIsUserCheckable)
+                self.list.addItem(header)
+            for name in members:
+                item = QListWidgetItem(("    " if group is not None else "")
+                                       + (name if name in names else f"{name} (not there)"))
+                item.setData(Qt.UserRole, name)
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                item.setCheckState(Qt.Checked if everything or name in ticked
+                                   else Qt.Unchecked)
+                self.list.addItem(item)
+        self._show_groups()
         self.list.blockSignals(blocked)
+        self._name_ticked()
 
     # the interface a form expects of a field
     def set_choices(self, choices) -> None:
@@ -728,15 +854,17 @@ class ColumnsField(QWidget):
 
     def set(self, value) -> None:
         self._none = False
+        # kept for a list not filled yet: the choices come after the value
+        self._value = list(value or [])
         self._fill(self._names, list(value or []))
 
     def value(self) -> List[str]:
-        items = [self.list.item(i) for i in range(self.list.count())]
+        items = self._items()
         if not items:
             return list(self._value)
         ticked = [it.data(Qt.UserRole) for it in items if it.checkState() == Qt.Checked]
         if not self.empty_is_all:
-            return ticked
+            return ticked + [n for n in self._unseen if n not in ticked]
         if ticked:
             self._none = False
         return [] if len(ticked) == len(items) else ticked
@@ -789,6 +917,8 @@ class ShapesField(QWidget):
 
 #: px: a key parameter's label wraps beyond this, a component's name before it
 KEY_LABEL_WIDTH = 150
+# how far an option's label (`param(under=...)`) is set in, in pixels
+SUB_INDENT = 14
 
 
 class PresetField(QWidget):
@@ -1283,6 +1413,8 @@ class SettingsForm(QWidget):
             label = QLabel(spec.info.label or name)
             if spec.info.help:
                 label.setToolTip(spec.info.help)
+            if spec.info.under:              # an option of the field above
+                label.setIndent(SUB_INDENT)
             self.labels[name] = label
             if spec.info.beside and last_row is not None:
                 # on the row before: its label a small word between the two
@@ -1321,13 +1453,24 @@ class SettingsForm(QWidget):
         self._specs = specs
         self._keys: Dict[str, str] = {}
         self.key_fields: Dict[str, QWidget] = {}
+        # the last `set_shown` / `set_active` flags, by path: a key's copy is
+        # hidden or greyed with its field, or with a part above it
+        self._key_flags: dict[str, dict[str, bool]] = {"shown": {}, "active": {}}
         keys_box = QWidget()
+        column = QVBoxLayout(keys_box)
+        column.setContentsMargins(0, 0, 0, 0)
+        rows = QWidget()
         self._keys_form = form_layout()
-        keys_box.setLayout(self._keys_form)
+        rows.setLayout(self._keys_form)
+        column.addWidget(rows)
+        # below the keys, what `set_keys` never clears: a chain's step's window buttons (`PluginPanel`)
+        self.keys_foot = QWidget()
+        QVBoxLayout(self.keys_foot).setContentsMargins(0, 0, 0, 0)
+        column.addWidget(self.keys_foot)
         self.keys_section = CollapsibleSection("key parameters", keys_box, expanded=True)
         self.keys_section.hide()
         first_section = next((k for k in range(layout.count())
-                              if isinstance(layout.itemAt(k).widget(), CollapsibleSection)),
+                              if isinstance(widget_at(layout, k), CollapsibleSection)),
                              layout.count())
         layout.insertWidget(first_section, self.keys_section)
         self.changed.connect(self._sync_keys)
@@ -1457,6 +1600,20 @@ class SettingsForm(QWidget):
             self.key_fields[path] = proxy
         self.keys_section.setVisible(bool(self.key_fields))
         self._sync_keys()
+        self._flag_keys()
+
+    def _flag_keys(self) -> None:
+        """Hide and grey the keys' copies as their fields are: a chain's
+        *bead movies* at the top goes with the fit step's beads part when
+        the registration is from a file, or the movie is read as one."""
+        def on(kind: str, path: str) -> bool:
+            flags = self._key_flags[kind]
+            parts = path.split(".")
+            return all(flags.get(".".join(parts[:k]), True) for k in range(1, len(parts) + 1))
+        for path, proxy in self.key_fields.items():
+            self._keys_form.setRowVisible(proxy, on("shown", path))
+            proxy.setEnabled(on("active", path))
+        self.keys_section.setVisible(any(on("shown", p) for p in self.key_fields))
 
     def _key_edited(self, path: str, proxy) -> None:
         try:
@@ -1536,6 +1693,8 @@ class SettingsForm(QWidget):
         session decides (`Plugin.describe`).  Unknown names are ignored, as
         for hints."""
         for path, choices in lists.items():
+            if path in self.key_fields:              # its copy at the top offers them too, as for hints
+                self.key_fields[path].set_choices(choices)
             if self._routed("set_choices", path, choices):
                 continue
             target = self
@@ -1577,6 +1736,8 @@ class SettingsForm(QWidget):
         answers `value()`, so greying a field cannot change what a run does.
         Unknown names are ignored, as in `set_hints`.
         """
+        self._key_flags["active"].update(flags)
+        self._flag_keys()
         for path, on in flags.items():
             if self._routed("set_active", path, on):
                 continue
@@ -1600,6 +1761,8 @@ class SettingsForm(QWidget):
         keeps its value and still answers `value()`.  Unknown names are
         ignored.
         """
+        self._key_flags["shown"].update(flags)
+        self._flag_keys()
         touched = set()
         for path, on in flags.items():
             if self._routed("set_shown", path, on):

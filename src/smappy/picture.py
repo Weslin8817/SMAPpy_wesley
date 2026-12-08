@@ -146,6 +146,8 @@ def colour_scales(layers: Sequence[LayerSnapshot]) -> List[tuple]:
         field = layer.settings.color_field
         if field is None or layer.locs is None or field not in layer.locs:
             continue
+        if luts.is_ids(layer.display.lut):
+            continue                 # a colour per id is no scale to read off
         lo, hi = layer.settings.color_range or finite_range(layer.locs[field])
         try:
             table = luts.get(layer.display.lut, luts.field_inversion(layer.display.invert))
@@ -632,6 +634,8 @@ def describe_view(session, layers: Sequence[LayerSnapshot], settings: Any,
             entry["grouped"] = bool(layer.grouped)
             entry["files"] = layer.files
             entry["filter"] = {k: list(v) for k, v in layer.ranges.items()}
+            if layer.inverted:
+                entry["inverted"] = sorted(layer.inverted)
         described.append(entry)
     out["layers"] = described
     return _plain(out)

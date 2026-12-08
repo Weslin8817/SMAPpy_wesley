@@ -49,9 +49,10 @@ from typing import Optional
 import numpy as np
 
 from ..plugins import param
-from .core import (CalibrationSettings, brightness_centre, classify_brightness, find_peaks, measure_peaks,
-                   saturation_of, select_beads)
+from .core import (CalibrationSettings, brightness_centre, classify_brightness, doubles, find_peaks,
+                   judge_shapes, measure_peaks, saturation_of, select_beads)
 from .input import BeadStack, discover_acquisitions, read_bead_stacks
+from .medium import WATER, index_field, medium_field, resolve, settle
 
 KEEP = slice(1, None)            # every slice but the first (module docstring)
 
@@ -61,8 +62,12 @@ DESIGN_COVERSLIP_UM = 170.0
 #: the order a calibration learns up to unless told: n_max 6, with 8 the held-out check (plan §10)
 AUTO_ORDER = 6
 
-MAGNITUDES = (("minimal", "minimal (cos θ^γ)"), ("free", "Zernike"), ("symmetric", "symmetric Zernike"),
-              ("fixed", "fixed (apodisation)"))
+#: "held": the minimal magnitude with γ not learnt but held, as in situ holds it -- from *start from*, the
+#: microscope's kept pupil or its entry's gamma (`hold_gamma`).  A choice of the magnitude rather than a tick of
+#: its own (the user's, November 2026: hold γ only if the form does not grow); NA stays *learn NA*'s, learnt
+#: against a held γ, never together with a learnt one unless asked (γ and the aperture trade)
+MAGNITUDES = (("minimal", "minimal (cos θ^γ)"), ("held", "minimal, γ held"), ("free", "Zernike"),
+              ("symmetric", "symmetric Zernike"), ("fixed", "fixed (apodisation)"))
 BLURS = (("free", "free"), ("round", "round"), ("fixed", "fixed"))
 #: the stage's drift through a stack (`uipsf.model.geometry`): none, a lateral one growing linearly through
 #: each stack, or a free one per slice
@@ -82,6 +87,7 @@ class PSFModelSettings:
     magnitude: str = param(
         "minimal", label="pupil magnitude", choices=MAGNITUDES,
         help="minimal: cos θ^γ, the ring beyond the critical angle and the NA, a few physical numbers; "
+             "γ held: the same with γ held from start from or the microscope; "
              "Zernike: every mode up to the order; symmetric: the rotationally symmetric ones; "
              "fixed: uniform, the apodisation only")
     # round by default everywhere, in situ too (the user's, November 2026): free took up astigmatism the pupil
@@ -104,6 +110,11 @@ class PSFModelSettings:
     saf_damping: bool = param(True, label="SAF damping", advanced=True,
                               help="minimal magnitude: learn a damping of the supercritical-angle ring, the "
                                    "light beyond the critical angle; off: the ring of a point on the coverslip")
+    # the same ring on a Zernike magnitude (`uipsf.model.build.make_pupil`).  Not in the form (the user's, November
+    # 2026): on M5's beads h traded with the high radial modes and the spline drawn without it compressed z by
+    # up to 17 %; kept for scripts that study it (benchmarks/uipsf/real/m5_psf_model.py)
+    zernike_ring: bool = param(False, label="SAF damping on Zernikes", hidden=True,
+                               help="a Zernike magnitude's ring damped as a minimal one's, with SAF damping on")
     # the aperture's NA learnt (`MinimalPupil.learn_na`): an option, not the default (the user's, November 2026) --
     # the 4Pi beads wanted 0.97 of the objective's NA and one objective's 0.98, which is not yet understood
     learn_na: bool = param(False, label="learn NA", advanced=True,
@@ -114,6 +125,11 @@ class PSFModelSettings:
     learn_n_med: bool = param(False, label="learn sample index", advanced=True,
                               help="learn the sample's refractive index from the microscope's *sample index*, "
                                    "a diagnostic; off: as typed")
+    # what *γ held* holds, filled at Run (`hold_gamma`) and kept with the model's options, so that a run on
+    # halves of the beads or a model read back holds the same; never typed
+    held_gamma: Optional[float] = param(None, label="held γ", hidden=True, help="the γ held, found at Run")
+    held_na: Optional[float] = param(None, label="held NA", hidden=True, help="the NA learnt with the held γ")
+    held_source: str = param("", label="held from", hidden=True, help="where the held γ came from")
 
     def __post_init__(self):
         if self.magnitude not in dict(MAGNITUDES):
@@ -151,6 +167,13 @@ class BeadSettings:
     heldout: float = param(0.0, label="held out", min=0.0, max=0.5, advanced=True,
                            help="the fraction of beads kept out of learning and localised for the "
                                 "held-out report")
+    # uipsf's M7: at most 50 nm apart loses phase precision only as the CRLB says, for a fraction of the time
+    max_dz_nm: float = param(50.0, label="largest z step", unit="nm", min=1.0, advanced=True,
+                             help="learn from every n-th slice, n the most whose step stays within this")
+    # ±1.5 µm by default (November 2026): the far slices of a ±2 µm stack are mostly background
+    z_range_nm: Optional[float] = param(1500.0, label="learn z range", unit="nm", min=100.0, advanced=True,
+                                        help="± about focus learnt from, a shorter stack whole; auto: the whole "
+                                             "stack")
 
     def __post_init__(self):
         if self.drift not in dict(DRIFTS):
@@ -160,17 +183,32 @@ class BeadSettings:
     def from_options(cls, options: dict) -> "BeadSettings":
         """The settings a model file kept (`Calibration.options`, written by `asdict`: the PSF model nested)."""
         from ..plugins import settings_from
-        return settings_from(cls, options or {})
+        options = dict(options or {})
+        options.setdefault("z_range_nm", None)      # a model of before the range learnt from the whole stack
+        return settings_from(cls, options)
 
     @property
     def order(self) -> int:
         return self.psf.order
 
 
+def bead_size_warning(settings: "BeadSettings") -> Optional[str]:
+    """What to say of a bead calibration left at a bead diameter of 0, or None.
+
+    0 (point-like) stays the default: the beads in use are 40 or 100 nm, and either as a default would be
+    wrong half the time without anyone noticing.  But 0 is almost never right either -- a 100 nm bead
+    blurs the PSF along z noticeably -- so it is flagged rather than silently taken (the user's, November
+    2026)."""
+    if getattr(settings, "bead_diameter_nm", None) == 0:
+        return ("bead diameter is 0: the beads are taken as points; type their size (often 40 or 100 nm), "
+                "which the model takes out of the PSF")
+    return None
+
+
 def model_shown(method: str, magnitude: str = "minimal", dual: bool = False, layered: bool = False,
                 ring: bool = True) -> dict:
     """Which of `BeadSettings`' fields a method's form shows (`FormState.shown`, dotted for the PSF part):
-    ``method`` "beads" or "insitu"; ``magnitude`` the chosen one; ``dual`` two channels; ``layered`` a
+    ``method`` "beads", "insitu" or "molecules"; ``magnitude`` the chosen one; ``dual`` two channels; ``layered`` a
     coverslip of another index than the immersion's; ``ring`` whether the sample's index is below the NA, so
     that there is supercritical light to damp.
 
@@ -178,13 +216,23 @@ def model_shown(method: str, magnitude: str = "minimal", dual: bool = False, lay
     In situ decides the magnitude by its *hold* (a bead model's γ held, or γ learnt) and never learns the
     SAF damping, the bead's size or the stage's drift, which are the beads'.  *learn NA* is offered in every
     method for a minimal magnitude; in situ holding a bead model's γ holds its learnt NA too.  Field
-    dependence is for one channel of beads, for now (docs/uipsf/field-dependence.md).  The tilt: always in
-    situ, where molecules above the glass see it; for beads only through a coverslip of another index."""
+    dependence is learnt by beads and by molecules on the coverslip, in one channel or two, and in situ
+    in one (docs/uipsf/field-dependence.md §13).  The tilt: always in
+    situ, where molecules above the glass see it; for beads only through a coverslip of another index.
+    Molecules on the coverslip in z sweeps choose the magnitude as beads do, but have no SAF damping of their
+    own -- their common height damps the ring physically (`uipsf.model.CoverslipStackGeometry`) -- no bead,
+    no drift (each molecule is one frame) and no tilt (a point at the glass sees none through oil), and
+    nothing held out; their field dependence adds the focal surface's curvature (`molecule_stack_run`)."""
+    if method == "molecules":
+        return {"psf.magnitude": True, "psf.saf_damping": False, "psf.learn_na": magnitude in ("minimal", "held"),
+                "psf.learn_n_med": True, "bead_diameter_nm": False, "drift": False, "field_dependence": True,
+                "fit_tilt": False, "heldout": False, "max_dz_nm": False, "z_range_nm": False}
     beads = method != "insitu"
-    return {"psf.magnitude": beads, "psf.saf_damping": beads and magnitude == "minimal" and ring,
-            "psf.learn_na": magnitude == "minimal", "psf.learn_n_med": True,
-            "bead_diameter_nm": beads, "drift": beads, "field_dependence": beads and not dual,
-            "fit_tilt": not beads or layered}
+    minimal = magnitude in ("minimal", "held")
+    return {"psf.magnitude": beads, "psf.saf_damping": beads and minimal and ring,
+            "psf.learn_na": minimal, "psf.learn_n_med": True,
+            "bead_diameter_nm": beads, "drift": beads, "field_dependence": True,
+            "fit_tilt": not beads or layered, "heldout": True, "max_dz_nm": beads, "z_range_nm": beads}
 
 
 @dataclass
@@ -312,17 +360,6 @@ def _unit(h) -> np.ndarray:
     return h / h[2, 2]
 
 
-def _bright_enough(brightness, saturated, brightness_range) -> list:
-    """The indices not *too dim*: at least the median of the unsaturated ones divided by
-    √``brightness_range``, the bead average's lower bound (`core.classify_brightness`); all with no range."""
-    brightness = np.asarray(brightness, float)
-    unsaturated = ~np.asarray(saturated, bool)
-    if brightness_range is None or not unsaturated.any():
-        return list(range(len(brightness)))
-    lower = float(np.median(brightness[unsaturated])) / np.sqrt(brightness_range)
-    return [i for i, b in enumerate(brightness) if b >= lower]
-
-
 def _origin(st) -> np.ndarray:
     return np.array(st.roi[:2] if st.roi is not None else (0, 0), float)
 
@@ -353,10 +390,12 @@ def single_rois(stacks, camera, settings: CalibrationSettings | None = None, sli
     candidates = []
     for st in stacks:                       # one stack in memory at a time (`input.Planes`)
         images = np.asarray(st.images, np.float32)
-        yx, _, heights = find_peaks(images, settings)
-        candidates.append(measure_peaks(images, yx, settings, saturation_of(st.images, settings), heights))
+        yx, _, heights, merged = find_peaks(images, settings)
+        candidates.append(measure_peaks(images, yx, settings, saturation_of(st.images, settings), heights,
+                                        merged))
         del images
-    found = select_beads(candidates, settings)                   # isolated, over all stacks at once
+    # isolated, over all stacks at once; a double by its shape is marked to be left out (`judge_shapes`)
+    found = judge_shapes(select_beads(candidates, settings), settings)
     if not found:
         raise ValueError("no isolated beads found: review detection and the bead box")
     # specks out before the verdict, so a crowd of them cannot drag its median down to their level
@@ -384,15 +423,11 @@ def dual_rois(stacks, camera, settings=None, slices=KEEP) -> BeadROIs:
     # ones too dim, judged by the pair's light in both channels together: a ratiometric pair sends little
     # to one channel, and judging each channel apart dropped real pairs for their dim half
     fitted = fit_dual_transform(beads.secondary_points, beads.main_points, beads.settings.registration)
-    keep = _bright_enough([sum(part["brightness_adu"] for part in r["channel_records"]) for r in beads.records],
-                          [any(part["saturated"] for part in r["channel_records"]) for r in beads.records],
-                          settings.brightness_range)
+    keep = [i for i, r in enumerate(beads.records) if r["brightness_reason"] != "too dim"]   # `dual.judge_pairs`
     if not keep:
-        raise ValueError("every pair is too dim in a channel beside the others: review detection and brightness "
+        raise ValueError("every pair is too dim, both channels together: review detection and brightness "
                          "range")
     pairs = [beads.records[i] for i in keep]
-    for i, r in zip(keep, pairs):
-        r["pair_brightness_adu"] = sum(part["brightness_adu"] for part in r["channel_records"])
     per_channel = []
     for ch in (0, 1):
         per_channel.append([(r["channel_records"][ch]["stack"],) + tuple(int(round(v)) for v in
@@ -404,9 +439,11 @@ def dual_rois(stacks, camera, settings=None, slices=KEEP) -> BeadROIs:
     roi_xy = np.stack([[_origin(stacks[s]) + (x, y) for s, x, y in centres] for centres in per_channel], 1)
     batch, noise = _batch(data, saturated, cuts[0][2], camera, roi_xy[:, 0], [c[0] for c in per_channel[0]],
                           roi_xy)
-    records = [{"id": i, "stack": m[0], "x_px": m[1], "y_px": m[2],
+    # `double` kept from the pair: without it `detected_marks` found no doubles in two channels and left
+    # them in, where one channel's records pre-exclude them
+    records = [{"id": i, "stack": m[0], "x_px": m[1], "y_px": m[2], "double": bool(r.get("double")),
                 "channels": [{"x_px": m[1], "y_px": m[2]}, {"x_px": sc[1], "y_px": sc[2]}]}
-               for i, (m, sc) in enumerate(zip(*per_channel))]
+               for i, (m, sc, r) in enumerate(zip(*per_channel, pairs))]
     messages = [f"{int((~fitted.accepted).sum())} of {len(fitted.accepted)} pairs off the starting transform",
                 f"{len(beads.records) - len(keep)} of {len(beads.records)} pairs too dim, both channels "
                 f"together: not used"]
@@ -449,14 +486,17 @@ def z_grid(dz_nm: float, z_range_nm: float) -> tuple[np.ndarray, float]:
 
 
 def sample(learned, dz_nm: float, z_range_nm: float, roi_size: int = 27, upsample: int | None = UPSAMPLE,
-           channel: int = 0, field_xy=None) -> np.ndarray:
+           channel: int = 0, field_xy=None, depth_nm: float | None = None) -> np.ndarray:
     """The learnt PSF of ``channel`` as a voxel stack [z, y, x] for a point emitter on the central pixel,
     each pixel as the model sees it (`UPSAMPLE`): what a bead average is, without its noise.  ``learned`` is a uipsf
     `Calibration` or `LearnedPSF`; the bead's size is left out, the learnt blur kept, the channel's
-    photon share and defocus offset included (`uipsf.export.sample_psf`)."""
+    photon share and defocus offset included (`uipsf.export.sample_psf`).  ``depth_nm``, the emitter's height
+    above the glass (molecules on the coverslip, `molecule_stack_run`); a point at the glass without."""
     z, _ = z_grid(dz_nm, z_range_nm)
     xyz = np.c_[np.zeros((len(z), 2)), z]
     where = {} if field_xy is None else dict(field_xy=field_xy)      # a field-dependent model: where on the chip
+    if depth_nm is not None:
+        where["depth_nm"] = float(depth_nm)
     return learned.psf(xyz, roi_px=roi_size, upsample=upsample, channel=channel, **where).double().numpy()
 
 
@@ -478,6 +518,17 @@ def _upsample(learned, upsample) -> int:
     return int(learned.model.channels[0].psf.upsample if upsample is None else upsample)
 
 
+def learnt_index(learned) -> dict:
+    """The sample's and the immersion's index the model was learnt with (``sample_index``, ``n_immersion``),
+    recorded in the spline's parameters so that a fitter can say, without loading the model, when it draws
+    the PSF for another sample (`calibrate.medium.mismatch_text`); {} where the model does not say."""
+    try:
+        optics = learned.model.channels[0].psf.grid.optics
+        return {"sample_index": float(optics.n_med), "n_immersion": float(optics.n_imm)}
+    except AttributeError:
+        return {}
+
+
 def _record(learned, dz_nm, z_range_nm, roi_size, upsample) -> dict:
     options = getattr(learned, "options", None)
     if options is not None and not isinstance(options, dict):
@@ -486,6 +537,7 @@ def _record(learned, dz_nm, z_range_nm, roi_size, upsample) -> dict:
     from uipsf.diagnostics import coverslip_tilt
     tilt = coverslip_tilt(learned)
     extra = {} if tilt is None else {"coverslip_tilt_deg": [[float(v), float(e)] for v, e in zip(*tilt, strict=True)]}
+    extra.update(learnt_index(learned))
     return {"method": "uipsf2_pupil", "zernikes": _zernikes(learned), "options": options or {}, **extra,
             "sampling": {"dz_nm": float(dz_nm), "z_range_nm": float(z_range_nm), "roi_size": int(roi_size),
                          "upsample": _upsample(learned, upsample)},
@@ -494,48 +546,60 @@ def _record(learned, dz_nm, z_range_nm, roi_size, upsample) -> dict:
 
 
 def spline_calibration(learned, dz_nm: float, z_range_nm: float, roi_size: int = 27, upsample: int | None = UPSAMPLE,
-                       camera=None):
+                       camera=None, depth_nm: float | None = None):
     """smappy's `SplineCalibration` of a one-channel uipsf model, normalised as the bead average's
     (`core._single_model`: clipped at zero, the brightest plane summing to one, no smoothing, since a
     model has no noise to smooth), so that Spline 3D reads either alike.  ``camera`` records its EM
-    state and pixel size, as the bead average does."""
+    state and pixel size, as the bead average does.  ``depth_nm`` as `sample`'s."""
     from ..io.calibration import SplineCalibration
     from .core import spline_coefficients
     if learned.model.n_channels != 1:
         raise ValueError("a model of several channels makes a dual calibration (`dual_calibration`)")
     _, z0 = z_grid(dz_nm, z_range_nm)
-    psf = np.maximum(sample(learned, dz_nm, z_range_nm, roi_size, upsample), 0)
+    psf = np.maximum(sample(learned, dz_nm, z_range_nm, roi_size, upsample, depth_nm=depth_nm), 0)
     scale = float(psf.sum(axis=(1, 2)).max())
     psf /= scale
-    field = field_splines(learned, dz_nm, z_range_nm, roi_size, upsample, scale)
+    field = field_splines(learned, dz_nm, z_range_nm, roi_size, upsample, scale, depth_nm=depth_nm)
     parameters = dict(_record(learned, dz_nm, z_range_nm, roi_size, upsample),
                       normalization="maximum plane sum = 1")
     psf = psf.astype(np.float32)
     if getattr(camera, "microscope", None):
         parameters["microscope"] = dict(camera.microscope)
-    if field is not None:
-        # ``psf`` is the field's centre, the middle of the beads' span and so of the grid: the spline a
-        # reader that ignores the field fits with
-        parameters["field_grid"] = list(field.shape)
-        parameters["field_blend_error"] = float(field.blend_error)
-        from ..field_splines import limit_warning
-        warning = limit_warning(field.shape[0], field.blend_error)
-        if warning is not None:
-            # kept with the calibration, so the window's summary and a later reader see it too
-            parameters["field_warning"] = warning
-            import warnings
-            warnings.warn(warning, stacklevel=2)
-    return SplineCalibration(spline_coefficients(psf), float(dz_nm), z0, x0=(roi_size - 1) / 2, psf=psf,
-                             em_on=None if camera is None else bool(camera.is_em),
-                             pixelsize_um=None if camera is None or camera.pixelsize_um is None
-                             else np.atleast_1d(np.asarray(camera.pixelsize_um, float)),
-                             parameters=parameters, field_splines=field)
+    out = SplineCalibration(spline_coefficients(psf), float(dz_nm), z0, x0=(roi_size - 1) / 2, psf=psf,
+                            em_on=None if camera is None else bool(camera.is_em),
+                            pixelsize_um=None if camera is None or camera.pixelsize_um is None
+                            else np.atleast_1d(np.asarray(camera.pixelsize_um, float)),
+                            parameters=parameters)
+    # ``psf`` is the field's centre, the middle of the beads' span and so of the grid: the spline a reader
+    # that ignores the field fits with
+    _with_field(out, field)
+    return out
 
 
-def field_extent(learned):
-    """((x, y) lowest, (x, y) highest) chip pixels of the beads a field-dependent model was learnt on: where
-    its field is known, and so the span of its spline grid; None without a field or bead positions."""
-    if all(getattr(ch, "field", None) is None for ch in learned.model.channels):
+def _apply(h, xy) -> np.ndarray:
+    """Chip positions ``xy`` [N, 2] through the projective map ``h``."""
+    xy = np.asarray(xy, float).reshape(-1, 2)
+    p = np.c_[xy, np.ones(len(xy))] @ np.asarray(h, float).T
+    return p[:, :2] / p[:, 2:]
+
+
+def main_position(learned, channel: int, xy) -> np.ndarray:
+    """Channel ``channel``'s chip positions ``xy`` [N, 2] on the main channel's chip, where a field-dependent
+    model's field is a function of them (`uipsf.workflows.calibrate.bead_model`): the model's own transform,
+    secondary onto main."""
+    if channel == 0:
+        return np.asarray(xy, float).reshape(-1, 2)
+    return _apply(_transform(learned), xy)
+
+
+def field_extent(learned, channel: int = 0):
+    """((x, y) lowest, (x, y) highest) chip pixels of the beads a field-dependent model was learnt on, in
+    channel ``channel``'s own chip pixels (the main channel's positions through the model's transform): where
+    its field is known, and so the span of that channel's spline grid; None without a field or bead
+    positions, or over less than `uipsf.diagnostics.field.MIN_SPAN_UM`, where the field's report says it
+    cannot be told from the model's misfit: one spline, not a grid of that misfit."""
+    field = getattr(learned.model.channels[channel], "field", None)
+    if field is None:
         return None
     if callable(getattr(learned, "beads_field_xy", None)):
         xy = learned.beads_field_xy()
@@ -545,33 +609,39 @@ def field_extent(learned):
     if not xy:
         return None
     xy = np.asarray(xy, float)
+    from uipsf.diagnostics.field import MIN_SPAN_UM
+    if float(np.max((xy.max(0) - xy.min(0)) * np.asarray(field.pixel_size_nm)) / 1000.0) < MIN_SPAN_UM:
+        return None
+    if channel:
+        xy = _apply(np.linalg.inv(_transform(learned)), xy)
     return xy.min(0), xy.max(0)
 
 
-def field_splines(learned, dz_nm: float, z_range_nm: float, roi_size: int, upsample, scale: float):
+def field_splines(learned, dz_nm: float, z_range_nm: float, roi_size: int, upsample, scale: float,
+                  depth_nm: float | None = None, channel: int = 0):
     """The node splines of a field-dependent model (`smappy.field_splines`), on the smallest grid over the
     beads' span whose blend keeps to `field_splines.TOLERANCE`, every node normalised by the centre's
-    ``scale`` so that the blend is one; None without a field, or when one spline is enough."""
-    from ..field_splines import FieldSplines, choose_grid, grid_nodes
-    from .core import spline_coefficients
-    extent = field_extent(learned)
+    ``scale`` so that the blend is one; None without a field, or when one spline is enough.  ``depth_nm``
+    as `sample`'s (molecules on the coverslip: their height).  ``channel``: a two-channel model's, its grid
+    over its own chip pixels, each node drawn where the field puts it on the main channel's
+    (`main_position`), so the secondary's splines are right for a fit that knows only its own chip."""
+    extent = field_extent(learned, channel)
     if extent is None:
         return None
-    lo, hi = extent
-    cache = {}
 
     def psf_at(x, y):
-        key = (round(float(x), 3), round(float(y), 3))
-        if key not in cache:
-            cache[key] = np.maximum(sample(learned, dz_nm, z_range_nm, roi_size, upsample, field_xy=key), 0) / scale
-        return cache[key]
+        # not cached: the grid search draws each PSF once, and keeping them held 3 GB for 13 × 13
+        where = tuple(float(v) for v in main_position(learned, channel, [(x, y)])[0])
+        psf = sample(learned, dz_nm, z_range_nm, roi_size, upsample, channel, field_xy=where, depth_nm=depth_nm)
+        return np.maximum(psf, 0) / scale
+    return node_splines(psf_at, *extent)
 
-    n, error = choose_grid(psf_at, lo, hi)
-    if n == 1:
-        return None
-    xs, ys = grid_nodes(lo[0], hi[0], n), grid_nodes(lo[1], hi[1], n)
-    coeff = np.stack([spline_coefficients(psf_at(x, y).astype(np.float32)) for y in ys for x in xs])
-    return FieldSplines(coeff, xs, ys, blend_error=error)
+
+def node_splines(psf_at, lo, hi):
+    """`smappy.field_splines.node_splines` (the grid, each node cut to `field_splines.node_cells`), for the
+    callers here that draw their own PSFs: the in situ spline, the molecules'."""
+    from ..field_splines import node_splines as nodes
+    return nodes(psf_at, lo, hi)
 
 
 def _transform(learned) -> np.ndarray:
@@ -582,24 +652,50 @@ def _transform(learned) -> np.ndarray:
 
 
 def dual_calibration(learned, dz_nm: float, z_range_nm: float, roi_size: int = 27,
-                     upsample: int | None = UPSAMPLE):
+                     upsample: int | None = UPSAMPLE, depth_nm: float | None = None, camera=None):
     """smappy's `DualColorCalibration` of a two-channel uipsf model: both channels sampled on one z grid
     (a biplane offset is in the PSFs), normalised jointly by `positive_pair_models`, so each channel's
     `photon_normalization` is its learnt photon share; the model's transform and the split it was
-    learnt on.  Spline 3D 2C reads it as one of its own (tests/uipsf_tests/test_smappy_dual.py)."""
+    learnt on.  Spline 3D 2C reads it as one of its own (tests/uipsf_tests/test_smappy_dual.py).  ``depth_nm``
+    as `sample`'s.  ``camera`` records its EM state, as `spline_calibration`'s and the dual bead average's do:
+    without it a movie taken with the other EM gain was not even warned about (Zenodo 2ch, 2026-11-27)."""
     from .core import positive_pair_models
     from .dual import DualColorCalibration
     if learned.model.n_channels != 2:
         raise ValueError("a dual calibration needs a model of two channels")
     if learned.geometry is None:
         raise ValueError("the model does not say how the chip was split; learn it from dual_rois")
-    raw = np.stack([sample(learned, dz_nm, z_range_nm, roi_size, upsample, c) for c in range(2)])
+    raw = np.stack([sample(learned, dz_nm, z_range_nm, roi_size, upsample, c, depth_nm=depth_nm) for c in range(2)])
     settings = CalibrationSettings(roi_size=roi_size, smooth_z_nm=0.0, smooth_xy_px=0.0)
     (main, secondary), _ = positive_pair_models(raw, dz_nm, settings)
     record = _record(learned, dz_nm, z_range_nm, roi_size, upsample)
-    for model in (main, secondary):
+    for c, model in enumerate((main, secondary)):
         model.parameters.update(record)
+        # each channel's node splines, normalised by the pair's joint factor as its centre is
+        _with_field(model, field_splines(learned, dz_nm, z_range_nm, roi_size, upsample,
+                                         float(model.parameters["common_normalization"]), depth_nm, c))
+        if camera is not None:
+            model.em_on = bool(camera.is_em)
     return DualColorCalibration(main, secondary, _transform(learned), dict(learned.geometry), dict(record))
+
+
+def _with_field(calibration, field) -> None:
+    """``field`` (or None) onto ``calibration`` with its grid and blend error in the parameters, and the
+    largest grid's warning where it applies (`field_splines.limit_warning`)."""
+    calibration.field_splines = field
+    if field is None:
+        return
+    calibration.parameters["field_grid"] = list(field.shape)
+    calibration.parameters["field_blend_error"] = float(field.blend_error)
+    from ..field_splines import grids, limit_warning
+    psf = getattr(calibration, "psf", None)
+    largest = None if psf is None else grids(psf.shape[-1] - 1)[-1]   # the grids this box offers at most
+    warning = limit_warning(field.shape[0], field.blend_error, largest=largest)
+    if warning is not None:
+        # kept with the calibration, so the window's summary and a later reader see it too
+        calibration.parameters["field_warning"] = warning
+        import warnings
+        warnings.warn(warning, stacklevel=3)
 
 
 def objective_pupil(cal, source: str = "") -> dict:
@@ -616,40 +712,52 @@ def objective_pupil(cal, source: str = "") -> dict:
     return dict(psf.describe(cal.shared()), source=str(source), date=_dt.date.today().isoformat())
 
 
+#: The group of a calibration file its model is kept in: uipsf's `export.model_file.EMBEDDED`, written out
+#: here so that reading whether a calibration has one needs neither uipsf nor torch.
+MODEL_GROUP = "uipsf"
+
+
 def model_path(path) -> Path:
-    """Where the model file goes beside a calibration: ``x_3dcal.h5`` -> ``x_3dcal.uipsf.h5``."""
+    """Where an older calibration's model file is beside it: ``x_3dcal.h5`` -> ``x_3dcal.uipsf.h5``.  A
+    calibration saved since November 2026 carries its model (`MODEL_GROUP`); this is read for the others."""
     path = Path(path)
     return path.with_name(path.stem + ".uipsf.h5")
 
 
-def save(path, cal, calibration, overwrite: bool = False) -> tuple[Path, Path]:
-    """The spline (or dual) ``calibration`` at ``path`` and the uipsf ``cal`` (a `Calibration`) beside it
-    (`model_path`), which re-samples it on another grid without learning again; the calibration
-    records the model file's name.  Returns both paths."""
+def carries_model(path) -> bool:
+    """Whether the calibration at ``path`` carries its model (`save`), or the localization file at ``path``
+    carries a copy of one with the calibration it was fitted with (`io.embedded`); read with h5py alone."""
+    from ..io.embedded import model_group
+    return model_group(path) is not None
+
+
+def save(path, cal, calibration, overwrite: bool = False) -> Path:
+    """The spline (or dual) ``calibration`` at ``path`` with the uipsf ``cal`` (a `Calibration`) inside it, in
+    the group `MODEL_GROUP`: the model re-samples the spline on another grid, at another depth, without
+    learning again.  One file, so the spline cannot travel without what it was drawn from -- a model file
+    beside it, as saved until November 2026, was lost whenever the spline alone was copied.  A model file
+    left beside it by an earlier save is removed: it would describe another run.  Returns the path."""
     import uipsf
 
     from ..io.calibration import save_spline_calibration
     from .dual import DualColorCalibration, save_dual_color_calibration
-    path, beside = Path(path), model_path(path)
-    if beside.exists() and not overwrite:
-        raise FileExistsError(f"{beside} exists")
+    path = Path(path)
     if isinstance(calibration, DualColorCalibration):
         for m in (calibration.main, calibration.secondary):
-            m.parameters["model_file"] = beside.name
-        calibration.parameters["model_file"] = beside.name
+            m.parameters.pop("model_file", None)
+        calibration.parameters.pop("model_file", None)
         save_dual_color_calibration(path, calibration, overwrite=overwrite)
     else:
-        calibration.parameters["model_file"] = beside.name
+        calibration.parameters.pop("model_file", None)
         save_spline_calibration(path, calibration, overwrite=overwrite)
-    uipsf.save_model(cal, beside)
-    return path, beside
+    uipsf.save_model(cal, path, group=MODEL_GROUP)
+    beside = model_path(path)
+    if beside.exists():
+        beside.unlink()
+    return path
 
 
 # ------------------------------------------------------------------ a whole run: what the window does
-
-#: the sample's index on *auto* for one objective (`OpticsSettings.sample_index`)
-WATER = 1.33
-
 
 @dataclass
 class OpticsSettings:
@@ -677,12 +785,11 @@ class OpticsSettings:
     n_immersion: Optional[float] = param(None, label="immersion index", min=1.0, max=2.0,
                                          help="the immersion medium's refractive index; auto: the "
                                               "microscope's, else oil's 1.518")
-    # auto keeps each mode's own assumption: water for one objective, index-matched for 4Pi (`fourpi_beads.learn`);
-    # typed, it is every mode's, and *learn sample index* starts from it
-    n_medium: Optional[float] = param(None, label="sample index", min=1.0, max=2.0, advanced=True,
-                                      help="the beads' medium: water 1.33, air 1.0, a mounting medium up to "
-                                           "the immersion's (index matched); auto: water's, the immersion's for "
-                                           "4Pi")
+    # the sample's index, a choice with presets (`medium`): auto keeps each mode's own assumption, water for one
+    # objective, index-matched for 4Pi (`fourpi_beads.learn`); *learn sample index* starts from it.  Not the
+    # microscope's, so the PSF window shows the two in a form of their own, outside the microscope control
+    medium: str = medium_field("water's 1.33, the immersion's for 4Pi")
+    n_medium: Optional[float] = index_field()
     n_coverslip: Optional[float] = param(None, label="coverslip index", min=1.0, max=2.0, advanced=True,
                                          help="auto: the microscope's for its objective, else the immersion's")
     # the thickness is the sample's, not the objective's: the design thickness is the microscope's
@@ -702,17 +809,26 @@ class OpticsSettings:
     emgain: Optional[float] = param(None, label="EM gain", min=0, help="auto: from the stacks")
 
     def camera_overrides(self) -> dict:
-        """The camera's numbers typed here, for `io.tiff.camera_metadata`."""
-        return {k: v for k, v in (("conversion", self.conversion), ("offset", self.offset),
-                                  ("emgain", self.emgain)) if v is not None}
+        """The camera's numbers typed here, for `io.tiff.camera_metadata`: the pixel too, in the
+        camera's µm -- typed, it is the user's word, and the beads' boxes are cut and their positions
+        measured with the camera's pixel (`pixel_size_nm`), which without it was the file's or none:
+        a stack with no pixel in its metadata or the camera database could not be calibrated with
+        the pixel typed here (2026-11-12)."""
+        out = {k: v for k, v in (("conversion", self.conversion), ("offset", self.offset),
+                                 ("emgain", self.emgain)) if v is not None}
+        if self.pixel_x_nm is not None:
+            out["pixelsize_um"] = self.pixel_x_nm / 1000
+            out["pixelsize_y_um"] = (self.pixel_y_nm or self.pixel_x_nm) / 1000
+        return out
 
     def resolved(self, camera, channels: int = 1, main: Optional[str] = None) -> dict:
         """The values a run uses: ``NA``, ``n_immersion``, ``wavelengths`` (one per channel, None where
         nothing gives one) and ``pixel`` (x, y), each typed or from the microscope and the camera.
 
         Dual colour: the main channel is the arm on ``main``'s half of the chip (``left``, ``right``,
-        ``upper``, ``lower``, the dual calibration's ``main_channel``); on *auto* the left or the upper,
-        as the dual calibration chooses it.  Single colour: the microscope's first arm, the transmitted
+        ``upper``, ``lower``, the dual calibration's ``main_channel``); on *auto* (None) the
+        microscope's first arm, the transmitted one, which is its main channel
+        (`dual.resolve_arrangement`), and the left or the upper where no arm has a side.  Single colour: the microscope's first arm, the transmitted
         one, over the whole chip -- nothing records whether the splitting dichroic was in."""
         scope = getattr(camera, "microscope", None) or {}
         values = scope.get("values") or {}
@@ -720,7 +836,10 @@ class OpticsSettings:
         if channels > 1 and arms:
             sides = [arm.get("side") for arm in arms]
             if main is None:
-                main = next((s for s in ("left", "upper") if any(
+                # the entry's main channel: its first arm's side.  It took the left or the upper
+                # half, which on M2 (transmitted right) gave the main channel the reflected arm's
+                # wavelength (2026-11)
+                main = sides[0] or next((s for s in ("left", "upper") if any(
                     x in (s, {"left": "right", "upper": "lower"}[s]) for x in sides)), None)
             if main in sides:
                 arms.sort(key=lambda arm: arm.get("side") != main)
@@ -765,17 +884,22 @@ class OpticsSettings:
         found = self.resolved(camera, channels, main)
         if found["pixel"] is None:
             pixel_size_nm(camera)                    # its error names what is missing
-        return [Optics(NA=found["NA"], wavelength_nm=w, n_imm=found["n_immersion"], n_med=self.sample_index(),
+        return [Optics(NA=found["NA"], wavelength_nm=w, n_imm=found["n_immersion"],
+                       n_med=self.sample_index(n_immersion=found["n_immersion"]),
                        pixel_size_nm=found["pixel"], n_cov=found["n_coverslip"],
                        d_cov_nm=found["coverslip_um"] * 1000, d_cov_design_nm=found["coverslip_design_um"] * 1000)
                 for w in found["wavelengths"]]
 
+    def __post_init__(self):
+        settle(self.medium, self.n_medium)          # refuses an unknown choice; the pair is read by `resolve`
+
     def sample_index(self, fourpi: bool = False, n_immersion: Optional[float] = None) -> float:
-        """The sample's index: as typed, else water's (`WATER`), or for 4Pi the immersion's ``n_immersion``, its
-        sample taken as index-matched."""
-        if self.n_medium is not None:
-            return float(self.n_medium)
-        return float(n_immersion) if fourpi and n_immersion else WATER
+        """The sample's index (`calibrate.medium`): a preset's, typed, or the immersion's ``n_immersion`` when
+        index matched; on *auto* water's (`WATER`), or for 4Pi the immersion's, its sample taken as
+        index-matched."""
+        n_imm = float(n_immersion) if n_immersion else 1.518
+        auto = n_imm if fourpi and n_immersion else WATER
+        return float(resolve(self.medium, self.n_medium, auto, n_imm))
 
     def coverslip_matters(self, camera) -> bool:
         """Whether the coverslip is a layer of its own here, an index other than the immersion's (a water or
@@ -812,23 +936,26 @@ MODEL_FILTER = "uipsf model or PSF calibration (*.h5);;All files (*)"
 class RunSettings:
     """What a run starts from and leaves behind."""
     start_from: str = param("", label="start from", kind="open_file", file_filter=MODEL_FILTER,
-                            help="a previous model of this microscope (its .uipsf.h5, or the calibration "
-                                 "beside it): the start, and the reference the Zernikes are drawn against")
+                            help="a previous model of this microscope (its calibration, or an older "
+                                 ".uipsf.h5): the start, and the reference the Zernikes are drawn against")
     save_model: bool = param(True, label="save model",
                              help="save the calibration and its model beside the stacks; off: figures only")
 
 
 def load_start(path):
-    """The uipsf model at ``path``: a model file, or the calibration a model file was saved beside."""
+    """The uipsf model at ``path``: a calibration that carries its model, a model file, or a calibration an
+    older save put a model file beside."""
     import uipsf
     path = Path(path)
     beside = model_path(path)
-    if not path.name.endswith(".uipsf.h5") and beside.exists():
+    if not carries_model(path) and not path.name.endswith(".uipsf.h5") and beside.exists():
         path = beside
+    from ..io.embedded import model_group
     try:
-        return uipsf.load_model(path)
+        return uipsf.load_model(path, group=model_group(path))
     except ValueError as error:
-        raise ValueError(f"{path.name} is not a uipsf model, and no model file is beside it") from error
+        raise ValueError(f"{path.name} is not a uipsf model and carries none, and no model file is beside "
+                         f"it") from error
 
 
 def default_save_path(paths, dual: bool) -> Path:
@@ -879,6 +1006,67 @@ def learns_tilt(model: BeadSettings, optics) -> BeadSettings:
     return model
 
 
+def hold_gamma(model: BeadSettings, start=None, camera=None, wavelength_nm: Optional[float] = None) -> BeadSettings:
+    """``model`` with what *pupil magnitude* "minimal, γ held" holds filled in (`PSFModelSettings.held_gamma`,
+    ``held_na``, ``held_source``); unchanged for any other magnitude, or where they are filled already (a
+    model's own options read back).
+
+    Where from, in in situ's order (`insitu_run.start_description`): *start from* (``start``, a `LearnedPSF`)
+    where it is a minimal model, with the NA it learnt; else the pupil kept with the beads' microscope; else the
+    microscope's ``gamma`` (`microscope_db.gamma_of`).  A ValueError with none: a γ the user chose to hold is
+    never learnt or guessed instead -- in situ's nominal γ is for molecules, where learning it is worse; beads
+    can learn it (*minimal*).  ``camera`` the beads' (its ``microscope``), ``wavelength_nm`` their emission."""
+    from dataclasses import replace
+    spec = model.psf
+    if spec.magnitude != "held" or spec.held_gamma is not None:
+        return model
+    from ..microscope_db import gamma_of, pupil_of
+    from .insitu_run import start_description
+    scope = getattr(camera, "microscope", None)
+    description, source = start_description(start, None if start is not None else pupil_of(scope))
+    gamma = na = None
+    if description and description.get("kind") == "minimal" and description.get("gamma") is not None:
+        gamma, na = float(description["gamma"]), description.get("na")
+    else:
+        gamma, na, source = gamma_of(scope, wavelength_nm)
+    if gamma is None:
+        raise ValueError("pupil magnitude 'minimal, γ held' needs a γ to hold: give a minimal model in start from, "
+                         "or the microscope's gamma (its entry, or a pupil kept with it); or choose 'minimal' to "
+                         "learn γ")
+    return replace(model, psf=replace(spec, held_gamma=float(gamma), held_na=None if na is None else float(na),
+                                      held_source=source))
+
+
+def _learnt_model(rois: BeadROIs, optics: OpticsSettings, model: BeadSettings):
+    """The model a run on ``rois`` learns (`calibrate_beads`' `bead_model`), for the estimates before it."""
+    from dataclasses import replace
+
+    from uipsf.workflows.calibrate import bead_model, learning_batch
+    if model.psf.magnitude == "held" and model.psf.held_gamma is None:
+        # an estimate of time and memory: a held γ costs what a learnt one does, and is found at Run
+        model = replace(model, psf=replace(model.psf, magnitude="minimal"))
+    batch = learning_batch(rois.batch, model)          # its z reach sizes the pupil grid, as in a run
+    channels = batch.data.shape[1]
+    found = optics.optics(rois.camera, channels, main_half(rois))
+    return bead_model(found, learns_tilt(model, found), tuple(batch.data.shape[-2:]),
+                      [None, rois.transform] if channels == 2 else None, float(batch.z_nm.abs().max()),
+                      field_centre_px=field_centre(batch))
+
+
+def estimate_memory(rois: BeadROIs, optics: OpticsSettings, model: BeadSettings):
+    """What learning ``rois`` will hold at most, before it runs: a `uipsf.solve.MemoryPlan` -- the beads
+    computed at once (as many as fit in the memory the system has free, `uipsf.solve.problem`), the most one
+    such chunk holds above what is in use now, measured on one bead of this model (`uipsf.memory`), and
+    what is free.  M6's 19 beads of 100 slices: chunks of 4, 8.5 GB expected, a run's peak 8.6 GB above the
+    3.7 GB it started from."""
+    from uipsf.device import on_model_device
+    from uipsf.noise import ShiftedPoisson
+    from uipsf.solve import memory_plan
+    from uipsf.workflows.calibrate import learning_batch
+    learnt = _learnt_model(rois, optics, model)
+    return memory_plan(learnt, ShiftedPoisson(), learning_batch(on_model_device(rois.batch, learnt), model))
+
+
 def estimate_seconds(rois: BeadROIs, optics: OpticsSettings, model: BeadSettings) -> float:
     """About how long learning ``rois`` will take, seconds, in well under a second: the model's forward pass
     on one bead, timed (`TIMED_PASSES`), times the beads, the parameters and `PASSES_PER_PARAMETER`.  A
@@ -890,15 +1078,10 @@ def estimate_seconds(rois: BeadROIs, optics: OpticsSettings, model: BeadSettings
     import torch
     from uipsf.device import on_model_device
     from uipsf.params import Params
-    from uipsf.workflows.beads import MAX_DZ_NM
-    from uipsf.workflows.calibrate import bead_model
+    from uipsf.workflows.calibrate import learning_batch
     batch = rois.batch
-    channels = batch.data.shape[1]
-    found = optics.optics(rois.camera, channels, main_half(rois))
-    learnt = bead_model(found, learns_tilt(model, found), tuple(batch.data.shape[-2:]),
-                        [None, rois.transform] if channels == 2 else None, float(batch.z_nm.abs().max()),
-                        field_centre_px=field_centre(batch))
-    one = on_model_device(batch.subset(torch.arange(1)), learnt).thinned(MAX_DZ_NM)
+    learnt = _learnt_model(rois, optics, model)
+    one = learning_batch(on_model_device(batch.subset(torch.arange(1)), learnt), model)
     start = Params(learnt.specs(one), 1, dtype=one.data.dtype, device=one.data.device)
     values = start.physical()
     times = []
@@ -921,7 +1104,8 @@ def run_calibration(paths, dual: bool, optics: OpticsSettings, model: BeadSettin
     calibration window's whole run, for a script too.
 
     ``previous`` (the window's *Calibrate* again with the same beads and settings): the same ROIs, its fit as the warm start, ``decisions``
-    ({bead: "include" | "exclude"}) applied.  ``camera`` defaults to the first acquisition's, as a fit
+    ({bead: "include" | "exclude"}) applied; None leaves out the beads marked doubles (`core.judge_shapes`),
+    as the window marks them, and {} none.  ``camera`` defaults to the first acquisition's, as a fit
     would resolve it.  ``save_to`` defaults to the bead calibration's name beside the stacks.  ``rois``,
     the beads found already (the window's *Detect beads*), skips finding them again."""
     from uipsf.workflows import calibrate_beads
@@ -936,8 +1120,11 @@ def run_calibration(paths, dual: bool, optics: OpticsSettings, model: BeadSettin
             rois = bead_rois(paths, camera, dual=dual, settings=detection)
         start = load_start(run.start_from) if run.start_from else None
         warm = None
+    if decisions is None and previous is None:
+        decisions = {i: "exclude" for i in doubles(rois.records)} or None
     channels = 2 if dual else 1
     found = optics.optics(rois.camera, channels, main_half(rois))
+    model = hold_gamma(model, start, rois.camera, found[0].wavelength_nm)
     cal = calibrate_beads(rois.batch, found, learns_tilt(model, found),
                           transforms=[None, rois.transform] if dual else None, geometry=rois.geometry,
                           start=start, noise=rois.noise, decisions=decisions, warm_start=warm,
@@ -947,7 +1134,7 @@ def run_calibration(paths, dual: bool, optics: OpticsSettings, model: BeadSettin
         dz = spline.dz_nm or float(rois.batch.z_step_nm)
         z_range = spline.z_range_nm or _auto_z_range(cal, rois.batch)
         roi = int(rois.batch.data.shape[-1])
-        result.calibration = (dual_calibration(cal, dz, z_range, roi) if dual
+        result.calibration = (dual_calibration(cal, dz, z_range, roi, camera=rois.camera) if dual
                               else spline_calibration(cal, dz, z_range, roi, camera=rois.camera))
         if dual:
             from ..io.calibration import keep_microscope
@@ -956,7 +1143,7 @@ def run_calibration(paths, dual: bool, optics: OpticsSettings, model: BeadSettin
         # a warm run (``previous``) replaces its own run's files; a new run never overwrites
         again = previous.saved if previous is not None else None
         path = Path(save_to) if save_to else again or default_save_path(paths, dual)
-        result.saved, _ = save(path, cal, result.calibration, overwrite=bool(save_to or again))
+        result.saved = save(path, cal, result.calibration, overwrite=bool(save_to or again))
     return result
 
 
@@ -986,9 +1173,9 @@ def covered_z_nm(cal, batch) -> tuple[float, float]:
     the range all of them cover, as the bead average crops its average (`core.build_calibration`)."""
     import torch
     from uipsf.device import on_model_device
-    from uipsf.workflows.beads import MAX_DZ_NM
+    from uipsf.workflows.calibrate import learning_batch
     used = list(cal.beads.used)
-    sub = on_model_device(batch, cal.model).thinned(MAX_DZ_NM).subset(torch.tensor(used))
+    sub = learning_batch(on_model_device(batch, cal.model), cal.options).subset(torch.tensor(used))
     with torch.no_grad():
         p = {k: v.to(sub.data.device) for k, v in cal.result.params.physical().items()}
         z = cal.model.geometry(p, sub)[..., 2].cpu().double().numpy()            # [E, K]

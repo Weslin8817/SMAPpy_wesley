@@ -30,6 +30,26 @@ and `smappy/simulate` are the record, and the code wins where they differ.
 * `ctx.table(layer)` -- `(locs, selection)` of any layer, by the same rule:
   `ctx.locs` and `ctx.selection` for the context's own.  `Session.table`
   links the grouped table on request, with its progress in `ctx.report`.
+* `ctx.layers(which="each", min_n=0, purpose="")` -- what a plugin that
+  measures measures, as `layer_tables.LayerTable` s (`index`, `name`,
+  `colour`, `table`, `selection`, `locs`, `filtered`, `suffix`): every
+  visible localization layer as it shows it (`"each"`), their selections
+  joined (`"together"`), or one layer by its place (0: layer 1).  A hidden
+  layer is never returned, not even asked for by its place: what the view
+  does not show, no plugin measures.  Grouped as the plugin asks, names made
+  unique, each layer's colour from its LUT, a layer thinner than `min_n`
+  left out with a warning; without a session the context's own selection.
+  In a region table the first layer's values keep their names and the
+  others' end in `suffix` (`_L2`, `_L3`).  `ctx.on(which)` is the context
+  narrowed to one choice -- `""` the first visible layer, `"together"` all
+  visible joined, `"2"` layer 2 -- its `locs`, `selection`, `ungrouped()`
+  and `layer` that, the kind of table (blinks or localizations) kept; a
+  plugin whose settings carry `use_layer = layer_param(...)` is handed it
+  by the base class, and the panel shows that field only while more than
+  one localization layer is visible.  The one walk over the layers
+  (`smappy/layer_tables.py`): Line Profile, Histogram, Statistics, Time
+  Course, Image quality, Precision, Blinking, Binding kinetics, Tracking
+  analysis use it.
 * `ctx.selection` -- over `ctx.locs`, what the user is looking at: the layer's filter *and* the
   ROI *and*, while the 3D window is open with "plugins use the slab" ticked,
   the slab (`session.selects_slab`), as a boolean mask.  `.apply(locs)` cuts the table,
@@ -43,10 +63,31 @@ and `smappy/simulate` are the record, and the code wins where they differ.
   the window its result's figures of the same names then replace (a fit's
   image tags, every few seconds).
 * `ctx.warn(text)` for what must not be missed: kept in `ctx.warnings`, shown
-  as its own line that progress does not overwrite.  Put the warnings in the
-  result's text if they should reach the history.
+  as its own line that progress does not overwrite, and after a Run in the
+  control window's status bar, orange, until the next run.  Put the warnings
+  in the result's text if they should reach the history.
 * `ctx.region_id` / `ctx.per_region` -- set when the run is one region of
   many (an ROI or a cluster); `ctx.region` is the shape, None for a cluster.
+* `ctx.frame` -- in an ROI of the ROI manager, the ROI's own frame
+  (`regions.SiteFrame`): its `center` and its `angle` (`ROI.angle`, 0 until
+  set, whether or not the project's *rotate* shows it turned), with
+  `to_site(xy)` / `to_data(uv)`; None elsewhere.  Every table of such a run
+  carries the same as two columns, `x_site_nm` / `y_site_nm` (SMAP's
+  `xnmrot` / `ynmrot`), beside `x_nm` / `y_nm`, which always stay the
+  file's positions.  Report a position meant to be found again in the file
+  in `x_nm`; use the site columns for the structure's own axes.  The site
+  columns are never written back to the session's table.
+* The ROI a per-region run is in is `ctx.rois.rois[ctx.region_id]`: its
+  centre, shape, lines, keywords (`annotations`), angle, `set_by` (who set
+  which of them: `roi.source("angle")` is "hand", a method's name or ""),
+  ranges and *use*, to read.  A measurement does not edit
+  it -- its results are stored against the ROI's signature, and an edit
+  under it would put them out of date as they are made.  What changes
+  ROIs is a plugin run over the project, not per region: it edits
+  `ctx.rois` inside `with ctx.rois.edit("what"):`, one step of the ROI
+  undo (*Centre ROIs*, *Filter ROIs*, *Write results* (to the ROIs)), and a segmenter
+  hands its ROIs back as sites (`ROIProject.add_site`: centre, shape,
+  ids, `angle`).
 * `ctx.stop` and `ctx.writer_finished` -- `threading.Event`s or None, set from
   another thread: end the run early keeping what it has, and "the live source
   is complete".  The panel's Run is Stop while a run goes, and sets `stop`.
@@ -74,6 +115,11 @@ and `smappy/simulate` are the record, and the code wins where they differ.
   bounds (`layer.ranges`), applied to the table it shows --
   `layer.state.filter_for(locset)` is its filter over either -- so on the
   grouped table a bound on `xy_err_nm` is a bound on the combined precision.
+  A bound can be inverted (`layer.inverted`, the Render tab's *invert*): the
+  layer then keeps what that bound throws away, NaN included, under the
+  others -- so `ctx.selection` is the rejects of that one bound, and a plugin
+  that reads `layer.ranges` to rebuild a mask must honour it
+  (`LocFilter.set(..., invert=True)`).
   Linking costs seconds to minutes -- say what is missing instead of doing it
   behind the user's back.  Once it has been
   built once, `group_id` and `n_in_group` are on the *ungrouped* table too
@@ -86,14 +132,46 @@ and `smappy/simulate` are the record, and the code wins where they differ.
 title=...)`, every part optional (`title` says what the figures are of, in
 the figure window's title).  `plot(ax)` is handed **one** axis; for a grid, pass
 `Plot(draw, panels=n, size=(w, h))` instead, and `draw` is handed the figure
-and lays out its own panels (`statistics.py`, `Analysis/Regions/Summarize/Histograms`
+and lays out its own panels (`statistics.py`, `histogram.py` on region results
 and the fit preview all do this).  Never set the figure's size or its layout
 engine: on the window's *All* page a plot is handed a `SubFigure`, which has
 neither, and `size` is the hint the window reads instead.  The *All* page is
 made when two or more figures are on it; `Plot(..., summary=False)` keeps a
 figure off it, for one that is already a page of everything
-(`statistics.py`).  Return the settings
+(`statistics.py`).  A layer of a figure one may want to see without --
+a fit over the data, a smoothed line -- is a switch, not a setting:
+`Plot(..., switches={"steps": True, "smoothed": False})` puts a tick per
+name beside the figure's toolbar, and `draw` is then handed them as
+``draw(target, switches={name: on})``; a click draws again without a run,
+and stays for the next ROI or run until the plugin's own default for it
+changes (`find_steps.py`).  A saved figure or the *All* page takes the
+defaults.  Return the settings
 that were actually used -- that is what the history records.
+
+A run in a region may hand back `overlays`, shapes to draw over it in the
+file's nm: `{"kind": "line" | "points" | "circle" | "polygon", "points":
+[[x, y], ...], "radius": r, "label": text}` each (`circle_fit.py`'s fitted
+circle, the *Trace inspector*'s axis).  They are kept with the region's
+results (`RegionTable.overlays`) and drawn over the ROI manager's ROI image,
+lines dotted and a polygon -- a region, such as the band a fitted blur
+covers -- closed and shaded under them; a picture only: nothing is measured
+from them and the ROI does not change.  A wrong one (an unknown kind, a
+point that is not finite, a polygon of fewer than three corners, more than
+`MAX_OVERLAY_POINTS` in all) is refused (`overlay_shapes`).  A plugin that
+must also run on an older SMAPpy asks `"polygon" in OVERLAY_KINDS`
+(`roi_manager.core`) first: an older one refuses the kind.  To make
+one the ROI's own line, *Write results* (to the ROIs).
+
+A run in a region may also hand back `proposals`: what its ROI could be,
+as values ready to take, by the keys `ROI.set_by` names properties by --
+`{"angle": deg, "centre": [x, y], "range:<attribute>": [lo, hi],
+"line:<name>": [[x0, y0], [x1, y1]], "keyword:<list>": word}` (the *Trace
+inspector* proposes its axis as the angle and the line *axis*).  Kept with
+the region's results (`proposal_values` checks them) and taken only when
+someone applies them -- the Regions tab's *Apply*, *Apply proposals to ROIs* in a
+chain, both through `roi_results.apply_proposals`, on the ROIs selected in
+the ROI manager (`ROIProject.chosen`: all when none is), what was set by
+hand left alone.  A measurement never changes its ROI by itself.
 
 `text` goes into the plugin panel's output box, however long it is; *Show result*
 opens the figures, or, for a result with none, the text in a window.  Set `text_window = True` on the
@@ -133,15 +211,15 @@ the result is made, where a misspelt key of `data` used to do nothing:
 | `images` | camera frames a fit kept (`smappy.rawframes`); they replace the session's raw frames, since a fit replaces the table |
 | `bounds` | `{field: (lo, hi)}`, a filter bound on every layer for a column the run has just written -- a plugin cannot set it itself, because a filter belongs to the table it was built from and the new table exists only once `Session.apply` has set it |
 | `layers` | layer set-ups, bounds and grouping per layer (`Session.set_layer_configs`; `Analysis/Process/Layers`) |
-| `renamed_columns` | `{old: new}`, columns this run renamed: each layer's bound, colour and weight column follow (`Session._follow_renames`; *Edit columns*) |
+| `renamed_columns` | `{old: new}`, columns this run renamed: each layer's bound, colour and weight column follow (`Session._follow_renames`; *Edit attributes*) |
 | `rois` | the ROIs the run added to the ROI manager's project (`[]` when it found none; None when it adds none): the manager redraws and a preview is dropped |
 | `roi_preview` | a segmenter's proposals, drawn grey and not added (`Session.show_preview`) |
 | `roi_project` | the whole ROI project as a chain left it, loaded into the session's |
-| `id_regions` | what was measured per region of an id column, `{column: {name: RegionTable}}`, added to `Session.id_regions`; a plugin that measures every region at once makes its table with `region_runs.column_table`, signed as a block's run would be, so it reads as current (`plugins/id_statistics.py`) |
+| `id_regions` | what was measured per region of an id column, `{column: {name: RegionTable}}`, added to `Session.id_regions`; a plugin that measures every region at once makes its table with `region_runs.column_table`, signed as a block's run would be, so it reads as current (`plugins/region_statistics.py`; the ROIs' whole table goes under `"rois"`) |
 | `region_tables` | a block's tables per region, kept by a block around it as its region's children |
 | `region_filter` | the region filter's conditions after the run, as dicts (`region_filter.Condition.to_dict`), set by `Session.set_region_filter`; None leaves them (`plugins/region_filter.py`) |
 | `evaluations` | `(name, plugin path)` of the evaluations the run left, so a later step of a chain reads them without asking |
-| `placements` | `{layer index: 3x3 affine}`, image layers moved (`ImageData.placement`, nm): *Transform*'s image target, one undo step and a log line like a table change |
+| `images_replaced` | `(original, new)` image pairs: every image layer showing the original shows the new one at the same plane; the new one goes in `image_sources` too (*Transform*'s `<name>_T`) |
 | `image_layers` | new images (`ImageData`), each added as a source and an image layer after the others (`Session.add_image`): *Process image*'s result; not an undo step and not logged |
 | `transformations` | `{name: Transformation}` (`smappy.transformation`) added to the session's named transformations (`Session.transformations`), saved with the localization file (not the workspace) |
 | `recipe` | the table change as a `ColumnRecipe`, which follows a table a fit is still appending to |
@@ -156,7 +234,9 @@ rather than something already drawn.
 
 `Plugin.describe(ctx, settings)` returns a `FormState`: `hints` (what fields
 on *auto* resolve to), `active` (the fields the settings read; the rest are
-greyed), `choices` (lists the session decides) and a `notice`.  A
+greyed), `choices` (lists the session decides), a `run_label` (what the
+Run button says, for a run whose effect the table decides: *Correct* or
+*Revert*) and a `notice`.  A
 `Notice(text, action, window, settings, kind)` is a line under the form and,
 when the GUI has the window named in `window` (`session.window_openers`), a
 button `action` that opens it.  `kind` is `"warning"` (the default, orange and
@@ -188,7 +268,10 @@ another choice.
 
 `Localizations` is a dataclass of `columns: Dict[str, np.ndarray]` plus
 `metadata`.  `locs["photons"]`, `"photons" in locs`, `locs.keys()`, `len(locs)`,
-`locs[mask]` (a new table).  The column vocabulary:
+`locs[mask]` (a new table).  An id column (`*_id`, `tid`; `ids.is_id`) names
+what a localization belongs to: every value is an id, 0 included, and -1 is
+"in none" (`ids.NONE`, `ids.assigned`) -- noise, no track, left out of
+merging.  The column vocabulary:
 
 | column | meaning |
 | --- | --- |
@@ -198,15 +281,20 @@ another choice.
 | `photons`, `background` | per localization |
 | `xy_err_nm` | lateral precision, the RMS of `x_err_nm` and `y_err_nm` |
 | `z_err_nm` | axial precision, when the fit produced one (or `Analysis/After fit/Astigmatic z`, from the widths) |
+| `x_pixel_shift_nm`, `y_pixel_shift_nm` | how far *Pixel equalisation* moved each localization within its camera pixel; its *Revert* takes them off and drops them |
 | `n_in_group` | **on-time in frames** (for a table with a trace id, `tid`, the localizations in the trace); grouping writes it onto both tables |
-| `group_id` | which group a localization was linked into, 1-based; on the grouped table, its own row; 0 for a localization left out by `group_use` |
+| `group_id` | which group a localization was linked into, 1-based; on the grouped table, its own row; -1 for a localization left out by `group_use` |
 | `group_use` | made by the user (usually by Math Parser), rarely there: where it is, a localization with 0 takes no part in grouping -- in no group, not in the grouped table, kept in the localizations (`group.USE`); e.g. `trace_index > 20` merges MINFLUX traces without their creeping start |
-| `cluster_id`, `n_in_cluster` | which cluster, 1-based, 0 for none, and the localizations in it -- written by `Analysis/Regions/Find clusters` (`plugins/clusters.py`) |
+| `cluster_id`, `n_in_cluster` | which cluster, 1-based, -1 for none, and the localizations in it -- written by `Analysis/Regions/Find clusters` (`plugins/clusters.py`) |
 | `region_filter` | 1 for a localization in a region the region filter keeps, 0 for one it drops -- written by `Session.refresh_region_filter` from the conditions in the table's metadata; never read by a region's measurement (`region_runs.unmeasured`) |
-| `tid`, `trace_index` | MINFLUX: the trace a localization belongs to, and its number in it, 1, 2, 3, ... by time (`io.minflux.trace_index`) -- a filter `trace_index > 20` leaves out the start of each trace, where a still emitter creeps into place (NOTES.md); on merged traces the smallest |
-| `track_id`, `track_length` | which track, 1-based, 0 for none (and for a track below the minimum length), and the localizations in it -- written by `Analysis/Tracking/Link tracks` (`plugins/link_tracks.py`, or into its *output column*); a simulation's truth is `track_id_true`, MINFLUX's traces `tid`.  Nothing that reads tracks names one: each has a *track id*, on *auto* the first of `track_id`, `tid`, `track_id_true` the table has (`tracking.columns.track_column`).  Whole numbers when blinks merge -- a blink's largest id and length (`group.id_columns`), whether linked here or read from a file |
+| `tid`, `trace_index` | MINFLUX: the trace a localization belongs to, and its number in it, 1, 2, 3, ... by time (`io.minflux.trace_index`) -- a filter `trace_index > 20` leaves out the start of each trace, where a still emitter creeps into place (docs/NOTES.md); on merged traces the smallest.  A file added to a table whose `tid`s overlap its own has them moved past the table's (`file_ids.keep_apart`, as *Combine files* numbers on); its own numbers -- Imspector's, to find a trace again -- are `tid_file`, and the shift is the file's `id_offsets`.  Any other id a file brings (`track_id`, `cluster_id`) likewise, into `<name>_file` |
+| `track_id`, `track_length` | which track, 1-based, -1 for none (and for a track below the minimum length), and the localizations in it -- written by `Analysis/Tracking/Link tracks` (`plugins/link_tracks.py`, or into its *output column*); a simulation's truth is `track_id_true`, MINFLUX's traces `tid`.  Nothing that reads tracks names one: each has a *track id*, on *auto* the first of `track_id`, `tid`, `track_id_true` the table has (`tracking.columns.track_column`).  Whole numbers when blinks merge -- a blink's largest id and length (`group.id_columns`), whether linked here or read from a file |
+| `admitted`, `motion_score`, `vx_nm_s`, `vy_nm_s` | *Fit moving spots* (`plugins/fit_tracks.py`): 1 for a dim fit kept because the motion filter's walking path passed within reach in its frame, 0 for one that passed the usual cutoff and filter; the nearest path point's score and its path's velocity, NaN away from paths (`motion_filter.admit`).  It also writes `track_id` / `track_length`, each colour linked in its own frames |
+| `layer`, `lit` | *Fit moving spots*: 0 a fit of the dynamic layer, 1 a spot of the static layer (a stuck molecule's, fitted where the running median is exact and linked apart); 1 when the fit lies in its half's lit part (`track_fit.lit_mask`), whose area the table's `metadata["track_fit"]` keeps |
+| `track_class`, `pair_id` | *Classify tracks* (`plugins/classify_tracks.py`): the track's class, 0 short, 1 walker, 2 stopped, 3 diffusing, 4 unclear, 5 stuck, -1 none (`track_classes.CLASSES`, the names in `metadata["track_classes"]`); two colours: the molecule both colours' tracks belong to, -1 for a track with no partner -- *MINFLUX dual colour* writes `pair_id` too, numbering every trace |
 | `track_D_um2_per_s`, `track_alpha` | a track's diffusion coefficient and anomalous exponent from its MSD, NaN for none -- written by `Analysis/Tracking/Tracking analysis` with *write per track* |
 | `phase_rad`, `z_env_nm`, `fringe_probability`, `cavity_phase_rad` | 4Pi: the interference phase, wrapped to (-pi, pi], and the envelope's z (`psf.Global4PiPSF`, which also writes them as `z_nm`); `Analysis/After fit/4Pi z` replaces `z_nm` with z from the phase and writes the probability that its fringe is right and the cavity's phase in the frame.  `phase_rad` must not be averaged linearly (grouping does, for now) |
+| `roi_photons_ch<c>` | 4Pi: each channel's photons as its fit box holds them, the box's sum less the fitted background (`fourpi.roi_photons`): the split the shared photon number hides, drawn against the phase by *4Pi z* |
 | `sigma_nm`, `logl_rel` | PSF width and fit quality; the elliptical Gaussian fit writes `sigma_x_nm`, `sigma_y_nm` and their errors `sigma_x_err_nm`, `sigma_y_err_nm` instead of `sigma_nm` |
 | `filenumber`, `channel` | which file, which channel |
 
@@ -238,7 +326,13 @@ only those may be written over from regions again (`region_runs.check_writable`)
 A fitted table also carries `metadata["frame_tags"]` (the image tags that
 changed, per frame: `smappy.frametags`) and `metadata["acquisition"]` (the
 Micro-Manager summary, devices and comment); both are written beside `/locs`,
-not in the metadata attribute.
+not in the metadata attribute.  And the calibration it was fitted with
+(`io.embedded`): the spline's knots, its pupil model, a dual calibration's
+registration or a 4Pi model, as the group `/calibration` laid out as the
+calibration's own file, so that `load_spline_calibration` (and the dual and 4Pi
+loaders) read a fitted file as a calibration.  In memory it is
+`metadata["calibration_h5"]`, an HDF5 image in bytes, never in the JSON; a
+second file's is in its `metadata["files"]` entry, as base64.
 
 **Several files.**  The table's metadata is the first file's once several
 are open.  Each file's own -- its camera, its acquisition, a MINFLUX
@@ -250,7 +344,7 @@ the undo.  A plugin that reads a file's acquisition reads it there, not from
 the table's metadata.
 
 A column one file lacks is padding in its rows: NaN, or 0 in an integer
-column (for an id, "in none").  `FileInfo.columns` is what each file had
+column, -1 for an id ("in none", `ids.NONE`).  `FileInfo.columns` is what each file had
 when it was read, and `Session.files_without(column)` the files read
 without one -- for a plugin that would rather say "file 2 has no `z_nm`"
 than compute on the padding.
@@ -319,7 +413,7 @@ What that means for a plugin:
   units, zero meaning plain binning.  The localization precision only blurs an
   axis that is a position (`render.render_sigmas` has the rule).
 
-NOTES.md under "Any column against any other" records why it is shaped this
+docs/NOTES.md under "Any column against any other" records why it is shaped this
 way and what was left out of SMAP's `VersatileRenderer`.
 
 ## Simulated data
@@ -327,7 +421,7 @@ way and what was left out of SMAP's `VersatileRenderer`.
 `smappy.simulate` is one model with three outputs, and the `File/Simulate/
 Simulate` plugin is its form: a scene of components (`simulate.scene`), each
 structure -> labelling -> blinking (-> diffusion), then localizations, camera
-frames or a split camera.  NOTES.md, "The simulation model", has the
+frames or a split camera.  docs/NOTES.md, "The simulation model", has the
 assumptions; docs/simulation-redesign.md the scene's design.  What a session needs:
 
 * Structures are YAML (the syntax is in `simulate/structure.py`); the

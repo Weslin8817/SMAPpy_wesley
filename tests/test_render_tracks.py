@@ -149,13 +149,48 @@ def test_the_view_says_why_a_picture_could_not_be_drawn():
     from smappy.gui.render_view import RenderView
     from smappy.session import Session
     view = RenderView(Session(tracks_table([(5, 5), (35, 5)], [1, 1], [0, 1])))
-    view._on_render_failed("ValueError: no column 'tid' to take the tracks from", 0)
+    view._on_render_failed("ValueError: no attribute 'tid' to take the tracks from", 0)
     assert not view.error_hint.isHidden()
-    assert view.error_hint.text().endswith("no column 'tid' to take the tracks from")
+    assert view.error_hint.text().endswith("no attribute 'tid' to take the tracks from")
     assert "ValueError" not in view.error_hint.text()
     view._busy = True
     view._on_rendered([], -1)                # any answer from the renderer
     assert view.error_hint.isHidden()
+
+
+def test_a_tracks_layer_without_tracks_is_reported_without_a_traceback(capsys):
+    # the data's state, not a bug: said over the picture, not printed on
+    # every redraw; any other failure still prints its traceback
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+    QApplication.instance() or QApplication([])
+    from smappy.gui.render_view import RenderWorker
+
+    class Job:
+        def __init__(self, error):
+            self.error = error
+
+        def run(self, worker):
+            bare = Localizations({"x_nm": np.zeros(2, np.float32),
+                                  "y_nm": np.zeros(2, np.float32),
+                                  "frame": np.arange(2)}, {})
+            if self.error:
+                raise self.error
+            return render_locs(bare, FieldOfView(0, 0, 1.0, 4, 4), TRACKS)
+
+    # the worker's own signals are queued from its thread: a stand-in for it
+    failed = []
+
+    class Worker:
+        failed = done = type("Emit", (), {"emit": staticmethod(
+            lambda message, generation: failed.append(message))})()
+
+    RenderWorker.render(Worker(), Job(None), 0)
+    assert "none of track_id, tid, track_id_true" in failed[-1]
+    assert "Traceback" not in capsys.readouterr().err
+    RenderWorker.render(Worker(), Job(RuntimeError("a bug")), 1)
+    assert failed[-1] == "RuntimeError: a bug"
+    assert "Traceback" in capsys.readouterr().err
 
 
 def test_merged_blinks_keep_their_track_so_no_line_crosses_the_field():
@@ -233,7 +268,7 @@ def test_covering_lines_keep_their_colour_where_they_overlap():
     assert np.allclose(mean, 0.5 * (one + two), atol=1e-5)
 
 
-def test_tracks_are_coloured_by_their_id_on_turbo_the_first_time_only():
+def test_tracks_are_coloured_by_their_id_on_the_ids_table_the_first_time_only():
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication
     QApplication.instance() or QApplication([])
@@ -246,7 +281,8 @@ def test_tracks_are_coloured_by_their_id_on_turbo_the_first_time_only():
     assert not tab._more_form.isRowVisible(tab.lines_add)
     tab.set_mode("tracks")
     assert state.settings.color_field == "track_id"
-    assert state.display.lut == "turbo"
+    assert state.display.lut == "ids"
+    assert not tab.invert.isEnabled()               # the ids table takes no range
     assert tab._more_form.isRowVisible(tab.lines_add)
     tab.lines_add.setChecked(True)
     assert state.settings.lines_add

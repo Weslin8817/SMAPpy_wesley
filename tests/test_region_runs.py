@@ -21,7 +21,7 @@ def clusters(sizes=(30, 50, 20), noise=15, seed=0):
         parts.append(rng.normal(k * 5000, 30, (n, 2)))
         ids.append(np.full(n, k))
     parts.append(rng.uniform(0, 20000, (noise, 2)))
-    ids.append(np.zeros(noise, int))
+    ids.append(np.full(noise, -1))                     # in no cluster
     xy = np.vstack(parts)
     m = len(xy)
     return Localizations({"x_nm": xy[:, 0].astype(np.float32),
@@ -50,11 +50,11 @@ def count_step(label="count"):
     return Step(label=label, path=Count.path, plugin=Count(), settings=None)
 
 
-def test_an_id_column_names_its_regions_and_zero_is_none():
+def test_an_id_column_names_its_regions_and_minus_one_is_none():
     ids, rows = split_ids(np.array([2, 0, 1, 2, -1, 1, 2]))
-    assert ids.tolist() == [1, 2]
-    assert [r.tolist() for r in rows] == [[2, 5], [0, 3, 6]]
-    ids, rows = split_ids(np.array([0.0, np.nan, 3.0]))
+    assert ids.tolist() == [0, 1, 2]
+    assert [r.tolist() for r in rows] == [[1], [2, 5], [0, 3, 6]]
+    ids, rows = split_ids(np.array([-1.0, np.nan, 3.0]))
     assert ids.tolist() == [3.0] and rows[0].tolist() == [2]
 
 
@@ -88,6 +88,8 @@ def test_the_status_says_how_far_how_fast_and_how_long():
         "37% (370 of 1000 regions), 100 a second, about 6 s left"
     assert progress_text(1000, 1000, 10.0).endswith("100 a second")
     assert "min left" in progress_text(10, 10_000, 1.0)
+    # the last second of a run: 999 regions in 10 s leave 0.01 s
+    assert progress_text(999, 1000, 10.0).endswith(", under a second left")
     said, ticks = [], []
     status = Progress(3, said.append, lambda d, t: ticks.append(d))
     for done in (1, 2, 3):
@@ -157,7 +159,7 @@ def test_the_statistics_run_per_cluster_and_an_empty_one_is_a_zero():
     session.layers[0].set_bound("photons", 1e9, None)     # nothing passes
     steps = pipeline_module.block_steps(pipeline_module.default_block())
     table = session.evaluate_regions("cluster_id", steps)["Localization Statistics"]
-    assert table.columns()["n_localizations"].tolist() == [0, 0, 0]
+    assert table.columns()["n_locs"].tolist() == [0, 0, 0]
 
 
 def test_per_cluster_results_survive_a_save_and_can_be_left_out(tmp_path):

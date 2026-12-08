@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from smappy import chain, plugins
-from smappy.chain import ChainError, ChainSkipped, ChainSpec, Step, chain_class
+from smappy.chain import ChainError, ChainSkipped, ChainSpec, chain_class
 from smappy.locs import Localizations
 from smappy.plugins import Context, Plugin, Result, register
 from smappy.session import Session
@@ -58,8 +58,8 @@ class Expensive(Plugin):
 
 def spec(*steps, grouping="layer"):
     from smappy.chain import step_from_dict
-    return ChainSpec(steps=[s if not isinstance(s, dict) else
-                            (step_from_dict(s) if "block" in s else Step(**s))
+    # as a chain's file is read, so an old path is read as it is now (`MOVED`)
+    return ChainSpec(steps=[s if not isinstance(s, dict) else step_from_dict(s)
                             for s in steps], grouping=grouping)
 
 
@@ -310,19 +310,19 @@ def test_an_evaluator_step_runs_on_every_site_before_the_next_step():
     assert steps["sites"].text == "4 ROIs, 1 step(s)"
     assert steps["sites"].data["regions"] == 4
     # the analysis after it read the four rows the evaluator had just made
-    assert "4 ROIs" in steps["histograms"].text
+    assert "4 ROIs" in steps["histogram"].text
     # the ROIs and the run are the session's now; the window's pipeline is
     # still the user's, and the rows are there without it
     project = session.rois
     assert len(project.rois) == 5 and drawn.id in project.rois
     rows = project.results()
-    assert len(rows) == 4 and {r["n_localizations"] for r in rows} == {100}
-    assert project.block.steps == [] and project.runs[-1]["chain"] == "block sites"
+    assert len(rows) == 4 and {r["n_locs"] for r in rows} == {100}
+    assert project.block.steps == [] and project.runs[-1]["chain"] == "Unsaved chain / sites"
     assert project.labels() == ["stats"]
     # and the log says so, step by step
     assert [s["plugin"] for s in session.history[-1]["steps"]] == [
         "Analysis/Regions/Segment regions", "Chain/Block",
-        "Analysis/Regions/Summarize/Histograms"]
+        "Analysis/Measure/Histogram"]           # the old path, read as it is now
     assert session.history[-1]["steps"][1]["grouping"] == "layer"
 
 
@@ -356,13 +356,23 @@ def test_one_evaluator_under_two_names_gives_two_sets_of_columns():
     session.run(cls(), cls.Settings())
     assert set(session.rois.labels()) == {"a", "b"}
     rows = session.rois.results()
-    assert len(rows) == 4 and "a.n_localizations" in rows[0] \
-        and "b.n_localizations" in rows[0]
+    assert len(rows) == 4 and "a.n_locs" in rows[0] \
+        and "b.n_locs" in rows[0]
 
 
-def test_a_steps_grouping_in_a_block_is_each_layers_own_and_cannot_be_chosen():
+def test_a_steps_grouping_in_a_block_is_each_layers_own_and_not_shown():
     cls = chain_class(spec(each_roi({"plugin": "Analysis/Measure/Localization Statistics", "label": "stats"})))
-    assert cls().describe(None, cls.Settings()).active["sites.stats.use_grouping"] is False
+    assert cls().describe(None, cls.Settings()).shown["sites.stats.use_grouping"] is False
+
+
+def test_merge_blinks_is_not_shown_for_a_step_whose_plugin_fixes_it():
+    from smappy import plugins
+    fixed = next(path for path, ref in plugins.refs().items()
+                 if ref.kind == "plugin" and not ref.chain_only
+                 and getattr(plugins.get(path), "grouping", None)
+                 and plugins.get(path).Settings is not None)
+    cls = chain_class(spec({"plugin": fixed, "label": "fixed"}))
+    assert cls().describe(None, cls.Settings()).shown["fixed.use_grouping"] is False
 
 
 def test_a_per_region_step_on_the_view_runs_once_and_keeps_nothing_with_the_rois():
@@ -372,7 +382,7 @@ def test_a_per_region_step_on_the_view_runs_once_and_keeps_nothing_with_the_rois
     settings = cls.Settings()
     assert cls().describe(None, settings).active.get("stats.use_grouping") is not False
     result = session.run(cls(), settings)
-    assert result.data["results"]["stats"].values["n_localizations"] == \
+    assert result.data["results"]["stats"].values["n_locs"] == \
         len(session.selection(0))                       # the whole view, once
     assert session.rois.runs == []                     # measured the view, not the ROIs
 
@@ -389,11 +399,12 @@ def test_a_chains_evaluation_and_the_windows_stand_side_by_side():
     project.evaluate([ChainStep(plugin="Analysis/Measure/Localization Statistics")])
     assert set(project.labels()) == {"chain stats", "Localization Statistics"}
     row = project.results()[0]
-    assert row["chain stats.n_localizations"] == row["Localization Statistics.n_localizations"] == 100
+    assert row["chain stats.n_locs"] == row["Localization Statistics.n_locs"] == 100
 
 
 def test_histograms_of_every_evaluation_need_no_choice():
-    """Two evaluations on the ROIs: Histograms draws both unless one is named."""
+    """Two evaluations on the ROIs: the region histograms draw both unless one
+    is named (the old path, `plugins.MOVED`)."""
     from smappy.chain import Block, Step as ChainStep
     session = four_sites()
     cls = chain_class(spec(SEGMENT))
@@ -404,10 +415,10 @@ def test_histograms_of_every_evaluation_need_no_choice():
                                values={"bins": 50})])
     cls = chain_class(spec({"plugin": "Analysis/Regions/Summarize/Histograms", "label": "h",
                             "values": {"evaluation": ""}}))
-    # Histograms draws every evaluation unless one is named: nothing to ask
+    # every evaluation is drawn unless one is named: nothing to ask
     assert cls().preflight(session.context(), cls.Settings()) is None
     result = session.run(cls(), cls.Settings())
-    assert {"a.n_localizations", "b.n_localizations"} <= set(
+    assert {"a.n_locs", "b.n_locs"} <= set(
         result.data["results"]["h"].data["histograms"])
 
 

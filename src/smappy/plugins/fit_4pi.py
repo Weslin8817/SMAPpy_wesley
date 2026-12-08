@@ -27,38 +27,39 @@ from typing import Optional
 
 import numpy as np
 
+from ..channels import FourPiChannelsSettings
+from ..figure_layout import best_grid
 from . import Context, FormState, Notice, Plot, Result, param, register
-from .fit import (_FitPlugin, _Finishing, _Reading, _Writing, CameraMetadata)
+from .fit import (_FitPlugin, _Finishing, _Reading, _Writing, CameraMetadata, channel_photons)
 
 MODEL_FILTER = "4Pi models (*.h5)"
 REGISTRATION_FILTER = "Channel registrations (*.json)"
-LAYOUTS = (("auto", "the file's, else the microscope's"), ("microscope", "the microscope's"),
-           ("file", "as the file lays them out"), ("typed", "typed corners"),
-           ("yale", "4Pi-SMS (Bewersdorf lab)"))
 REGISTRATIONS = (("model", "the model's"), ("beads", "from beads"),
                  ("file", "from a registration file"), ("none", "none"))
+#: *in situ*'s choices: the model as calibrated, or learnt from this movie's molecules starting from it --
+#: `calibrate.fourpi_insitu.LEARN_CHOICES`' two (docs/insitu-fitting-plan.md, phase 2)
+INSITU_CHOICES = (("off", "off"), ("channels", "maps, misalignment, channels"), ("everything", "everything"))
+
+
+def maps_learnt_in_situ(calibration) -> bool:
+    """Whether ``calibration`` is an in-situ model whose channel maps were learnt from the movie: its maps are
+    then part of the model -- moved where the molecules put each channel, 0.14 px on the 2017 tubulin's
+    second channel -- and a registration from a file or beads would silently put the bead fields' back
+    (docs/4pi.md §34)."""
+    parameters = getattr(calibration, "parameters", None) or {}
+    if "in-situ" not in str(parameters.get("method", "")):
+        return False
+    free = parameters.get("free")
+    return free is None or any(str(n).endswith(".transform") for n in free)
 
 
 @dataclass
-class ChannelLayoutSettings:
-    layout: str = param("auto", label="channels", choices=LAYOUTS,
-                        help="where the phase channels are: the file's own layout, the "
-                             "microscope's (the database), or typed")
-    x_corners: str = param("0, 200, 400, 600", label="x corners", unit="px",
-                           help="each channel's left edge on the chip, comma-separated")
-    y_corners: str = param("0, 0, 0, 0", label="y corners", unit="px",
-                           help="each channel's top edge on the chip")
-    width: int = param(200, label="width", unit="px", min=8,
-                       help="one channel's width")
-    height: int = param(200, label="height", unit="px", min=8, beside=True,
-                        help="one channel's height")
-    mirrored: str = param("", label="mirrored in x",
-                          help="the channels mirrored left-right, by number from 1, "
-                               "comma-separated; empty: none")
-    registration: str = param("model", label="registration", choices=REGISTRATIONS,
-                              help="how the channels map onto the first: the maps kept "
-                                   "with the model, measured on beads, a saved registration, "
-                                   "or none")
+class FourPiRegistrationSettings:
+    """How the channels map onto the first: the maps kept with the model, measured on beads, a
+    saved registration, or none."""
+    source: str = param("model", label="from", choices=REGISTRATIONS,
+                        help="the maps kept with the model, measured on beads, a saved "
+                             "registration, or none")
     beads: str = param("", label="beads", kind="open_file",
                        help="a bead acquisition in this layout (a z stack), or a folder "
                             "of them; measured once, kept beside them")
@@ -71,9 +72,8 @@ class ChannelLayoutSettings:
 class FourPiModelSettings:
     calibration: str = param("", label="4Pi model", kind="open_file",
                              file_filter=MODEL_FILTER,
-                             help="a 4Pi model (.h5): this program's or uiPSF v1's")
-    channels: ChannelLayoutSettings = param(default_factory=ChannelLayoutSettings,
-                                            label="channels")
+                             help="a 4Pi model (.h5): this program's or uiPSF v1's, or a file "
+                                   "fitted with one, which keeps it")
     link_xy: bool = param(True, label="link x, y",
                           help="one position for every channel; off measures each "
                                "channel's own, to check the registration")
@@ -90,15 +90,33 @@ class FourPiModelSettings:
                                    "the drift is measured in")
     drift_frames: int = param(500, label="frames per block", unit="frames", min=10,
                               advanced=True, help="how many frames each block fits")
+    # as the two-channel fitters' channel move (`channel_move`): over time a robust smoothing spline, or constant
+    drift_over_time: bool = param(True, label="over time",
+                                  help="follow the drift over the acquisition as a smooth curve; off: one "
+                                       "offset per channel for the whole acquisition")
+    # learnt before the fit from the movie's own molecules, starting from the model (`FourPiFit.with_focus`,
+    # `calibrate.fourpi_insitu`), and kept only where none of in situ's checks speaks against it
+    insitu: str = param("off", label="in situ", choices=INSITU_CHOICES,
+                        help="learn the model from this movie's molecules, starting from the 4Pi pupil "
+                             "model above: the channels' maps, the arms' misalignment and each channel's "
+                             "interference, or everything; kept only if it explains molecules held out "
+                             "better and measures z as the beads do")
+    insitu_frames: int = param(20000, label="frames fitted", unit="frames", min=100, advanced=True,
+                               help="in situ: how many frames from the start are fitted with the model to "
+                                    "choose the molecules from")
+    insitu_molecules: int = param(3000, label="molecules", min=100, advanced=True,
+                                  help="in situ: how many molecules are learnt from, chosen over z and the "
+                                       "movie")
+    registration: FourPiRegistrationSettings = param(
+        default_factory=FourPiRegistrationSettings, label="registration", collapsed=True)
 
 
 @dataclass
 class FourPiFitSettings(_Finishing, _Writing, _Reading):
+    # the *channels* part in its place, four rectangles where the others read a split
+    channels: FourPiChannelsSettings = param(default_factory=FourPiChannelsSettings,
+                                             label="channels", collapsed=True)
     model: FourPiModelSettings = field(default_factory=FourPiModelSettings)
-
-
-def _numbers(text: str) -> list:
-    return [int(round(float(w))) for w in str(text).replace(";", ",").split(",") if w.strip()]
 
 
 _REGISTERED = {}       # (bead paths, layout) -> Registration: beads are read once a session
@@ -143,10 +161,28 @@ def microscope_layout(resolution):
     from ..microscope_db import acquisition_date
     scope = getattr(resolution, "microscope", None)
     entry = getattr(scope, "microscope", None)
-    if entry is None:
-        return None
+    if entry is None or not getattr(scope, "chip", True):
+        return None                  # a stand-in whose camera never took the file
     entry = entry.as_of(acquisition_date(scope.metadata or {}))
     return entry.channel_layout(scope.camera)
+
+
+def model_geometry(calibration, base=None):
+    """On *auto* with no microscope entry: the channels' rectangles the model
+    was made on -- the PSF window keeps its bead scans' layout with it -- on
+    this file's frames, where they fit them; None where the model keeps none,
+    it was cut by a camera ROI, or its rectangles do not fit.  Bead scans
+    are taken on the chip the movie is: the 2017 tubulin data's model, with
+    its 4Pi-SMS rectangles, fits Cell01 with nothing typed (docs/4pi.md §26)."""
+    from ..channels import ChannelLayout
+    record = getattr(calibration, "layout", None)
+    if not record or record.get("origins") or record.get("name") == "quadrant files":
+        return None
+    geometry = ChannelLayout.from_dict({**record, "maps": None})
+    shape = getattr(base, "shape", None)
+    if shape is not None and not geometry.fits(tuple(shape)[-2:]):
+        return None
+    return geometry
 
 
 def layout_of(settings: FourPiFitSettings, base=None, calibration=None, camera=None,
@@ -155,50 +191,33 @@ def layout_of(settings: FourPiFitSettings, base=None, calibration=None, camera=N
 
     The geometry: the file's own (quadrant files), the microscope's
     (`microscope_db.Microscope.channel_layout`), typed, or 4Pi-SMS -- the
-    last three on the chip, put on the camera ROI's frames.  The maps: the
-    model's, the beads', a registration file's, or none.
+    last three on the chip, put on the camera ROI's frames -- and on *auto*
+    without either of the first two, the model's (`model_geometry`).  The
+    maps: the model's, the beads', a registration file's, or none.
     """
-    from ..channels import YALE_4PI, from_corners, load_registration
-    part = settings.model.channels
+    from ..channels import fourpi_layout, load_registration
+    part = settings.channels
+    registration = settings.model.registration
     own = getattr(base, "layout", None)
     roi = camera.roi_offset if camera is not None else (0, 0)
-    choice = part.layout
-    if choice == "auto":
-        choice = "file" if own is not None else "microscope"
-    if choice == "file":
-        if own is None:
-            raise ValueError("this file does not lay out its channels itself (only the "
-                             "quadrant .mat files do): use the microscope's, or type them")
-        layout = own
-    elif choice == "microscope":
-        chip = microscope_layout(resolution)
-        if chip is None:
-            raise ValueError("the microscope database gives no channel rectangles for this "
-                             "file's microscope and camera: add them to its entry (a region "
-                             "per channel), or type the corners")
-        layout = chip.on_camera(roi)
-    elif choice == "yale":
-        layout = YALE_4PI.on_camera(roi)
-    else:
-        x, y = _numbers(part.x_corners), _numbers(part.y_corners)
-        if len(x) != len(y) or not 1 <= len(x) <= 4:
-            raise ValueError("give one x and one y corner per channel, one to four of them")
-        mirrored = set(_numbers(part.mirrored))
-        layout = from_corners(x, y, part.width, part.height,
-                              flip_x=[c + 1 in mirrored for c in range(len(x))]).on_camera(roi)
+    entry = microscope_layout(resolution) if part.choice(own) == "microscope" else None
+    geometry = model_geometry(calibration, base) if entry is None and part.layout == "auto" and own is None \
+        else None
+    # the model's rectangles are on its scans' frames, as this file's are: not moved by a camera ROI
+    layout = geometry if geometry is not None else fourpi_layout(part, own, roi, entry)
     maps = None
-    if part.registration == "beads":
-        maps = registration_from_beads(part.beads, layout)
-    elif part.registration == "file":
-        if not part.path:
+    if registration.source == "beads":
+        maps = registration_from_beads(registration.beads, layout)
+    elif registration.source == "file":
+        if not registration.path:
             raise ValueError("choose a channel registration file")
-        saved = load_registration(part.path)
+        saved = load_registration(registration.path)
         if saved.size != layout.size or saved.n_channels != layout.n_channels:
             raise ValueError(f"the registration was measured on {saved.n_channels} channels "
                              f"of {saved.size}, this layout has {layout.n_channels} of "
                              f"{layout.size}")
         maps = saved.maps
-    elif part.registration == "model" and calibration is not None:
+    elif registration.source == "model" and calibration is not None:
         maps = calibration.maps()
         measured = getattr(calibration, "layout", None)
         if maps is not None and measured:
@@ -215,16 +234,82 @@ def layout_of(settings: FourPiFitSettings, base=None, calibration=None, camera=N
     return layout
 
 
+def brightest_molecule(model, rois, camera, candidates: int = 300):
+    """The brightest molecule of a block's ROIs (`MultiChannelEngine.rois`) that the fit describes,
+    fitted again and drawn by the model: (data, model, the fit's numbers), each (C, h, w) in photons --
+    for the Preview's *molecule* figure; None when no fit ended inside the model's z grid.
+
+    Up to ``candidates`` ROIs are fitted (a frame has fewer).  Of the fits inside the model's z grid,
+    the brightest is taken whose residual is no worse than the typical one -- a mean squared Pearson
+    residual within 10 % of their median -- so a model that misses the data everywhere still shows it,
+    but a box holding two molecules does not stand for the fit: the brightest boxes are the
+    overlapping pairs, and on a simulation the brightest was two molecules fitted at the end of the
+    grid.  One frame's fits: milliseconds."""
+    from ..fourpi import molecule_model
+    from ..pipeline import with_readout
+    images = np.asarray(rois.images, float)[:candidates]
+    link = np.ascontiguousarray(rois.link[:candidates])
+    data = np.asarray(with_readout(images, camera.readout_variance), np.float32)
+    theta = np.asarray(model.fit(data, link).theta, float)
+    cal = model.calibration
+    nz = cal.shape[0]
+    z = theta[:, model.slot(4)]
+    good = np.flatnonzero(np.all(np.isfinite(theta), axis=1) & (z > 0.5) & (z < nz - 1.5))
+    if not len(good):
+        return None
+    fitted = molecule_model(cal, model, theta[good], link[good], rois.roisize)
+    chi = np.mean((data[good] - fitted) ** 2 / np.clip(fitted, 1e-3, None), axis=(1, 2, 3))
+    usual = np.flatnonzero(chi <= 1.1 * np.median(chi))
+    pick = usual[np.argmax(theta[good[usual], model.slot(2)])]
+    k, row = good[pick], theta[good[pick]]
+    numbers = {"photons": float(row[model.slot(2)]),
+               "z_nm": float(cal.z_index_to_nm(row[model.slot(4)])),
+               "phase_rad": float(np.angle(np.exp(1j * row[model.slot(5)])))}
+    return np.asarray(data[k], float), fitted[pick], numbers
+
+
+def draw_molecule(figure, data, fitted, numbers):
+    """One molecule in every channel: the data (top), the model the fit found (middle), on one grey
+    scale per channel, and the residual (bottom) in units of the noise, (data - model) / sqrt(model),
+    from -4 (blue) to 4 (red) -- a plain difference took its scale from the one brightest pixel.  A good
+    fit leaves noise; a ring or a lobe in the residual is a model that does not match the PSF there,
+    and a channel whose residual has the spot's shape has the wrong share of the light, or the wrong
+    phase offset."""
+    from ..fourpi import in_pi
+    C = data.shape[0]
+    axes = np.asarray(figure.subplots(3, C)).reshape(3, C)
+    residual = (data - fitted) / np.sqrt(np.clip(fitted, 1e-3, None))
+    limit = 4.0
+    for c in range(C):
+        lo, hi = float(min(data[c].min(), fitted[c].min())), float(max(data[c].max(), fitted[c].max()))
+        axes[0, c].imshow(data[c], cmap="gray", vmin=lo, vmax=hi)
+        axes[1, c].imshow(fitted[c], cmap="gray", vmin=lo, vmax=hi)
+        axes[2, c].imshow(residual[c], cmap="RdBu_r", vmin=-limit, vmax=limit)
+        axes[0, c].set_title(f"channel {c + 1}", fontsize="small")
+    for row, name in enumerate(("data", "model", "residual")):
+        axes[row, 0].set_ylabel(name)
+        for ax in axes[row]:
+            ax.set_xticks([])
+            ax.set_yticks([])
+    figure.suptitle(f"{numbers['photons']:.0f} photons, z {numbers['z_nm']:.0f} nm, "
+                    f"phase {in_pi(numbers['phase_rad'])}", fontsize="small")
+
+
 @register("Localize/Spline 4Pi")
 class FourPiFit(_FitPlugin):
     """Fit 4Pi data: each molecule in every phase channel at once, with the IAB spline model, for x, y, the envelope's z and the interference phase."""
 
     Settings = FourPiFitSettings
-    version = "1"
+    # 2: positions on the camera chip, where channel 0 saw them, not in its own pixels
+    # 3: a fit region's part on any channel copied onto channel 0 (`fit.region_copies`)
+    # 5: two fits of one frame within a pixel are one molecule's (`pipeline.one_per_molecule`)
+    version = "5"
     phase = True
+    # its *channels* part is its own (`FourPiChannelsSettings`): four regions, not a two-way split
+    channel_part = "own"
     # a simulated 4Pi camera's model, with the maps it was drawn with
     calibration_kind = "fourpi"
-    calibration_extras = {"model.channels.registration": "model"}
+    calibration_extras = {"model.registration.source": "model"}
 
     def _calibration(self, settings):
         from ..fourpi import load_fourpi_calibration
@@ -276,23 +361,69 @@ class FourPiFit(_FitPlugin):
         # DCIMG followed by its frames' footers, `io.dcimg.DcimgSource.watch`)
         return source.watch(**options)
 
-    def view_camera(self, camera: CameraMetadata) -> CameraMetadata:
-        # positions are in channel 0's own pixels, where the camera ROI is
-        # already behind the channel layer
-        from dataclasses import replace
-        return replace(camera, roi=None)
+    def layer_layout(self, settings):
+        return self.open_source(settings).layout
+
+    def region_finder(self, settings, camera: Optional[CameraMetadata] = None):
+        """The molecules found on the channels' sum, in the main channel's own pixels, judged by a
+        region drawn on the frame and copied onto every channel (`fit.ChannelRegionFinder`)."""
+        from .fit import ChannelRegionFinder
+        finder = self.finder(settings, camera)
+        region = getattr(settings, "region", None)
+        if region is None or not region.active():
+            return finder
+        return ChannelRegionFinder(finder, list(region.shapes), self.open_source(settings).layout)
 
     def engine(self, settings, camera: CameraMetadata, finder, model):
         from ..multichannel import MultiChannelEngine
         source = self.open_source(settings)
         drift = (self.channel_drift(settings, camera, finder, source)
                  if settings.model.channel_drift else None)
-        return MultiChannelEngine(camera, finder, model, source.layout, settings.fit, drift)
+        self._drift = drift                 # the run's figure (`run`)
+        # a whole file: each block fitted while the next is found (`MultiChannelEngine.overlap`);
+        # a live fit shows each block as soon as it is fitted
+        return MultiChannelEngine(camera, finder, model, source.layout, settings.fit, drift,
+                                  frame_shape=source.base.shape[-2:],
+                                  overlap=not settings.source.live)
+
+    def drift_key(self, settings, camera, source) -> str:
+        """The cache's key for this run's channel drift (`multichannel.drift_cache_key`): the
+        movie, the model, the layout with its maps, and every setting the prefit reads -- the
+        frames, the camera, detection, the fit region, the fit's and the drift's own."""
+        from dataclasses import asdict
+        from ..multichannel import drift_cache_key
+        src, model = settings.source, settings.model
+        stop = min(src.stop, source.n_frames) if src.stop else source.n_frames
+        measured = {"version": self.version, "start": src.start, "stop": stop,
+                    "frames": source.n_frames, "camera": camera.to_dict(),
+                    "layout": source.layout.to_dict(), "starts": model.starts,
+                    "blocks": model.drift_blocks, "block_frames": model.drift_frames,
+                    "over_time": model.drift_over_time}
+        for part in ("detection", "region", "fit"):
+            value = getattr(settings, part, None)
+            if value is not None:
+                measured[part] = asdict(value)
+        # how many threads fit it changes nothing in it
+        measured.get("fit", {}).pop("n_threads", None)
+        return drift_cache_key(src.path, model.calibration, measured)
 
     def channel_drift(self, settings, camera, finder, source):
         """The channels' drift, from blocks of frames spread over the
         acquisition fitted with x and y free in every channel
-        (`multichannel.measure_channel_drift`)."""
+        (`multichannel.measure_channel_drift`); measured once for a movie and
+        its settings, and read from beside the movie after that
+        (`multichannel.cached_drift`)."""
+        from ..multichannel import cached_drift, keep_drift
+        key = self.drift_key(settings, camera, source)
+        kept = cached_drift(settings.source.path, key)
+        self._drift_kept = kept is not None
+        if kept is not None:
+            return kept
+        drift = self._measure_channel_drift(settings, camera, finder, source)
+        keep_drift(settings.source.path, key, drift)
+        return drift
+
+    def _measure_channel_drift(self, settings, camera, finder, source):
         from ..locs import concat
         from ..multichannel import MultiChannelEngine, measure_channel_drift
         from ..pipeline import drive
@@ -305,7 +436,8 @@ class FourPiFit(_FitPlugin):
         free = Global4PiPSF(self._calibration(settings), shared=(False, False, True, False,
                                                                  True, True),
                             n_starts=int(settings.model.starts))
-        engine = MultiChannelEngine(camera, finder, free, source.layout, settings.fit)
+        engine = MultiChannelEngine(camera, finder, free, source.layout, settings.fit,
+                                    frame_shape=source.base.shape[-2:], overlap=True)
         parts = []
         for first in starts:
             drive(engine, source.frames(chunk=src.chunk, start=int(first),
@@ -318,30 +450,142 @@ class FourPiFit(_FitPlugin):
         edges = np.r_[starts, np.inf]
         return measure_channel_drift(locs, source.n_channels,
                                      camera.pixelsize_nm_or_default[0],
-                                     lambda f: np.searchsorted(edges, f, side="right") - 1)
+                                     lambda f: np.searchsorted(edges, f, side="right") - 1,
+                                     over_time=settings.model.drift_over_time,
+                                     span=(float(starts[0]), float(min(starts[-1] + length, stop))))
+
+    _drift = None
+    _drift_kept = False
+
+    def _run(self, ctx: Context, settings) -> Result:
+        """The fit; with *channel drift*, its figure beside the run's, channel by channel, as the two-channel
+        fitters draw their channel move (`channel_move.draw`)."""
+        self._drift, self._drift_kept = None, False
+        result = super().run(ctx, settings)
+        drift = self._drift
+        if drift is not None and self._drift_kept:
+            from ..multichannel import drift_cache_path
+            result.text += (f"; the channels' drift as measured before, from "
+                            f"{drift_cache_path(settings.source.path).name}")
+        if drift is not None:
+            from ..channel_move import ChannelMove, draw
+            for c in range(1, drift.offsets.shape[1]):
+                curve = ChannelMove(drift.offsets[:, c], drift.frames if len(drift.frames) > 1 else None)
+                result.plots = {**result.plots,
+                                f"channel {c + 1} drift": draw(curve, (drift.data or {}).get(c))}
+        return result
+
+    # ----------------------------------------------------------- in situ, before the fit
+    def run(self, ctx: Context, settings) -> Result:
+        # a Run learns in situ; a Preview takes what a Run kept, and else shows the model as calibrated
+        self._may_learn = True
+        try:
+            return self._run(ctx, settings)
+        finally:
+            self._may_learn = False
+
+    def _insitu_key(self, settings) -> tuple:
+        """What a model learnt in situ depends on: the movie, the start model, what is learnt and from how
+        much, and how the movie is read -- the channels, the registration, the camera."""
+        from pathlib import Path
+
+        def stamp(path):
+            try:
+                return (str(path), Path(path).stat().st_mtime)
+            except OSError:
+                return (str(path), None)
+        m = settings.model
+        return (stamp(settings.source.path), stamp(m.calibration), m.insitu, int(m.insitu_frames),
+                int(m.insitu_molecules), repr(settings.channels), repr(m.registration), repr(settings.camera),
+                repr(settings.detection))
+
+    def kept_insitu(self, settings) -> Optional[dict]:
+        """What an earlier Run learnt in situ for these settings (`insitu_record`), or None."""
+        return insitu_record(insitu_path(self._insitu_key(settings)), self._insitu_key(settings))
+
+    def with_focus(self, ctx: Context, settings, source, camera, finder):
+        """*in situ* resolved before the fit, as Spline 3D resolves its focus: the model learnt from this movie
+        (`learn_insitu`), or kept from an earlier Run, written in as the calibration -- with the registration
+        the model's, whose maps were learnt -- so that the history and the fitted file name what was fitted
+        with; or, where in situ's checks speak against it, the model as calibrated, with a warning."""
+        from dataclasses import replace
+        m = settings.model
+        if m.insitu == "off":
+            return settings
+        if settings.source.live:
+            raise ValueError("in situ needs the movie before the fit: turn it off for a live fit")
+        key = self._insitu_key(settings)
+        path = insitu_path(key)
+        record = insitu_record(path, key)
+        if record is None:
+            if not getattr(self, "_may_learn", False):
+                ctx.report("in situ: learnt at Run; this Preview fits with the model as calibrated")
+                return replace(settings, model=replace(m, insitu="off"))
+            record = learn_insitu(ctx, settings, camera, path, key)
+        else:
+            ctx.report(f"in situ: the model learnt before for this movie, {path.name}")
+        for line in record.get("warnings", []):
+            ctx.warn(f"in situ: {line}")
+        if record.get("fallback"):
+            return replace(settings, model=replace(m, insitu="off"))
+        ctx.report(f"in situ: {record['summary']}")
+        return replace(settings, model=replace(m, insitu="off", calibration=str(path),
+                                               registration=replace(m.registration, source="model")))
+
+    def preflight(self, ctx: Context, settings):
+        """The camera's question first; then, for *in situ* not learnt before for these settings, its cost: a
+        fit of *frames fitted* and minutes of learning, with the model as calibrated as the other answer."""
+        from dataclasses import replace
+
+        from . import PreflightChoice, PreflightQuestion
+        asked = super().preflight(ctx, settings)
+        m = settings.model
+        if asked is not None or m.insitu == "off" or self.kept_insitu(settings) is not None:
+            return asked
+        return PreflightQuestion(
+            f"In situ fits the first {int(m.insitu_frames)} frames with the model, then learns from "
+            f"{int(m.insitu_molecules)} of their molecules before the fit: minutes, longer on a CPU.  It is "
+            f"kept for these settings, so it is learnt once.",
+            run_label="Learn it", choices=(
+                PreflightChoice("Fit with the model as it is",
+                                settings=replace(settings, model=replace(m, insitu="off")),
+                                help="the 4Pi model as calibrated, nothing learnt"),))
 
     def describe(self, ctx: Optional[Context], settings) -> FormState:
         state = super().describe(ctx, settings)
-        part = settings.model.channels
-        typed = part.layout == "typed"
-        state.shown.update({"model.channels.beads": part.registration == "beads",
-                            "model.channels.path": part.registration == "file",
-                            **{f"model.channels.{n}": typed
-                               for n in ("x_corners", "y_corners", "width", "height",
-                                         "mirrored")}})
+        part, registration = settings.channels, settings.model.registration
+        insitu = settings.model.insitu != "off"
+        state.shown.update({"model.insitu_frames": insitu, "model.insitu_molecules": insitu})
+        state.shown.update({"model.registration.beads": registration.source == "beads",
+                            "model.registration.path": registration.source == "file",
+                            **{f"channels.{n}": flag for n, flag in part.shown().items()}})
+        state.titles["channels"] = part.title()
+        state.titles["model.registration"] = "registration: " + dict(REGISTRATIONS).get(
+            registration.source, registration.source)
         state.active.update({"model.drift_blocks": settings.model.channel_drift,
-                             "model.drift_frames": settings.model.channel_drift})
+                             "model.drift_frames": settings.model.channel_drift,
+                             "model.drift_over_time": settings.model.channel_drift})
         if not settings.model.link_xy:
             state.notice = Notice("x and y fitted per channel: the table's dx_nm_ch*, "
                                   "dy_nm_ch* are each channel's offset from where the "
                                   "registration puts it")
+        elif registration.source != "model" and settings.model.calibration:
+            try:
+                learnt = maps_learnt_in_situ(self._calibration(settings))
+            except (OSError, ValueError, KeyError):
+                learnt = False
+            if learnt:
+                label = dict(REGISTRATIONS).get(registration.source, registration.source)
+                state.notice = Notice("this model learnt the channels' maps from the movie in situ, "
+                                      f"and the registration '{label}' is used instead: set it to "
+                                      "'the model's'")
         return state
 
     def preview(self, ctx: Context, settings, frame: int = 0) -> Result:
         """One frame: the channels' sum with the molecules found in it -- the
-        panel a fit region is drawn on, in channel 0's pixels as the
-        molecules are -- and each channel with the positions fitted there."""
-        from ..camera import to_photons
+        panel a fit region is drawn on, drawn where the main channel lies on
+        the frame, as for a whole-chip fit -- and each channel with the
+        positions fitted there."""
         from ..multichannel import MultiChannelEngine, detection_image
         from . import ShapeEdit
         src = settings.source
@@ -355,44 +599,139 @@ class FourPiFit(_FitPlugin):
             raise ValueError(f"could not read the camera from {src.path}")
         camera.require("conversion", "offset")
         raw = source.frame(index)
-        channels = to_photons(raw[None], camera) / camera.excess_noise
+        channels = channel_photons(raw[None], camera, settings, source)
         summed = detection_image(channels, layout)
         finder = self.region_finder(settings, camera)
         candidates, _ = finder(summed, first_frame=index)
         text = (f"frame {index}: {len(candidates)} molecules found on the sum of "
                 f"{layout.n_channels} channels")
-        fitted = None
+        fitted = molecule = None
         try:
             model = self.model(settings, camera)
         except Exception as error:
             text += f"; not fitted -- {error}"
         else:
-            engine = MultiChannelEngine(camera, finder, model, layout, settings.fit)
+            engine = MultiChannelEngine(camera, finder, model, layout, settings.fit,
+                                        frame_shape=source.base.shape[-2:], keep_rois=True)
             engine.push(raw[None], index)
             fitted = engine.flush()
             text += f", {0 if fitted is None else len(fitted)} fitted"
+            if engine.rois is not None and len(engine.rois):
+                molecule = brightest_molecule(model, engine.rois, camera)
+                if molecule is not None:
+                    text += "; the brightest molecule's data, model and residual in the figure molecule"
         (px, py), _ = camera.pixelsize_nm_or_default
+        roi = np.array(camera.roi_offset, float)
         shapes = list(settings.region.shapes)
+        found_on_frame = layout.on_frame(0, np.c_[candidates.x, candidates.y])
+        own = None
+        if fitted is not None and len(fitted):
+            # the table is on the chip: less the ROI's corner, on the frame; then the main channel's
+            on_frame = np.c_[np.asarray(fitted["x_nm"]) / px, np.asarray(fitted["y_nm"]) / py] - roi
+            own = layout.from_frame(0, on_frame)
 
         def draw(figure):
             from .fit import draw_region
-            panels = figure.subplots(1, layout.n_channels + 1)
-            panels[0].imshow(summed[0], cmap="gray")
-            panels[0].plot(candidates.x, candidates.y, "o", mfc="none", color="C1", ms=8)
+            from ..figure_layout import arrange
+            panels = arrange(figure, layout.n_channels + 1, summed.shape[-2:], share=False)
+            panels[0].imshow(summed[0], cmap="gray", extent=layout.frame_extent(0))
+            panels[0].plot(found_on_frame[:, 0], found_on_frame[:, 1], "o", mfc="none",
+                           color="C1", ms=8)
             panels[0].set_title("sum")
-            draw_region(panels[0], shapes)
+            draw_region(panels[0], shapes, layout)
             for c in range(layout.n_channels):
                 ax = panels[c + 1]
                 ax.imshow(channels[0, c], cmap="gray")
                 ax.set_title(f"channel {c + 1}")
-                if fitted is not None and len(fitted):
-                    xy = np.c_[np.asarray(fitted["x_nm"]) / px, np.asarray(fitted["y_nm"]) / py]
-                    there = xy if c == 0 else layout.to_channel(c, xy)
+                if own is not None:
+                    there = own if c == 0 else layout.to_channel(c, own)
                     ax.plot(there[:, 0], there[:, 1], "+", color="C3", ms=8)
             for ax in panels:
                 ax.set_xticks([])
                 ax.set_yticks([])
-        return Result(text=text, settings=settings,
+        plots = {}
+        if molecule is not None:
+            plots["molecule"] = Plot(lambda figure: draw_molecule(figure, *molecule),
+                                     panels=3 * layout.n_channels, size=(2.2 * layout.n_channels, 6.4))
+        return Result(text=text, settings=settings, plots=plots,
                       plot=Plot(draw, panels=layout.n_channels + 1,
                                 size=(3 * (layout.n_channels + 1), 3.2),
-                                edit=ShapeEdit("region.shapes", panel=0, shapes=shapes)))
+                                edit=ShapeEdit("region.shapes", panel=0, shapes=shapes),
+                                relayout=lambda figure: best_grid(layout.n_channels + 1, figure,
+                                                                  summed.shape[-2:])))
+
+
+# ---------------------------------------------------------------- in situ, the module-level work
+
+def insitu_path(key):
+    """Where a model learnt in situ is kept: the configuration directory, named by its key -- not beside the
+    data, where it would be taken for a calibration of every movie there."""
+    import hashlib
+    import json
+
+    from ..config import config_dir
+    name = hashlib.sha1(json.dumps(key, default=str).encode()).hexdigest()[:16]
+    return config_dir() / "fourpi_insitu" / f"{name}_4pi.h5"
+
+
+def insitu_record(path, key) -> Optional[dict]:
+    """The record `learn_insitu` kept beside the model at ``path`` for ``key`` -- whether it was kept or fell
+    back, what was warned, the summary -- or None: not learnt, or for other settings."""
+    import json
+    record_path = path.with_suffix(".json")
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if record.get("key") != json.loads(json.dumps(key, default=str)):
+        return None
+    if not record.get("fallback") and not path.is_file():
+        return None
+    return record
+
+
+def learn_insitu(ctx: Context, settings, camera, path, key) -> dict:
+    """The model learnt in situ from the movie, for `FourPiFit.with_focus`: the first *frames fitted* frames
+    fitted with this fitter's own settings and the model as calibrated, *molecules* of them chosen and learnt
+    from (`calibrate.fourpi_insitu.run_insitu`), saved at ``path`` and judged as the PSF calibration window
+    judges it (`fourpi_insitu.warnings_of`): any of its warnings -- held-out molecules explained no better,
+    molecules put on other fringes, the period moved -- and the fit keeps the model as calibrated, saying so.
+    The record is kept beside, so a later Run neither learns again nor forgets why."""
+    import json
+    import tempfile
+    from dataclasses import replace
+    from pathlib import Path
+
+    from ..calibrate import fourpi_insitu as fi
+    m = settings.model
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fitted = Path(tempfile.mkdtemp()) / "insitu_fit_locs.hdf5"
+    start = int(settings.source.start or 0)
+    stop = start + int(m.insitu_frames)
+    if settings.source.stop:
+        stop = min(stop, int(settings.source.stop))
+    first = replace(settings, source=replace(settings.source, start=start, stop=stop),
+                    model=replace(m, insitu="off", channel_drift=False),
+                    output=replace(settings.output, save=True, path=str(fitted)))
+    FourPiFit().run(Context(progress=lambda text: ctx.report(f"in situ, fitting with the model: {text}"),
+                            stop=ctx.stop), first)
+
+    def tell(entry):
+        if isinstance(entry, dict) and entry.get("message"):
+            ctx.report(f"in situ: {entry['message']}")
+    s = fi.FourPiInSituSettings(bead_model=str(m.calibration), localizations=str(fitted),
+                                fit_frames=int(m.insitu_frames), channels=settings.channels,
+                                molecules=int(m.insitu_molecules), learn=m.insitu)
+    result = fi.run_insitu([settings.source.path], s, camera, save_to=path, progress=tell, cancel=ctx.stop)
+    if result.calibration is None:
+        raise ValueError("in situ was stopped before it learnt a model")
+    warnings = fi.warnings_of(result)
+    gain = result.gain_nats
+    summary = (f"learnt {dict(INSITU_CHOICES)[m.insitu]} from {len(result.molecules) - len(result.held)} molecules"
+               f" ({len(result.held)} held out)"
+               + ("" if gain is None else f"; {gain:+.1f} nats per held-out molecule against the model"))
+    record = {"key": json.loads(json.dumps(key, default=str)), "fallback": bool(warnings),
+              "warnings": warnings + (["fitted with the model as calibrated"] if warnings else []),
+              "summary": summary, "gain_nats": gain}
+    path.with_suffix(".json").write_text(json.dumps(record, indent=1), encoding="utf-8")
+    return record

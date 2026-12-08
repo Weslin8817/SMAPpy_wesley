@@ -75,6 +75,24 @@ def test_more_shows_only_the_widths_the_render_mode_reads(app):
     assert form.isRowVisible(tab.gamma)
 
 
+def test_the_minimum_sigma_is_a_floor_under_factor_times_precision(app):
+    from smappy.gui.render_tab import RenderTab
+    session = Session(table())
+    tab = RenderTab(session)
+    tab.set_mode("precision")
+    assert tab._more_form.isRowVisible(tab.min_sigma)
+    assert tab.min_sigma.value() == 1.5          # the default for a new layer
+    tab.factor.setValue(0.5)
+    tab.min_sigma.setValue(20.0)
+    ss = tab.layer.state.settings.sigma_settings
+    assert ss.min_sigma == 20.0 and ss.factor == 0.5
+    precision = np.array([5.0, 30.0, 60.0])
+    # pixel 1 nm: the 0.7-pixel floor below the typed one
+    assert np.allclose(ss.apply(precision, 1.0), [20.0, 20.0, 30.0])
+    tab.set_mode("gauss")
+    assert not tab._more_form.isRowVisible(tab.min_sigma)
+
+
 def test_the_quick_buttons_wrap_only_when_the_row_is_full(app):
     from smappy.gui.render_tab import QUICK_FIELDS, FilterWidget
     rng = np.random.default_rng(3)
@@ -220,6 +238,31 @@ def test_the_overview_detached_fills_its_window(app):
     window.close()
 
 
+def test_a_click_anywhere_in_the_overview_brings_the_view_to_the_front(app, monkeypatch):
+    """On the field it also moves the view; on the grey around it, only this."""
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtTest import QTest
+    from smappy.gui.render_tab import Overview
+    from smappy.gui.render_view import RenderView
+    session = Session(table())
+    view = RenderView(session)
+    view.show()
+    raised = []
+    monkeypatch.setattr(view, "raise_", lambda: raised.append("raised"))
+    overview = Overview(session, view)
+    overview.resize(380, 300)
+    overview.show()
+    app.processEvents()
+    QTest.mouseClick(overview, Qt.LeftButton, pos=overview.rect().bottomRight() - QPointF(1, 1)
+                     .toPoint())
+    assert raised == ["raised"]
+    view.hide()                                       # closed by accident
+    overview.graphics.scene().sigMouseClicked.emit(None)
+    assert view.isVisible() and raised == ["raised"] * 2
+    overview.close()
+    view.close()
+
+
 def test_about_says_the_version_the_licence_github_and_what_to_cite():
     from smappy.gui import about
     text = about.about_html()
@@ -255,3 +298,105 @@ def test_auto_scales_the_colours_to_what_is_shown(app):
     tab.color_auto.click()
     lo, hi = session.layers[0].state.settings.color_range
     assert lo < 50 and 450 < hi < 510
+
+
+def test_f1_help_opens_its_page_and_keeps_no_widget_alive(app, monkeypatch):
+    """A lambda slot over the widget made a cycle through C++ the collector
+    never saw: every window with F1 help lived as long as the process."""
+    import gc
+    import weakref
+    from PySide6.QtGui import QShortcut
+    from PySide6.QtWidgets import QWidget
+    from smappy.gui import help_window
+    opened = []
+    monkeypatch.setattr(help_window, "show_help",
+                        lambda path, parent=None: opened.append((path, parent)))
+    widget = QWidget()
+    help_window.attach_help(widget, "Panels/Render tab", within=True)
+    shortcut = widget.findChild(QShortcut)
+    shortcut.activated.emit()
+    assert opened == [("Panels/Render tab", widget)]
+    opened.clear()
+    alive = weakref.ref(widget)
+    del widget, shortcut
+    gc.collect()
+    assert alive() is None
+
+
+def _clustered_tab():
+    from smappy.gui.render_tab import RenderTab
+    locs = table()
+    locs.columns["cluster_id"] = np.arange(len(locs), dtype=np.int64) % 40 - 1
+    session = Session(locs)
+    tab = RenderTab(session)
+    tab.color.setCurrentIndex(tab.color.findData("field"))
+    return session, tab
+
+
+def _listed(combo):
+    return [combo.itemText(i) for i in range(combo.count())]
+
+
+def test_the_ids_table_is_offered_for_an_id_attribute_and_not_for_x(app):
+    from smappy import lut as luts
+    _, tab = _clustered_tab()
+    tab.color_field.setCurrentText("x_nm")
+    assert luts.IDS_LUT not in _listed(tab.lut)
+    tab.color_field.setCurrentText("cluster_id")
+    assert luts.IDS_LUT in _listed(tab.lut)
+
+
+def test_choosing_the_ids_table_greys_the_range_and_invert(app):
+    from smappy import lut as luts
+    _, tab = _clustered_tab()
+    tab.color_field.setCurrentText("cluster_id")
+    assert tab.color_range_row.isEnabled() and tab.invert.isEnabled()
+    tab.lut.setCurrentText(luts.IDS_LUT)
+    assert not tab.color_lo.isEnabled() and not tab.color_auto.isEnabled()
+    assert not tab.invert.isEnabled()
+    # what the table draws grey, NaN and no id, can still be left out
+    assert tab.hide_missing.isEnabled()
+    tab.lut.setCurrentText("rainbow")
+    assert tab.color_lo.isEnabled() and tab.color_auto.isEnabled() and tab.invert.isEnabled()
+
+
+def test_choosing_the_ids_table_again_draws_new_colours(app):
+    from smappy import lut as luts
+    session, tab = _clustered_tab()
+    tab.color_field.setCurrentText("cluster_id")
+    index = tab.lut.findText(luts.IDS_LUT)
+    tab.lut.setCurrentIndex(index)
+    tab.lut.activated.emit(index)               # what a pick from the list sends
+    first = session.layers[0].get_display()
+    assert first.lut == luts.IDS_LUT
+    tab.lut.activated.emit(index)               # the same table picked again
+    again = session.layers[0].get_display()
+    assert again.lut == luts.IDS_LUT and again.ids_offset != first.ids_offset
+    ids = np.arange(1, 30)
+    assert not np.array_equal(luts.colors(ids, luts.IDS_LUT, 0, 1, offset=first.ids_offset),
+                              luts.colors(ids, luts.IDS_LUT, 0, 1, offset=again.ids_offset))
+
+
+def test_colouring_by_an_attribute_that_is_no_id_goes_back_to_the_table_before(app):
+    from smappy import lut as luts
+    session, tab = _clustered_tab()
+    tab.color_field.setCurrentText("cluster_id")
+    tab.lut.setCurrentText("blue-yellow")
+    tab.lut.setCurrentText(luts.IDS_LUT)
+    assert session.layers[0].get_display().lut == luts.IDS_LUT
+    tab.color_field.setCurrentText("photons")
+    assert tab.lut.currentText() == "blue-yellow"
+    assert session.layers[0].get_display().lut == "blue-yellow"
+    assert luts.IDS_LUT not in _listed(tab.lut)
+    assert tab.color_range_row.isEnabled() and tab.invert.isEnabled()
+
+
+def test_merge_blinks_ticked_before_any_file_is_opened_shows_an_empty_table(app):
+    """Ticked first, it grouped a table with no columns and raised a KeyError in the slot."""
+    from smappy.gui.render_tab import RenderTab
+    session = Session()
+    tab = RenderTab(session)
+    tab.grouped.setChecked(True)
+    assert session.layers[0].grouped and len(session.layers[0].locs) == 0
+    session.add_file(table(), FileInfo("a.hdf5", "/a.hdf5", "smappy"))  # a file after it: its blinks merged
+    assert 0 < len(session.layers[0].locs) <= 4000

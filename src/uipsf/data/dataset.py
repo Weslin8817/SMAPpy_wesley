@@ -35,6 +35,29 @@ class Batch:
                                              # numbers are the same frame of the same stack (`PerFrameFactor`)
     start: dict | None = None                # each emitter's start (`model.start.rough_start`'s keys) when the
                                              # data's rough one will not do (`model.astig.gaussian_start`)
+    # How many stacks and frames the acquisition had, kept by `subset`: a parameter per stack or frame is sized
+    # by them, not by the emitters at hand -- the excluded beads of M6's five stacks, all in the first two, were
+    # localised with the learnt drift of five stacks against specs of two, and failed.
+    stack_count: int | None = None
+    frame_count: int | None = None
+
+    @property
+    def n_stacks(self) -> int:
+        """Stacks of the acquisition (`stack_id` numbers them); 1 without stack ids."""
+        if self.stack_id is None:
+            return 1
+        if self.stack_count is not None:
+            return self.stack_count
+        return 1 if self.stack_id.numel() == 0 else int(self.stack_id.max()) + 1
+
+    @property
+    def n_frames(self) -> int:
+        """Camera frames of the acquisition (`frame` numbers them)."""
+        if self.frame is None:
+            return 0
+        if self.frame_count is not None:
+            return self.frame_count
+        return 0 if self.frame.numel() == 0 else int(self.frame.max()) + 1
 
     @staticmethod
     def z_from_objective(objective_nm) -> torch.Tensor:
@@ -65,7 +88,9 @@ class Batch:
             for k, v in self.start.items()}
         return replace(self, data=self.data[index], z_nm=z, s=pick(self.s), mask=pick(self.mask),
                        field_xy=rows(self.field_xy), stack_id=rows(self.stack_id), roi_xy=rows(self.roi_xy),
-                       frame=rows(self.frame), start=start)
+                       frame=rows(self.frame), start=start,
+                       stack_count=None if self.stack_id is None else self.n_stacks,
+                       frame_count=None if self.frame is None else self.n_frames)
 
     def thinned(self, max_dz_nm: float | None) -> Batch:
         """Every n-th slice, n the largest whole number with n·Δz ≤ ``max_dz_nm`` (None: every slice).
@@ -85,6 +110,28 @@ class Batch:
         if n == 1:
             return self
         idx = torch.arange((K - 1) // 2 % n, K, n, device=self.data.device)
+
+        def along_k(t):
+            if isinstance(t, torch.Tensor) and t.dim() == self.data.dim() and t.shape[2] == K:
+                return t.index_select(2, idx)
+            return t
+        return replace(self, data=self.data.index_select(2, idx), z_nm=self.z_nm.index_select(-1, idx.to(
+            self.z_nm.device)), s=along_k(self.s), mask=along_k(self.mask),
+            frame=None if self.frame is None else self.frame.index_select(-1, idx.to(self.frame.device)))
+
+    def within(self, z_range_nm: float | None) -> Batch:
+        """The slices whose nominal z is within ± ``z_range_nm`` of the focus for every emitter (None: every
+        slice): a ±2 µm stack learnt over ±1 µm, where the far slices hold little but background."""
+        if not z_range_nm:
+            return self
+        z = self.z_nm.abs() if self.z_nm.dim() == 1 else self.z_nm.abs().amax(0)
+        idx = (z <= float(z_range_nm) + 1e-3).nonzero()[:, 0]
+        K = self.data.shape[2]
+        if len(idx) == K:
+            return self
+        if len(idx) < 2:
+            raise ValueError(f"fewer than two slices within ±{z_range_nm:g} nm of the focus")
+        idx = idx.to(self.data.device)
 
         def along_k(t):
             if isinstance(t, torch.Tensor) and t.dim() == self.data.dim() and t.shape[2] == K:

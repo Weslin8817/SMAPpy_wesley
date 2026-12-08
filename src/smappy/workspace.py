@@ -15,7 +15,7 @@ without a GUI, and window geometry is carried as opaque text the GUI encodes.
 
 **Nothing is saved behind the user's back.**  One installation is shared by a
 lab, so a value one person typed and the program remembered would silently
-become everyone's default.  A GUI file is written only by *File > Workspace >
+become everyone's default.  A GUI file is written only by *View > Workspace >
 Save* or *Save as*, and read at start only because someone saved or loaded it last
 (`remember`); with none, the shipped default is built afresh.  Where the
 windows are is part of the GUI file too (`Workspace.windows`), written by the
@@ -45,6 +45,88 @@ RECENT_MAX = 8
 #: lab sees first is a choice about the lab, not a property of a plugin.
 DEFAULT_GUI = Path(__file__).resolve().parent / "data" / "default.gui.yaml"
 
+#: Tabs for one technique -- MINFLUX, DNA-PAINT, tracking, 4Pi -- that
+#: *View > Workspace > Tabs* (and a tab's right click) puts beside the tabs one has, rather than in
+#: place of them: the default stays general, and a lab that also renders and
+#: clusters keeps what it built.  GUI files like any other, one or more tabs
+#: each, some plugins preset for the technique (`values`).
+TAB_SETS = Path(__file__).resolve().parent / "data" / "workspaces"
+
+
+def shipped_tab_sets() -> Dict[str, Path]:
+    """``{name: file}`` of the shipped tab sets, by the file's name."""
+    if not TAB_SETS.is_dir():
+        return {}
+    return {display_name(path): path
+            for path in sorted(TAB_SETS.glob(f"*{GUI_SUFFIX}"))}
+
+
+def user_tabs_dir() -> Path:
+    """Where *Save tab to Tabs list* writes: the user's own configuration,
+    so that a tab one person keeps does not become the lab's (the module
+    docstring's rule), and a file there is a tab set like the shipped ones --
+    copied into ``data/workspaces`` it ships."""
+    return config.config_dir() / "tabs"
+
+
+def user_tab_sets() -> Dict[str, Path]:
+    """``{name: file}`` of the tabs the user saved, by the tab's own name --
+    which a file name cannot always hold (a ``/``) -- read from the file."""
+    folder = user_tabs_dir()
+    if not folder.is_dir():
+        return {}
+    out = {}
+    for path in sorted(folder.glob(f"*{GUI_SUFFIX}")):
+        try:
+            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            name = str(data["tabs"][0]["name"])
+        except Exception:                       # noqa: BLE001 -- a broken file is listed by its name
+            name = display_name(path)
+        out.setdefault(name, path)
+    return out
+
+
+def tab_sets() -> Dict[str, Path]:
+    """``{name: file}`` of every tab set: the shipped ones, then the user's
+    (`user_tab_sets`); a saved tab of a shipped set's name replaces it --
+    the user saved it as they want it."""
+    sets = shipped_tab_sets()
+    user = user_tab_sets()
+    sets = {n: p for n, p in sets.items() if n not in user}
+    sets.update(user)
+    return sets
+
+
+def _file_name(name: str) -> str:
+    """A tab's name made a file name: the characters a file system refuses
+    replaced, so ``A/B`` is ``A_B.gui.yaml`` (the name itself is in the file)."""
+    safe = "".join("_" if c in '/\\:*?"<>|' or ord(c) < 32 else c for c in name).strip(" .")
+    return (safe or "tab") + GUI_SUFFIX
+
+
+def save_tab_set(tab: "Tab") -> Path:
+    """``tab`` written to the user's Tabs list (`user_tabs_dir`), with its
+    plugins, labels and values, as a tab set of one tab; a saved tab of the
+    same name is replaced.  Not hidden or detached: those are how a
+    workspace shows it, not what the tab is."""
+    if tab.kind != "plugins":
+        raise ValueError(f"the {tab.name} tab is a window of the program, not a list of plugins")
+    saved = Tab(name=tab.name, kind=tab.kind, header=tab.header,
+                instances=[i.copy() for i in tab.instances])
+    path = user_tab_sets().get(tab.name) or user_tabs_dir() / _file_name(tab.name)
+    return Workspace(tabs=[saved]).save(path)
+
+
+def delete_tab_set(name: str) -> Path:
+    """The saved tab ``name`` taken off the user's Tabs list: its file
+    removed.  The shipped sets cannot be; the file's path."""
+    path = user_tab_sets().get(name)
+    if path is None:
+        raise ValueError(f"no saved tab {name!r}: the saved tabs are "
+                         + (", ".join(user_tab_sets()) or "none"))
+    path.unlink()
+    return path
+
 
 @dataclass
 class Instance:
@@ -58,6 +140,8 @@ class Instance:
     # None for a plugin, and for a chain that is used as saved: then `plugin`
     # is its path and the file is the chain.
     chain: Optional[Dict[str, Any]] = None
+    # a line drawn above it in its tab, to set a group of plugins apart
+    line_above: bool = False
 
     def __post_init__(self) -> None:
         if not self.id:
@@ -79,6 +163,13 @@ class Tab:
     kind: str = "plugins"          # "plugins", or a widget: "render", "roi"
     header: str = ""               # a header widget above a plugin list
     instances: List[Instance] = field(default_factory=list)
+    # unticked in the *Tabs* menu: kept, with its plugins and values, but not
+    # shown -- so ticking it again brings back the tab as it was left, not
+    # the shipped one
+    hidden: bool = False
+    # floated into a window of its own (*Detach*); closing that window puts
+    # it back in the strip
+    detached: bool = False
 
     def index_of(self, instance_id: str) -> int:
         return next(i for i, x in enumerate(self.instances) if x.id == instance_id)
@@ -134,6 +225,11 @@ class Workspace:
             for instance in tab["instances"]:
                 if instance.get("chain") is None:
                     instance.pop("chain", None)
+                if not instance.get("line_above"):
+                    instance.pop("line_above", None)
+            for flag in ("hidden", "detached"):     # said only when set
+                if not tab.get(flag):
+                    tab.pop(flag, None)
         data = {"version": self.version, "tabs": tabs, "layout": dict(self.layout)}
         if self.filters is not None:
             data["filters"] = {f: [None if v is None else float(v) for v in b]
@@ -159,14 +255,21 @@ class Workspace:
                     continue
                 values = item.get("values")
                 chain = item.get("chain")
+                # a plugin merged into another, pinned as it is now
+                from .plugins import moved
+                plugin, values = moved(str(item["plugin"]),
+                                       values if isinstance(values, dict) else {})
                 instances.append(Instance(
-                    plugin=str(item["plugin"]), id=str(item.get("id") or ""),
+                    plugin=plugin, id=str(item.get("id") or ""),
                     label=str(item.get("label") or ""),
-                    values=values if isinstance(values, dict) else {},
+                    values=values,
                     enabled=bool(item.get("enabled", True)),
-                    chain=chain if isinstance(chain, dict) else None))
+                    chain=chain if isinstance(chain, dict) else None,
+                    line_above=bool(item.get("line_above", False))))
             tabs.append(Tab(name=str(raw["name"]), kind=str(raw.get("kind") or "plugins"),
-                            header=str(raw.get("header") or ""), instances=instances))
+                            header=str(raw.get("header") or ""), instances=instances,
+                            hidden=bool(raw.get("hidden", False)),
+                            detached=bool(raw.get("detached", False))))
         layout = data.get("layout")
         windows = data.get("windows")
         windows = ({str(k): v for k, v in windows.items() if isinstance(v, str) and v}
@@ -174,6 +277,23 @@ class Workspace:
         return cls(tabs=tabs, layout=layout if isinstance(layout, dict) else {},
                    filters=_filters(data.get("filters")), windows=windows,
                    version=int(data.get("version") or VERSION), path=path)
+
+    def add_tabs(self, other: "Workspace") -> List[str]:
+        """``other``'s tabs appended to these, as copies with their own
+        identities; a tab whose name is here already is left out (adding a
+        set twice gives one tab, not two of a name) but shown if it was
+        hidden -- as the user left it, not as shipped.  The names added."""
+        have = {tab.name: tab for tab in self.tabs}
+        added = []
+        for tab in other.tabs:
+            if tab.name in have:
+                have[tab.name].hidden = False
+                continue
+            self.tabs.append(Tab(name=tab.name, kind=tab.kind, header=tab.header,
+                                 instances=[i.copy() for i in tab.instances]))
+            have[tab.name] = self.tabs[-1]
+            added.append(tab.name)
+        return added
 
     # ------------------------------------------------------------ the file
     def save(self, path=None) -> Path:
@@ -292,7 +412,7 @@ def remember(path: Optional[Path]) -> None:
 def recent() -> List[Path]:
     """The GUI files last saved or loaded, newest first, that are still there.
 
-    *File > Workspace > Recent* lists them, so going back to a lab's own
+    *View > Workspace > Recent* lists them, so going back to a lab's own
     workspace is one click rather than a file dialog.
     """
     found = []

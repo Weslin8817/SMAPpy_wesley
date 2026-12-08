@@ -6,7 +6,8 @@ bead average, both in the PSF calibration window, live DCIMG and simulated 4Pi
 cameras (§16).  Of M7 the vectorial model is in and the window's default
 (§17, §19), with a start that reaches one optimum (§20), and the window learns one objective's minimal pupil (§23); the locked refit, multicolour and two cameras are not started.  M6
 (in situ) waits on the in-situ learning; dual colour on the layer (M8) is
-planned, not started.
+planned, not started.  What is still missing, and a two-colour tubulin data set
+for it, is §25 (2026-11-24); the work packages it planned are §26 -- 28.
 
 This page is written from four sources:
 - a read of SMAP's 4Pi code (`../SMAP`);
@@ -422,6 +423,187 @@ unchanged.
 **The loader also reads v1's `psfmodel_*_4pi.h5`.**  It renormalises, and
 reorders A, B, I into I, A, B.
 
+### D9. The sample between the coverslips: what to hold and what to free (proposed, 2026-10-30)
+
+**The problem.**  In a 4Pi the sample is a sandwich: coverslip 1, a layer of sample (index n_s, gap D,
+often about 10 µm) and coverslip 2.  An emitter at height h above coverslip 1 is seen by objective 1
+through h of sample and by objective 2 through D − h.  Beads lie on one coverslip, so in a bead
+calibration objective 2 alone looks through the whole layer.  Where the sample's index differs from the
+immersion's, the layer adds an aberration to that arm.  How far today's Zernikes can take it up (NA 1.35,
+silicone 1.406, 600 nm, 10 µm, after refocusing; radial Zernikes fitted to the rest):
+
+| sample index | aberration | left beyond n ≤ 6 | beyond n ≤ 8 | beyond n ≤ 12 |
+|---|---|---|---|---|
+| 1.406 (matched) | 0 | 0 | 0 | 0 |
+| 1.39 | 0.35 rad rms | 0.12 | 0.08 | 0.05 |
+| 1.38 | 0.64 | 0.23 | 0.15 | 0.09 |
+| 1.37 | 1.00 | 0.39 | 0.26 | 0.15 |
+| 1.36 | 1.49 | 0.64 | 0.43 | 0.25 |
+
+The aberration is steepest at the pupil's edge, where low orders fail; bead fits resolve a few
+hundredths of a radian.  With water (1.33) the light above NA 1.33 does not cross 10 µm at all
+(3 % of the aperture's area), so the far arm works at a lower NA than the near one and the two
+interfere only inside it; Zernike magnitudes cannot make that edge.  A deformable mirror correcting the
+spherical removes the smooth part, not the edge and not the lost light, and it is set for one depth.
+For molecules the layers change with h, in opposite directions in the two arms.  So the layers are
+modelled, and the Zernikes keep the instrument and the DM.
+
+**How much each uncertainty matters**, as the wavefront moves after refocusing (the rule: above about
+0.05 rad it is known or fitted, below it is held):
+
+| uncertainty | 2 µm of sample | 10 µm of sample |
+|---|---|---|
+| index +0.005, n_s 1.36 | 0.05 rad | 0.27 rad |
+| index +0.005, n_s 1.38 | 0.03 | 0.15 |
+| index +0.005, n_s 1.406 | 0.02 | 0.09 |
+| thickness +1 µm, n_s 1.36 / 1.38 | 0.15 / 0.06 | the same |
+| thickness +100 nm, n_s 1.36 | 0.015 | the same |
+
+The index matters mostly in the far arm; the gap must be known to about 0.3 µm when the index is
+mismatched; 100 nm never matters.  The index also sets the phase's z scale: 0.005 is 0.4 % of z.
+
+**The model.**  Each arm's wave is the in situ one (`InSituGeometry`: the height through the sample's
+k_z, the focus through the immersion's):
+
+    arm 1:  exp 2πi [k_z,med·h − k_z,imm·f]
+    arm 2:  exp 2πi [k_z,med·(D − h) − k_z,imm·(D_imm − f)],  mirrored as now
+
+f is the common focus, what a stage movement changes; the arms' foci stay Δz apart (`fourpi.offset`).
+For beads (h = 0, the stage moving the whole sandwich) arm 1 is today's model and arm 2 carries one
+constant layer D_bead; with a matched index it vanishes and today's `FourPiModel` is the special case,
+which is the regression test.  uiPSF has the pieces: `VectorPSF`'s depth term, `InSituGeometry`'s focus,
+`optics/layers.py` for a coverslip's index and thickness.
+
+**The parameters, and where each is held or free:**
+
+| parameter | what it is | beads | sample, in situ | SMLM fit |
+|---|---|---|---|---|
+| n_s (`Optics.n_med`) | sample index | held, measured | held, measured; checked by the period | held |
+| `fourpi.gap` D | sample between the coverslips | held, measured | free, prior from measurement (±1 µm), per field of view | held |
+| `geometry.focus` f | focus above coverslip 1 | none (h = 0, stage z) | free, from the lowest heights | held; its drift is z drift |
+| `fourpi.cover` (2) | each arm's coverslip against the beads' sample | held at 0 | arm 1 free with a prior (±5 µm); arm 2 inside D | held |
+| `fourpi.offset` Δ | arms' misalignment | free | Δz free with a prior (realigned per sample); Δx, Δy held | held |
+| coherence α_c | per channel | free | free | in the spline |
+| pupils, blur, channel offsets | the instrument | free | held | in the spline |
+
+**Why this split.**
+- **Beads learn the instrument only.**  With the layers held, the pupils are the objectives' and the
+  DM's.  An index-matched bead sample makes D_bead drop out.  Mismatched, n_bead and D_bead are held at
+  measured values: fitted, they trade with the lower pupil's spherical, D and n acting almost as one
+  scalar, D·(k_med − k_imm).  Beads on both coverslips (or a second sample, flipped) separate them
+  cleanly: each arm then sees the gap in turn.
+- **Per sample, a layer is one scalar of known shape, not free Zernikes.**  Arm 2's constant term is
+  k_med·D: one number times an exact shape, freed on top of held pupils.  Freeing Z11 or Z22 instead
+  would let the pupil absorb anything spherical.  A coverslip off the beads' thickness has a similar
+  shape, (k_cov − k_imm); in arm 2 it cannot be told from D and is part of an effective D, in arm 1 it is
+  the only constant term and is freed there.  For silicone objectives that is the term their correction
+  collars exist for (±5 µm of glass), and a collar setting falls into it.
+- **The heights make the sample identifiable.**  Molecules at many h see k_med·h, which pins n_s and f
+  together; the lowest give f, as `calibrate.depth.auto_focus` does for Spline 3D.  Molecules on
+  coverslip 2 too (an upper membrane) would give D from their edge.
+- **The DM is part of the instrument.**  A setting that differs between beads and sample enters as the
+  commanded difference, held (`ZernikePupil`'s held modes), the commands kept in the metadata.  Learnt
+  from the sample it would trade with D.
+- **Δ is realigned with every sample.**  Its lateral direction was not stable even from beads (§8;
+  the single-step models put it along three directions), so Δx and Δy are held; Δz, which realigning
+  for the best interference moves, is free with a prior.
+- **The coherence stays free in situ**: it is what changes most with the sample (scattering, depth,
+  the cavity drifting during an exposure).
+
+**Fitting molecules.**  The fitter keeps x, y, z, N, Φ and the backgrounds.  The geometry enters through
+the spline: the export samples I, A and B as functions of h for given (n_s, D, f, Δz, cover), z the
+height above coverslip 1 -- a 4Pi depth spline, as `calibrate.depth.depth_spline` is for Spline 3D.  The
+fringe follows k_med·(2h − D), so its period, about λ/(2 n_s cos θ), is the same at every h; the export
+measures it from the model at that n_s.  Another field of view in the same sample keeps n_s and the
+coverslips, finds the focus again and refits D with the last value as its prior (the gap varies over
+millimetres); another sample repeats the in situ step with its own measured n_s and D.
+
+**n_s and D from beads on both coverslips.**  Beads on coverslip 1 alone cannot give n_s: the stage
+moves the whole sandwich, so a stack changes only the immersion's paths.  With beads on both coverslips,
+a stack around each and the stage offset Δs between the two stacks recorded, they can:
+- **The aberration measures one number.**  After refocusing, the gap's and the index's aberrations in
+  the far arm have nearly the same shape (correlation −0.985 at n_s 1.36, −0.998 at 1.38, −0.9999 at
+  1.40): +0.001 of index looks like −390 nm of gap at 1.36 (−490 nm at 1.38).  So the stacks measure the
+  optical mismatch, about D·(n_s − n_imm).
+- **The stage travel measures the rest.**  Moving from one coverslip's beads into focus to the other's
+  takes Δs = D + c(D, n_s), c the focal shift through the sample: about 11.1 µm for D = 10 µm at n_s
+  1.36.  Along the direction the aberration cannot see (+0.001 of index with +390 nm of gap) Δs moves by
+  about 400 nm.
+- **Together** (n_s 1.36, D = 10 µm, the far arm's aberration to ±0.01 rad, Δs to ±20 nm): n_s to about
+  ±0.0002 and D to about ±20 nm.  At 1.38–1.40 the aberration weakens but Δs keeps its lever.  At a
+  matched index nothing separates them, and nothing in the PSF needs to; only the phase's z scale
+  (∝ n_s) does, which the refined period or a refractometer gives.
+
+The joint fit, in this model: coverslip-1 beads at h = 0 (arm 1 sees no sample, arm 2 sees D),
+coverslip-2 beads at h = D (the other way round), so each pupil is seen once clean and once behind the
+layer, which separates the instrument from the layer too.  Free and shared: both pupils, the blur, the
+channels, Δ, the coherences, D and n_s (k_z,med then computed from a parameter, not read from the grid).
+Held: n_imm, NA, the beads' λ and Δs.  Each coverslip's coverslip thickness acts alike on both bead sets
+in its arm and stays in that arm's pupil.
+
+- **The focus is the model's, not a criterion's.**  With 1–1.5 rad of spherical in the far arm, peak
+  intensity, the sharpest image and the least-squares focus differ by tens to a hundred nm, the size of
+  the lever.  So Δs is the recorded offset between the two stacks, each bead's z coming from the joint
+  fit; a focus found beforehand by eye or autofocus enters only as a prior of about ±100 nm.
+- **Each coverslip's beads lie on one plane**, a height and a tilt per coverslip, not a free z per bead:
+  free z would take up Δs and lose the lever.
+- **The stage's scale over the offset** is the other systematic (0.1 % of 10 µm is 10 nm).  Each stack's
+  fringe calibrates the piezo locally (2 k_z,imm per nm of stage, λ and n_imm known); its linearity
+  across the offset needs the stage's specification or a check.
+- The cavity phase between the two sets would give the optical thickness to a fraction of a fringe, but
+  across about 75 fringes and with the cavity drifting between the stacks; left out.
+- **What it measures** is the index of the medium the beads sit in, and D at that position.  Inside a
+  cell the index differs (1.36–1.39, unevenly), so this value is the in situ prior, not the answer.
+
+**A cheaper scheme: the stage travel from dirt, beads on one coverslip.**  The travel between the two
+coverslips' inner surfaces is focused on dirt, and beads lie on coverslip 1 only.  Two things change: Δs
+comes from a focus criterion instead of the fit, and arm 2's pupil is never seen without the layer, so
+its Zernikes take up the layer's low orders and only the steep remainder at the pupil's edge still
+measures the index.  Idealised (the layer's shape the only unknown, 10 µm gap, the far arm's aberration
+to the rms given):
+
+| scheme | n_s 1.36: σ(n_s), σ(D) | n_s 1.38: σ(n_s), σ(D) |
+|---|---|---|
+| beads on both coverslips, Δs from the fit (±20 nm) | 0.0002, 20 nm | 0.0003, 21 nm |
+| dirt focus ±50 nm, beads on one coverslip | 0.0003, 48 nm | 0.0008, 53 nm |
+| dirt focus ±100 nm, beads on one coverslip | 0.0004, 95 nm | 0.0009, 100 nm |
+| dirt focus ±200 nm, beads on one coverslip | 0.0005, 187 nm | 0.0009, 198 nm |
+| dirt ±100 nm, one coverslip, pupil to n ≤ 8 | 0.0005, 95 nm | 0.0014, 103 nm |
+| dirt ±100 nm, one coverslip, aberration to ±0.03 rad | 0.0010, 99 nm | 0.0025, 114 nm |
+| dirt focus alone, no aberration | not determined | not determined |
+
+On paper 2–3× worse in the index, and the gap as good as the dirt focus; the index stays well below the
+0.005 that matters.  In practice it is worse than the table:
+- **The index rests on the pupil's edge**, where sampling, apodisation and the magnitude model are least
+  sure.  At ±0.03 rad there the index is 0.001–0.0025; more Zernikes make it worse, absorbing more of
+  the edge.
+- **The dirt focus is biased, not only scattered**: through 1–1.5 rad of spherical the sharpest image sits
+  tens to a hundred nm from the model's focus, differently for reflected, scattered or fluorescent dirt.
+  At about 400 nm of travel per 0.001 of index, 100 nm of bias is 0.00025.  The criterion could be
+  modelled, at the cost of an assumption about how the dirt is imaged.  The travel enters as a prior of
+  honest width, never held, and the dirt must be on the sample side of each coverslip.
+- **Instrument and layer stay mixed in arm 2**: its pupil holds what the gap and index got wrong, carried
+  to a sample of another gap at the wrong scale.
+
+So: beads on both coverslips once, as the instrument's reference (arm 2's pupil clean, and a check of the
+dirt focus's bias); dirt and beads on one coverslip for routine samples after that.  These numbers come
+from the radial model of the layer alone; the joint fit of simulated stacks is the check, once the model
+exists.
+
+**n_s, checked by the data.**  In situ, *4Pi z*'s `refine_period` measures the phase's slope against the
+envelope's z.  If the model's index is off by a fraction ε, the envelope reads h·(1 + ε) and the phase
+h/(1 + ε) (paraxially: the envelope's defocus goes as 1/(n_s λ), the fringe as n_s/λ), so the slope is
+off by about 2ε while λ cancels; no known height is needed.  0.005 of index at 1.36 is 0.74 % of slope,
+and the refined period came within 0.3 % on M3's 5000 simulated molecules: about ±0.002 in n_s from the
+statistics.  The limit is the bead model's own consistency: on the M5 beads, in a matched medium, the
+envelope's z runs 1.016 and the phase's 1.007 per nm of stage, a 0.9 % gap that would read as about 0.006
+of index.  So the bead model's two scales are put on one ruler first (the fringe, through a free stage
+scale, `geometry.z_scale`), and what bends the envelope is found (§8's open shared pattern).  The refined
+period is reported as an implied n_s beside the measured one, not fitted, unless the sample spans several
+µm in h.
+
+**Not covered:** the pupils changing over the field.
+
 ## 4. Plan
 
 The milestones are ordered so that a fitter exists early, on v1's ready-made
@@ -491,7 +673,18 @@ models, and the risky refactor happens behind tests.
 
 **M6. uiPSF v2 4Pi in situ** on the Nup96 data, compared with v1's in-situ
 result files.  This comes after the bead model, and after the in-situ learning
-work in progress elsewhere, which it builds on.
+work in progress elsewhere, which it builds on.  It holds and frees what D9
+says, in this order:
+- each arm its own depth in `FourPiModel` (h, D − h), with `fourpi.gap`,
+  `fourpi.cover` and `geometry.focus`; a matched index gives today's model;
+- a simulation study of what can be told apart: n_s against D, `cover`
+  against D, Δz; and the joint fit of beads on both coverslips with the
+  stage offset between the stacks;
+- the bead model's envelope and phase z scales made to agree (§8: 1.016
+  against 1.007), before any n_s is read from the refined period;
+- the 4Pi depth spline for a given geometry, and the fitter's *sample index*,
+  *gap* and *focus* (auto), as Spline 3D's *focus*;
+- the implied n_s from the refined period, in *4Pi z*.
 
 **M7. Later, as needed**
 - The uiPSF 4Pi model made vectorial: dipole fields and the s and p
@@ -804,7 +997,8 @@ channel, with frames paired between them.  Step 1 is the first, and was decided 
   few near the seam may differ, and are counted.  Measured on six scenarios end to end through the
   plugins -- up-down, mirrored in y and in x, right-left with the main channel second, unequal halves,
   spline and Gaussian -- whose tables before the port are kept as the reference.
-- **Positions in channel 0's own pixels**, as 4Pi's: `x_nm` of dual-colour data moves by the main
+- **Positions in channel 0's own pixels** (until 2026-11; since then on the camera chip, where channel 0
+  saw them -- `docs/microscope-database.md`, "the coordinates"), as 4Pi's: `x_nm` of dual-colour data moves by the main
   half's corner against files fitted before.  They are counted from channel 0's rectangle *on the chip*,
   so a calibration from one camera ROI applies to a movie from another: a ROI that cuts into a channel
   leaves that channel smaller, and its pixels keep their place in the rectangle (`ChannelLayout.origins`).
@@ -848,6 +1042,10 @@ and registers the halves from that: it measures the layout, so there is none yet
 and it thresholds each half on its own (`PeakFinder.split`) at a provisional seam.  **The registration's
 geometry** (`which_channel`, `split_position`) is how a `_2ct.h5` records which half is which, read when
 the layout is built (`chip_halves`).
+*Since 2026-11-04* the pass is a two-channel fit cut by the microscope's arrangement
+(`multichannel.SplitEngine`) and the registration pairs its channels; the geometry records the
+channels' rectangles (`geometry["channels"]`, `dual.geometry_layout`), and `which_channel`,
+`split_position` and `chip_halves` are gone (`docs/microscope-database.md`).
 
 ## 10. Real data: 4Pi-SMS Nup96 in DCIMG (2026-10-27)
 
@@ -2020,3 +2218,1233 @@ typed, n_med from PBS's 1.334:
 Here the index moves by 0.011 for 600 nats and the NA wants to rise to the grid's edge for 975: on M5's objective
 at its own NA there is no effective-NA deficit to explain, and PBS's index holds within 0.01.  (The 676 nm stack
 was not on this machine; M2's 1.40 behind 1.43 is another objective's, not checked here.)
+
+## 25. What is still missing, and the 2017-11-28 tubulin data (2026-11-24)
+
+### The folder `gabin/4Pi_frames/2017-11-28`
+
+On the VBC share (`/Volumes/VBCShare/RIES/Users/gabin/4Pi_frames/2017-11-28`), about 245 GB.  A
+Bewersdorf-design astigmatic 4Pi-SMS, as §10's Nup96: an sCMOS writing DCIMG strips of 2048 × 168 px with
+the four phase images side by side (the authors' channel centres x = 235, 474, 1557, 1797), plus **a second
+camera, an EMCCD (128 × 128 px)** -- the salvaged-fluorescence path for colour (Zhang et al. 2020).  The
+analysis files are those of the authors' MATLAB pipeline (`4Pi-SMS/fit_ast.m`), redone in 2020-09/10.
+`note.txt`: tubulin, AF647 + CF660C, 0.05 % (two dyes); Cell01, Cell02 4Pi at 100 fps, 642 nm at 600 mW,
+gain 200.  Read with `io/dcimg.py` as it is (a series opens as one source).
+
+| what | frames | what it is |
+| --- | --- | --- |
+| `Cell01/` (231 GB) | 120 DCIMG × 3000 = 360 000, 10 ms | **the tubulin movie, two colours**; `Cell01_642_000_000.tif` is a 3000-frame 168 × 168 crop of one channel |
+| `EMCCD/Cell01/` (11 GB) | 120 TIFF × 3001, 128 × 128 | the same movie's salvaged-fluorescence camera; 3001 pages per file against 3000 frames, so the first or last page has to be matched |
+| `Cell02` | -- | in `note.txt`, not in the folder |
+| `Cell03/`, `Cell04/`, `Cell05/` (41 MB each) | 61 one-frame DCIMG, 20 nm steps (1.2 µm), 0.3 / 0.5 / 0.5 s | **bead z scans, one bead each**, at the centre of each channel; no phase steps.  Cell04 is what the authors' phase calibration (`bead_642_dphi_cali_20200911.mat`) and astigmatism fit (`bead_642_Astfit_20200911.mat`) were made from.  A bright vertical structure sits at the channels' edges, away from the bead |
+| `Cell06/` -- `Cell12/` (7 MB each) | 10 frames, 100 ms; `EMCCD/CellNN/` 11 frames | **many beads in focus on both cameras**: channel alignment (`align_642_FMTtransform_20200914.mat`, from Cell12) and the sCMOS -> EMCCD registration (`two_camera_reg_20200911.mat`, a second-order polynomial per axis) |
+| `Cell01_642_tmpresult_20200912.mat` | 11.8 M rows | the authors' raw fits: x, y, t, astigmatic z, phase z, LL, CRLB, I, bg, σx, σy |
+| `Cell01_ratio.mat` | 11.8 M rows | per-localization photons on the two cameras (`RT`, `PT`) -- the colour ratio |
+| `Cell01_642v20_60.mat`, `…_two_color.mat` | 5.1 M rows | the filtered, unwrapped, drift-corrected result in Vutara's columns, and split into the two colours: **a reference to compare against** |
+| `Cell01_DCresult.mat`, `Cell01_1_drift.mat` | 119 cycles | the authors' drift correction (x, y, z per cycle) |
+| `Cell01_ll/`, `Cell01_ll_/` | -- | Vutara SRX `particles.csv` exports of the result |
+| `old/` | -- | the 2017 analysis, superseded by the 2020 one |
+
+### What it adds to the data we have
+
+| set | where | sample | colours | beads |
+| --- | --- | --- | --- | --- |
+| Ries-lab 4Pi, zenodo 10823308 | `~/.cache/uipsf/zenodo/4pi_40nm_bead`, `4pi_smlm_nup96` | Nup96 | 1 | 26, with 3 mirror phase steps |
+| 4Pi-SMS Example Data II, zenodo 4022827 | `…/4pi_sms_nup96` (one of four movie files) | Nup96 | 1 | 5 in one z stack |
+| zenodo 14287640 | `…/4pi_dcimg_astig` (Cell09, 2024) | -- | -- | one z stack |
+| **this folder** | VBC share | **tubulin** | **2, second camera** | 3 one-bead stacks; 7 two-camera bead fields |
+
+It is the only one with **two colours** and **two cameras**, the only **continuous structure** (filaments,
+where Nup96 is rings), and the only **whole long acquisition** (an hour, 360 000 frames) with the authors' own
+analysis of every step to compare with.  It is weaker in beads: one per stack, three stacks.
+
+**Test data, copied** to `~/.cache/uipsf/4pi_tubulin_2017-11-28/` (5.7 GB, 2026-11-24): the three bead stacks,
+Cell06 -- 12 on both cameras, the first two movie files (`Cell01_642_000_000` and `_001_000.dcimg`, 6000 frames)
+with their EMCCD files, `note.txt`, every analysis `.mat` of the top folder (the raw fits, the ratio, the
+result, the drift, the calibrations) and `Cell01_dmap.tif`.  The whole movie stays on the share, which reads
+at 100 MB/s (≈ 145 frames/s; the local copy reads at 700 frames/s), for the one run that needs it.  Nup96
+(4022827, 10823308) stays the test of z (the rings); this set is single colour on the sCMOS for now, the
+EMCCD and colour later.
+
+**The Ries-lab Nup96 in full.**  zenodo 10823308 (uiPSF, Fig. 2) has `Fig2_4pi_dataset.zip`, 16.35 GB: the 26
+phase-stepped bead stacks and all the movie files of `cell3_nup96_mMaple_045`.  The cache and the share
+(`Users/shah/example data for uiPSF`, `Projects/DECODE_data`) held only 2 of them; all 70 movie files and
+`parameters.txt` are in `~/.cache/uipsf/zenodo/4pi_smlm_nup96` since 2026-11-24 (15 GB).  4022827's zip (3.25 GB)
+is the whole 4Pi-SMS example, of which the cache holds the beads and the first movie file.
+
+### What is missing
+
+Ordered by what a user of a 4Pi-SMS would hit first.
+
+1. **Two colours by salvaged fluorescence (two cameras)** -- later, by decision (2026-11-24); the analysis is
+   single colour on the sCMOS for now.  M7's "multicolour" and "two cameras", not started.
+   What this data needs: the EMCCD's frames read beside the strip and matched frame by frame (the extra
+   page); a registration between the cameras from beads seen on both (Cell06 -- 12; the authors use a
+   second-order polynomial, `calibrate.dual` has affine and higher maps); per localization the photons on
+   the EMCCD at the registered position, position held (a fixed-position fit or an aperture sum); the ratio
+   against the 4Pi photons, and colours assigned from it as *Assign colours* does with MINFLUX's `dcr`.
+   The authors' `Cell01_ratio.mat` and `…_two_color.mat` are the check.  Colour from the s/p ratio inside
+   the 4Pi cavity (the other route M7 names) needs no second camera, but this data cannot test it.
+2. **DECODE for 4Pi** (`docs/decode.md` §10 step 6): the torch IAB renderer and the phase convention are done
+   (P5, §30); the network is designed there, not started.  A 4Pi network
+   outputs the phase as well (one mixture with a von Mises factor, not Hao's two), so it is not netfit's C = 2
+   plus two channels.  Dense tubulin, where the fitter's ROIs overlap, is where it should gain most.
+3. **Speed.**  The fitter is C++ on the CPU, 4× a 2C fit per spot (measured below); the whole movie is an
+   hour or two, reading included.  A GPU fitter or DECODE (2) would help; reading 231 GB over the share is
+   its own limit.
+4. **Ghosts** -- later, by decision (2026-11-24).  §10 expects 11 -- 14 % wrong fringes; *4Pi z* gives the probability but nothing removes or
+   re-fits them: the locked refit (D4) is not started.  Filaments are continuous in z, so a structure-aware
+   unwrapping (a localization's fringe judged against its neighbours') is an idea this data can test and the
+   rings could not.
+5. **Drift over an hour in z.**  *4Pi z* follows the cavity's phase; the sample's 3D drift needs RCC / COMET on
+   the phase z, with ghosts in it.  Never run on a 4Pi movie this long; `Cell01_DCresult.mat` is the reference.
+6. **In situ (M6)**, and from dye stacks -- neither exists (below), after the in-situ learning: with one bead per stack here, a model learned from the
+   movie's own 11.8 M localizations matters more than for the Nup96 sets.  D9's sample geometry comes with it.
+7. **A model from three one-bead stacks.**  `iab_from_beads` and the pupil learning both took stacks of
+   several beads; here the three stacks have to be learned together, with a phase per stack (the cavity moves
+   between them).  The first thing to try on this data, before anything above.
+
+### Asked, and answered from the code (2026-11-24)
+
+- **4Pi from dye stacks: no.**  The PSF calibration window's 4Pi mode has two methods, the bead average and the
+  pupil model, both on bead scans (`psf_methods.FOURPI`, `fourpi_beads.scan_beads`); the molecule-stack methods
+  have no 4Pi variant, so `for_mode` offers none.
+- **4Pi in situ: no.**  Nothing in `calibrate/insitu*.py` or uipsf's in-situ workflows knows 4Pi; the 4Pi
+  learning is `uipsf/workflows/fourpi.py`'s `learn_fourpi`, from bead stacks.  M6 and D9 are plans.
+- **Channel drift: a prefit, yes.**  With *channel drift* on (off by default), Spline 4Pi first fits
+  *drift blocks* (10) blocks of *frames per block* (500) spread over the movie, with x and y free per channel
+  (`Global4PiPSF(shared=(False, False, True, False, True, True))`); `multichannel.measure_channel_drift`
+  keeps the better half by `x_err_nm` and fits each channel's offset against channel 0 as a robust,
+  error-weighted spline over time (*over time*), or a constant -- the channel move's machinery
+  (`channel_move.over_time`).  It is measured again on every run, not cached, and refused for a live fit.
+- **The fitter's speed.**  Yes, it is the IAB model: per pixel and channel three splines (I, A, B) where
+  Spline 3D 2C evaluates one, in four channels instead of two -- 6× the arithmetic per iteration, partly
+  repaid by fewer iterations (4.1 against 7.0).  Measured (`fit_cspline4pi_global` against
+  `fit_cspline_global` on the I splines of two channels, 2000 simulated spots, v1's bead model, all cores of
+  the Mac):
+
+  | ROI | 4Pi, 1 start | 4Pi, 2 z starts (default) | 4Pi, 2 × 2 phase starts | 2C |
+  | --- | --- | --- | --- | --- |
+  | 13 px | 5 840 fits/s | 5 400 | 1 850 | 24 100 |
+  | 17 px | 3 700 | 3 600 | 1 150 | 14 900 |
+
+  So a 4Pi spot costs 4× a 2C one, 13× with two phase starts.  The whole plugin on v1's Nup96 (1000 frames,
+  7 localizations a frame): 251 frames/s, 1 840 localizations/s, 60 % of it in the C++ fit.  §10's 13 -- 27
+  frames/s on 4Pi-SMS went mostly into reading, the drift pass and writing (§12, where the engine alone did
+  72 frames/s).  For Cell01: 11.8 M candidates at ~5 000 fits/s is about 40 min of fitting, and reading
+  231 GB from the share about as long -- an hour or two for the whole movie.
+
+### The plan: work packages (agreed 2026-11-24)
+
+Single colour first; two colours and ghosts later.  Each package is a session of its own, in its own
+worktree; P1, P2 and P4 started and landed on 2026-11-24 (§26, §27, §28).
+
+- **P1. Gabin's tubulin, single colour, end to end.**  A model from the three one-bead stacks (Cell03 -- 05)
+  learned together with a phase per stack (item 7); the layout and the channel registration from the
+  many-bead fields (Cell06 -- 12); Spline 4Pi and *4Pi z* on the first two DCIMG files of Cell01 (6000
+  frames); compared with the authors' `Cell01_tmpresult.mat` / `v20_60` on the same frames.  Data in
+  `~/.cache/uipsf/4pi_tubulin_2017-11-28`.  Where: `fourpi.py`, `calibrate/fourpi_beads.py`, uipsf's
+  `workflows/fourpi.py`, `benchmarks/fourpi/`.
+- **P2. 4Pi in situ (M6).**  A 4Pi model learned from a movie's own localizations, started from a bead
+  model; first on the full Ries-lab Nup96 (`~/.cache/uipsf/zenodo/4pi_smlm_nup96`, 70 files) against v1's
+  in-situ models, then as a method of the PSF window's 4Pi mode.  Where: uipsf's `workflows/fourpi.py` and
+  in-situ workflows, `calibrate/insitu_run.py`, `psf_methods.FOURPI`.
+- **P3. 4Pi from dye stacks** -- not now: no such data (2026-11-24).
+- **P4. Spline 4Pi throughput, on the CPU.**  Profile the whole plugin on a 4Pi-SMS DCIMG; the channel drift
+  cached beside the movie as the channel move is; the spline coefficients read contiguously per voxel in
+  `CSpline4Pi`; reading overlapped with fitting.  A GPU fitter is decided later, with the other fitters and
+  after benchmarking.  Where: `csrc/`, `plugins/fit_4pi.py`, `multichannel.py`, `pipeline.py`.
+- **P5. DECODE for 4Pi** -- open: DECODE-Plex and netfit's C = 2 are on main (0.7.6).  The torch IAB
+  renderer equal to `CSpline4Pi` with the phase convention settled, then a C = 4 network with the phase
+  as one more factor of each molecule's mixture, a von Mises distribution (the Gaussian of an angle).
+- **P6. 3D drift over a long 4Pi movie** -- done (§31): RCC / COMET on the phase z, sure fringes, z on knots of its
+  own, checked against `Cell01_DCresult.mat` on the authors' fits of the whole movie and on our fit of 45 000
+  frames.
+
+P1 and P2 both touch uipsf's `workflows/fourpi.py`; P1 adds a per-stack phase to the bead learning, P2 a
+learning from localizations, so whichever lands second rebases.
+
+Checked for this note: the folder's files, the frame sizes and counts (read with `io/dcimg.py`), the
+authors' calibration files' contents, and the result files' columns.  Not checked: whether Spline 4Pi fits
+these frames with the default layout.
+
+- Zhang Y, Schroeder LK, Lessard MD, … Ries J, … Bewersdorf J (2020).  Nanoscale subcellular architecture
+  revealed by multicolor three-dimensional salvaged fluorescence imaging.  *Nat Methods* 17:225 (checked on
+  PubMed, 31907447).
+  [doi:10.1038/s41592-019-0676-4](https://doi.org/10.1038/s41592-019-0676-4).  The second camera and the
+  colour ratio.
+
+## 26. The 2017-11-28 tubulin data, single colour, end to end (P1, 2026-11-24)
+
+Package P1 of the plan in §25 (on `claude/4pi-gaps` while this is written): Gabin's Bewersdorf-design
+4Pi-SMS data in `~/.cache/uipsf/4pi_tubulin_2017-11-28`, the sCMOS strip only.  The scripts are
+`benchmarks/fourpi/tubulin_*.py`, their outputs in `smappy_p1/` beside the data, the numbers in
+`benchmarks/fourpi/tubulin_results.md`.
+
+**The chip.**  The four images are the 4Pi-SMS design's rectangles (`channels.YALE_4PI`, x 151, 389, 1474, 1713,
+168 px, the last two mirrored): their centres are the authors' (235, 474, 1557, 1797).  The files say nothing
+of the camera.  The strip outside the channels gives an offset of 102 ADU and a read variance of 9.9 ADU²; the
+photon transfer of the movie's background, per pixel against its own median, gives 0.40 e⁻/ADU at the median
+and 0.50 at the 20th percentile -- blinking only raises a pixel's variance, so the conversion is nearer the upper
+-- so the 4Pi-SMS example camera's 0.5 e⁻/ADU and offset 100, with the authors' 128 nm pixels.
+
+**The registration**, from the many-bead fields Cell06 -- 12 (`register_channels`, 86 pairs per channel, 0.06 --
+0.08 px rms), is the authors' (their FMT alignment, from Cell12) to 0.0005 in scale and 1.1 mrad in rotation:
+
+| channel | ours: scale x, y | rotation (mrad) | authors: zoom x, y | angle (mrad) |
+|---|---|---|---|---|
+| 2 | 1.0098, 1.0099 | 19.9 | 1.0102, 1.0098 | 19.3 |
+| 3 | 1.0101, 1.0110 | 13.6 | 1.0102, 1.0106 | 12.5 |
+| 4 | 0.9999, 1.0013 | −7.1 | 0.9999, 1.0013 | −7.0 |
+
+The bead scans cannot give it: Cell03, 04 and 05 hold one bead each, the same place in all three (within 0.8 px;
+most likely one bead scanned three times, at 0.3, 0.5, 0.5 s), and `register_channels` made an exact affine map of
+the three nearly equal points -- any turn at all a few pixels away.  It now gives a shift where the beads reach
+less than 3 px rms in some direction, and the PSF window's 4Pi beads have a *registration* part: from the scans
+(as before), from a field of beads (Spline 4Pi's `registration_from_beads`, kept beside them), or from a file
+(`fourpi_beads.ScanRegistrationSettings`, `given_maps`).  The pupil model then holds the maps as given
+(`fourpi_beads.learn(maps=)`, `FourPiModel(fit_transform=False)`): one place fixes no turn or scale.
+
+**A phase per scan, and a rate per scan.**  Each bead of `iab_from_beads` and of uiPSF's learning already had its
+own phase (`ScanPhases.bead_phases`, `emitter.phase`), so three scans learnt together need nothing new for the
+cavity's offset between them: their phases are 0.95, −1.49 and 2.73 rad, well spread, and the per-voxel solve is
+determined per channel (condition 3.4).  What is new is the cavity's drift *through* a scan: `scan_phases`'s own
+rate per bead was 0.431, 0.425 and 0.453 rad per 20 nm slice, each to about 0.002, against the median the bead
+average took for all.  So `iab_from_beads(scan_of=)` gives each scan its beads' median rate, and holds each bead's
+phase where its fit fixes it, at the middle of the fit's window (`ScanPhases.centre`): a phase at slice 0 taken at
+another rate was off by the difference times 30 slices, 0.6 rad here.  `fourpi_beads.average_model` passes each
+bead's scan.  On simulated scans drifting by 0, +0.03 and −0.03 rad per slice, one rate averaged the interference
+away towards the scan's ends (modulation 0.66 against the truth's 0.80 at ±500 nm), a rate per scan kept it
+(0.80) (`test_scans_whose_cavity_drifted_each_its_own_way_keep_their_interference_at_a_rate_per_scan`).  On the
+real three, which the model fits back to the scale of noise either way, leaving one scan out did not decide
+between them (the third fitted with a model of two scattered 5 -- 33 nm in z either way): with three beads the
+average's ends are poorly fixed whichever rate.  The pupil model, which has the physics to fill them, is the one
+to use.  uiPSF's learning keeps one phase per bead and the optics' rate; a drift rate per emitter was not needed
+(below), so `uipsf` is unchanged.
+
+**The pupil model** (`tubulin_pupil.py`; NA 1.35, silicone 1.406, index-matched, the PSF window's minimal
+vectorial pupil, maps held, 45 -- 95 s on the Mac's GPU).  The emission had to be found: at 620 nm the model's
+fringe period was 265.8 nm against the beads' 291.5 nm (`period_mismatch` warned) and the coherence fell to
+0.52 -- 0.69 to make up for it; at **680 nm** (AF647's emission) it is 294.0 nm and the likelihood 1.6 M nats
+better.  The beads' size then matters: taken as 40 nm, the coherence is 0.74 -- 0.89; as **100 nm**, 0.82 --
+0.99 and 16 000 nats better (851 590 against 867 614) -- coherences near their bound, so the beads are about
+100 nm, and a smaller size hands their own blur of the fringe to the coherence.  Fitted back to the scans, the
+envelope's z follows the stage at a slope of 0.98 -- 0.99 with 2 -- 3 nm scatter, and the phase at 0.95, 0.95
+and 1.02 of the model's rate: the third scan's drift, now in the data and not in the model.  The channels'
+phase offsets, 0, 1.28, 3.05, −1.72 rad, are the bead average's (0, 1.23, 3.04, −1.73) to 0.05 rad.
+
+**The authors' calibration** is of another kind: an astigmatic Gaussian's widths against z
+(`bead_642_Astfit_20200911.mat`) and a linear phase against z with the s and p offsets
+(`bead_642_dphi_cali_20200911.mat`: 0.0208 rad/nm, a period of 302 nm, from Cell04 alone).  Their period is
+3.5 % longer than the beads' rate here (291.5 nm over all three; Cell04's own 0.425 rad per slice, 296 nm), which
+is the 0.965 between their z and ours below.
+
+**The movie** (`tubulin_fit.py`, `tubulin_compare.py`): Spline 4Pi with the defaults, the registration file,
+the model, *4Pi z* after it, on Cell01's first 6000 frames; the authors' raw fits of the same frames
+(`Cell01_642_tmpresult_20200912.mat`, 320 285) and their final table (`Cell01_642v20_60.mat`, filtered,
+unwrapped and drift-corrected, 90 850, tied to the raw fits by `vutarapr`); pairs within a frame closer than
+0.5 px.
+
+| model | one fit per molecule | ours | expected wrong fringes | envelope scatter / error | theirs paired | their final paired | z vs their final: spread | on another fringe | x, y vs theirs (nm) |
+|---|---|---|---|---|---|---|---|---|---|
+| bead average, rate per scan | no | 404 154 | 11.0 % | 1.93 | 89 % | 99 % | 4.6 nm | 0.2 % | −0.6, −6.0 |
+| pupil, 680 nm, 40 nm bead | no | 404 233 | 8.4 % | 2.14 | 89 % | 99 % | 4.6 nm | 0.1 % | −1.8, +0.5 |
+| **pupil, 680 nm, 100 nm bead** | **yes** | **369 582** | **7.2 %** | 2.03 | 89 % | 99 % | **4.4 nm** | **0.1 %** | −1.9, +0.5 |
+
+- **z agrees with theirs where they kept it.**  On the 90 178 localizations of their final table, our z less
+  theirs scatters 4.4 nm about one offset, and 0.1 % are on another fringe; none of those we call 90 % sure (95 %
+  of them).  The fringe is the same molecule's in both.  Two conventions differ: **their z runs the other way**
+  (their final and astigmatic z fall where ours rise, correlation −0.96; the phases agree), and their 302 nm
+  period makes their z 3.5 -- 7 % longer (slope 0.93 -- 0.97 of ours against minus theirs).  Their z is drift-
+  corrected and ours not, which the 4.4 nm includes.
+- **Their final table is a quarter of their fits** (90 850 of 320 285).  Over all of ours *4Pi z* expects 7.2 %
+  wrong fringes (§10's Nup96: 11 -- 14 %), 16 % below 90 % sure; ghosts are P1's limit, as §25 said.
+- **Lateral**: within 2 nm of theirs, 7 -- 8 nm robust spread between the two fits of a molecule; our x error
+  5.7 nm median against their CRLB of 7.1 nm (a Gaussian on a 4Pi spot).  The bead average sat 6 nm off in y:
+  its boxes are moved onto each bead by an interpolation of a three-bead average, the pupil model's are a
+  physical PSF's.
+- **Photons**: ours 1.60 × theirs per molecule.  Their background is the four channels' sum per pixel, 119.7
+  against our 4 × 34.3 = 137, so the camera's scale is nearly the same; the photon difference is the models' --
+  an astigmatic Gaussian on the summed image takes the spot's core, the 4Pi model all of its light.
+- **One fit per molecule.**  With the bead average and the 40 nm model 9 % of our fits (36 715) were a second
+  fit within a pixel of another in the same frame, 30 353 of them ones the authors have once: two candidates on
+  one spot in the channels' sum, both fits ending on it.  The single-channel engine has dropped such a second fit
+  since the DECODE benchmark (`pipeline.one_per_molecule`); the multi-channel engine did so only for the
+  two-colour fitters' paired detection.  It now does for the sum too (Spline 4Pi version 5).  What is left
+  unpaired (85 780, 23 % of ours) is brighter than the paired (5 650 against 4 180 photons), half within 5 px of
+  another of ours with a worse likelihood (`logl_rel` −1.9 against −0.8): overlapping molecules on the dense
+  filaments, which their pipeline fits once or not, and the last 8 rows of the chip (9 % of them), where theirs
+  stop.  Theirs unpaired, 36 483 (11 %), are a median 2.8 px from one of ours.
+- **Speed**: 10 -- 17 frames/s on the Mac (the three runs shared it with other work, not comparable); the whole
+  360 000-frame movie is 6 -- 10 hours at that rate -- P4's.
+
+**What a user of this data hits in the GUI, and what changed.**
+- *Spline 4Pi* on *auto* stopped: no microscope entry gives this chip's rectangles.  *auto* now takes the model's
+  (`fit_4pi.model_geometry`): a model made in the PSF window keeps its scans' layout, the movie's chip, and is
+  used where it fits the frames, unmoved by a camera ROI.  With the camera typed and the model chosen, Cell01 fits
+  with nothing else set.  The camera still has to be typed (the file names none; the notice opens the editor).
+- *4Pi beads* on a scan folder stopped on `Cell03_642_000_000.tif`, a 168 × 168 crop saved beside the DCIMG
+  series: a file the channels do not fit is now left out, and the progress says which.
+- *4Pi beads* registered the channels from the one-bead scans: now a shift, and the *registration* part takes a
+  field of beads or a file (above).
+- The emission has to be right for a pupil model: `period_mismatch` said so at 620 nm, as it should.
+
+**Not done, for later.**  The authors' drift (`Cell01_DCresult.mat`) against ours (P6); ghosts (out of scope);
+the EMCCD and the second colour (out of scope); a drift rate per emitter in uiPSF's learning (not needed: the
+fitted-back phase rates 0.95 -- 1.02 are each scan's drift, held by the beads' own phases); the bead average's
+ends from three beads.
+
+## 27. In situ: a 4Pi model learned from the movie's own molecules (P2, M6; design 2026-11-24)
+
+§25's P2.  A bead model describes the instrument on the day of the beads, through a bead sample; the movie
+is another day, another sample and another alignment.  In situ learns the model from the movie's own
+molecules, starting from the bead model, as uiPSF v1 did for this Nup96 movie
+(`results/4pi_smlm_nup96/psfmodel_iter1_insitu_zernike_4pi.h5`, 2538 molecules) and as
+`calibrate/insitu_run.py` does for one channel.  Single colour; the Nup96 sample is index-matched
+(silicone, 1.406 both), so D9's layers vanish and today's `FourPiModel` is the model: D9's gap, cover
+and focus come with the first mismatched sample, not here.
+
+**The unit is one molecule in one frame**: four boxes, one per channel, one observation each (K = 1, no
+mirror steps).  `FourPiModel` takes it as it is: ``n_phases = 1``, ``Batch.z_nm = 0``, every molecule its
+own x, y, z, cavity phase φ, photon count (`Bleaching(order=0)`) and background per channel; no bead
+kernel.  Linking a blink's frames into one unit (as single-channel in situ does) is left for later:
+mMaple's blinks are short, and the cavity phase moves between frames.
+
+**The cavity phase needs no model while learning**: each molecule has its own φ, so the drift over the
+movie is absorbed molecule by molecule, and so is the fringe: the interference's z dependence is in the
+PSF, φ is what is left.  That φ should then follow one smooth curve in time -- a check of the learnt
+model, and later a prior that would decide wrong fringes (not in P2).
+
+**Held and free** (D9's table, its in-situ column, for a matched index):
+
+| parameter | in situ | why |
+|---|---|---|
+| both pupils' phase Zernikes | free | the aberrations are the sample's and the day's: depth, DM, realignment |
+| pupils' magnitude (γ, apodisation) | held at the beads' | the objectives' own; molecules too dim to tell |
+| coherence α_c, balance r_c, shares f_c | free | what changes most with the sample (D9) |
+| channel phase offsets δ_c (δ_0 = 0) | free | the wedges and the cavity, retuned per sample |
+| misalignment Δ | Δz free, Δx, Δy held | D9: Δz is what realigning moves; the lateral direction was not stable even from beads |
+| channel maps ``ch<c>.transform`` | free | the movie's registration is up to 1 px off the beads' (§8); the molecules span the field |
+| blur σ | free | takes up what moves during an exposure |
+| n_med, NA, wavelength | held | typed, as for beads |
+
+**The molecules** (`smappy.calibrate.fourpi_insitu`, no torch, no Qt):
+1. Spline 4Pi on the movie with the bead model: a table of x, y (channel 0's chip), z (the envelope's),
+   phase, photons, backgrounds, CRLBs and log-likelihood per molecule, and the layout it used.
+2. Chosen: converged fits, bright (above a photon floor), inside the model's z range less a margin,
+   alone (no other localization within a box in that frame), not an outlier in log-likelihood; then
+   spread over z by quotas in bins, up to a number (a few thousand), and spread over the movie.
+3. Cut: each molecule's position mapped into each channel by the layout (`ChannelLayout.to_channel`),
+   a box centred on the nearest pixel in every channel's image, in photons; each box's centre in its
+   channel is `Batch.roi_xy`, so the model's maps start from the layout's.
+
+**The learning** (`uipsf.workflows.fourpi_insitu`):
+1. The molecule model: the bead model's pupils, optics and per-channel numbers, ``n_phases = 1``.
+2. Each molecule localised on the start, the shared parameters held: x, y, z from the fitter; φ the best
+   of twelve round the circle (`best_phases`); z also from a fringe period above and below, the best kept
+   -- the same molecule has optima a period apart, which only the envelope tells apart.
+3. Outliers out by their deviance per pixel (a neighbour in the box, a bad cut), robust z-score.
+4. Every free parameter together, molecules and shared, with the beads' solver.
+5. Localised again from the three z starts on the new model, outliers out, learnt again (two rounds).
+6. Exported as the beads' are (`workflows.fourpi.calibration`): the same convention, so no sign to undo
+   (v1's in-situ export had the opposite phase sign to its bead export, §8).
+
+**The test of the method** is a simulation with a known truth: molecules drawn with a model whose
+pupils, coherence and maps differ from the start's by what a day can move, the cavity phase drifting;
+learnt from the start, the truth must come back closer than the start was, and the refit's z bias must
+fall.  **The test on Nup96** (the whole movie, 70 files, 140 000 frames): learnt on molecules from the
+odd files, judged on the even ones, against the v2 bead model and v1's bead and in-situ models -- the
+pupils, the fits' log-likelihood on the same molecules, the CRLB at matched photons, z from the phase
+against the envelope's (slope and scatter), the share of uncertain fringes, and the rings' separation.
+
+### What it found (2026-11-24)
+
+**Simulated** (`tests/uipsf_tests/test_fourpi_insitu.py`, and 200 molecules in a script first): molecules drawn with
+a sample's pupils, coherence, channel offsets, Δz, maps and blur, learnt from a bead model a day off in each, a
+tenth of them started a fringe off.  Everything comes back: the pupils within 0.01 rad (from 0.15 off), the
+coherence within 0.02 (from 0.1), the channel offsets within 0.04 rad, Δz 63 nm for 60 (from 20), the maps within
+0.02 px (from 0.5), σ 50 for 50 (from 40); z within 5.6 nm median and every molecule on its fringe.
+
+**Nup96** (`benchmarks/fourpi/insitu/`; the whole movie, 140 000 frames).  The bead model is v2's, learnt by the
+window's defaults from all 102 beads of `4pi_40nm_bead` (9 min on a Mac's GPU; fringe period 264.9 nm).  The movie
+fitted with it (Spline 4Pi, *4Pi z*; 17 min, 1.15 M localizations); 3000 molecules chosen from the odd files
+(photons above the median, 841 median of those chosen), learnt in two rounds (21 min on a Mac's GPU; 16 left out
+as poor fits).  Every model then judged on the **even files** only:
+
+| model | held-out molecules: objective (nats) | deviance / px | logl_rel | CRLB x / y (nm) | CRLB z, envelope / phase (nm) | uncertain fringes | p < 0.9 | z_phase vs z_env: slope, scatter (× CRLB) | ring separation (nm, median, IQR) |
+|---|---|---|---|---|---|---|---|---|---|
+| v2 beads | 781 626 | 1.156 | −0.561 | 9.26 / 8.73 | 26.7 / 5.44 | 10.1 % | 29.8 % | 1.031, 1.37 | 61.9 (51.8 -- 72.7) |
+| **v2 in situ** | **773 213** | **1.144** | **−0.557** | 8.41 / 8.06 | 24.4 / 4.55 | 10.4 % | 30.7 % | 1.046, 1.46 | 62.1 (52.4 -- 72.1) |
+| v1 in situ | -- | -- | −0.559 | 9.54 / 8.78 | 19.7 / 5.17 | 14.7 % | 39.9 % | 1.076, 2.03 | 66.5 (54.2 -- 79.3) |
+| v1 beads | -- | -- | −0.561 | 9.65 / 8.91 | 26.2 / 5.63 | 10.7 % | 31.0 % | 1.015, 1.42 | 96.6 (74.4 -- 115.6) |
+
+The CRLBs are at 700 -- 1400 photons; the held-out objective is 2000 molecules of the even files, each localised
+on every model by uipsf from three z starts; the rings are each pore's z fitted by two Gaussians of one width,
+after one 3D drift (RCC on the beads' fit, sure fringes) taken off every table alike, over 4100 pores found by
+*Segment regions*' ring template.  The uncertain fringes are *4Pi z*'s own estimate, from each model's CRLBs.
+
+**What the in-situ model changed**: the coherence rose from 0.79 -- 0.84 to 0.93 -- 0.98 in every channel (v1 saw the
+same direction: modulation 0.76 from beads, 0.82 in situ), Δz from −155 to −93 nm, Δx, Δy by 6 -- 11 nm against
+a prior of 1 nm (the data pull hard; a run whose prior followed each round's result landed within 3 nm of
+this one), σ 40 → 36 nm, the period 264.9 → 267.4 nm.  The pupils moved by 0.19 (upper) and 0.15 rad rms (lower):
+the upper astigmatism 0.48 → 0.41 rad, its coma Z7 0.02 → −0.09, and the spherical Z11 −0.07 → −0.13 (upper)
+and −0.07 → −0.18 (lower) -- what a sample a few µm deep adds.
+
+**So, plainly: the in-situ model describes the molecules better, but measures the Nup96 no better.**
+- Better: 8 400 nats on 2000 held-out molecules (4 per molecule, the deviance per pixel 1.156 → 1.144), and the
+  spline fit's log-likelihood on every held-out localization.
+- Not better: the rings' separation is the same (62.1 against 61.9 nm, the same spread); the share of uncertain
+  fringes is not lower (10.4 against 10.1 %); the envelope's and the phase's z agree no better in nm (1.46 ×
+  24.4 = 35.6 nm against 1.37 × 26.7 = 36.6 nm).  The smaller CRLBs come from the higher coherence, and the
+  measurements do not show them: the scatter in units of the CRLB rose by as much as the CRLB fell.
+- Both v2 models beat v1's in-situ model clearly (14.7 % uncertain fringes, z scatter 2.0 × its CRLB).
+
+The Nup96 sample is index-matched and imaged near the coverslip, with the beads from the same instrument a short
+time before: the bead model was already right, and what in situ adds is within what these measures can see.
+In situ should matter where the bead model is wrong -- a mismatched buffer (D9), a deep sample, or beads only
+from another day or as few as Gabin's three one-bead stacks (§25, P1; §26).
+
+**In the window** (decided 2026-11-24, the user: in situ an option beside the beads): the in-situ sample has a
+4Pi mode, *pupil model (in situ), 4Pi* (`psf_methods.FourPiInSitu`, `calibrate/fourpi_insitu.run_insitu`), with
+a section of its own, *4Pi in situ*: the bead model file to start from (a pupil model this window saved, which
+now keeps its recipe and learnt values, `fourpi_beads.model_from_calibration`), the movie's Spline 4Pi fit with
+it or the frames to fit here, and the molecules.  A fifth of the molecules is held out and localised on both
+models: the summary says by how many nats per molecule the in-situ model explains them better, and a warning
+says to keep the bead model where it does not -- the evidence a user needs, since the CRLBs a higher coherence
+brings are not it.  The beads stay the default.  What is next, in order: the tubulin movie with P1's three-stack bead model; ring separations measured per time window (the
+62 nm against Nup96's ~50 nm is mostly the measurement's: drift within a window, ghosts, the two-Gaussian fit);
+the cavity phase as a prior over time (above), which would decide fringes rather than only describe them.
+
+## 28. Spline 4Pi's speed on the CPU (P4, 2026-11-24)
+
+Work package P4 of the plan (§25, on branch `claude/4pi-gaps` when this was written; P1's results are §26, P2's in situ §27): the whole plugin profiled
+on two real data sets, and what dominated made faster.  The profile is `benchmarks/fourpi/speed.py`; it also
+compares a run's localizations with a saved run's, which is how every change below was checked.
+
+**The data.**  *tubulin*: Gabin's 4Pi-SMS DCIMG (`Cell01_642_000_000.dcimg`, strips of 2048 × 168, the 4Pi-SMS
+corners), 73 candidates a frame.  There is no model of that microscope yet (P1 makes one), so the Ries-lab bead
+model stands in, without a registration: the work per molecule is a real fit's (a 60-plane grid of 20 × 20,
+13-px ROIs), but the fits are poor and take 24 iterations where Nup96's take 10 -- the fit is slower than it will
+be with the right model.  *nup96*: the Ries-lab Nup96-mMaple `.mat` series with v1's in-situ model and maps,
+7.7 candidates a frame.  1500 frames each, the Mac's ten cores, niced.
+
+**Where the time went (before).**
+
+| | tubulin | Nup96 |
+| --- | --- | --- |
+| reading alone (the channel layer) | 700 frames/s | 780 frames/s |
+| detection (one thread) | 0.6 ms/frame | 1.2 ms/frame |
+| the C++ fit | 1 690 fits/s, 23 frames/s | 2 430 fits/s, 315 frames/s |
+| *channel drift* prefit (10 × 500 frames) | 280 s | 31 s |
+| writing, *4Pi z* | < 0.3 s | < 0.1 s |
+
+Reading runs in its own thread (`pipeline.prefetch`) and was never the limit; writing and *4Pi z* (46 ms for
+100 000 localizations) are nothing.  What was: the C++ fit, then detection, which ran in turn with it on one
+thread while nine cores waited, and the drift prefit, which is a second fit of 5000 frames on every run.
+
+**1. The splines read voxel by voxel, summed four at a time** (`csrc/models.hpp`, `CSpline4Pi`).  Each pixel and
+channel sums 64 products for each of 12 quantities -- the value and three derivatives of I, A and B.  The
+coefficients were read in the calibration's layout, (3, 64, nz, ny, nx), each a stride of nz ny nx floats from the
+last: 192 cache lines per pixel and channel.  They are now a copy kept on the calibration,
+`FourPiCalibration.fit_coeff`, (C, nz, ny, nx, 3, 64): one run of 768 bytes.  That alone gained 15-25 % per core;
+the bigger cost was the arithmetic, every sum one dependent chain of 64 multiply-adds, scalar, waiting on the
+latency of the one before.  The four sums of a spline are now one 4-wide vector (GCC and Clang's vector type;
+the same sums in plain loops for MSVC), each split into two halves: six independent chains.  `value` alone went
+from 450 to 50-100 ns.  The halves change the order of the sums, so the numbers move in the last bits of a float:
+against the old fit on the same ROIs, the 99th percentile of the differences is 0.1 nm in x and y and under 1 nm
+in z; 0.07 % of fits (tubulin's poor ones) end in another optimum, as often better as worse.  On Nup96 none do.
+Per core, measured in CPU time with the old and new build alternating: **2.4× (tubulin), 2.8× (Nup96)**.  On all
+ten cores the old layout lost more -- ten cores' working sets of 8 MB each do not share a cache -- 2.6× and
+up to 5×.  `CSpline` (Spline 3D, 2C) has the same scalar chain and would gain from the same vectors; not done
+here, since it moves every 3D fit's last bits -- done since, 2.0x per core (`docs/performance.md`, "The
+spline's sums").
+
+**2. Each block fitted while the next is found** (`MultiChannelEngine.overlap`).  The fit of a block goes to a
+worker thread, and `flush` hands back the block before; `pipeline.drive` takes the last from `end`.  The same
+table in the same order (`test_fitting_while_the_next_block_is_found_changes_nothing`).  On for a whole file and
+the drift prefit; off for a live fit, which shows each block when it is fitted, and the preview.
+
+**3. The channel drift kept beside the movie** (`multichannel.cached_drift`, `<movie>.channel_drift.json`), keyed by
+the movie's path, size and time, the model's bytes, the layout with its maps, and every setting the prefit reads
+(camera, detection, fit region, fit, the drift's own) -- as the two-colour fitters' channel move is.  The second
+run of a movie fits nothing for it.  The curve is kept, not its fits: a run that reads it says so and draws the
+curve alone.  Measured again, the curve moved by at most 0.0016 px.
+
+**Before and after** (the best of the runs: other sessions' work loaded the Mac to 40-160 at times, so these
+vary by 20-40 % between runs; the per-core ratios above are the robust ones):
+
+| | tubulin before | tubulin after | Nup96 before | Nup96 after |
+| --- | --- | --- | --- | --- |
+| C++ fit, ten cores | 1 690 fits/s | 4 310 fits/s | 2 430 fits/s | 11 960 fits/s |
+| engine (detection + fit) | 23 frames/s | 58 frames/s | 230 frames/s | 720 frames/s |
+| whole plugin, no drift | 19 frames/s | 51 frames/s | 190 frames/s | 565 frames/s |
+| whole plugin, drift measured | 4 frames/s | 11 frames/s | 38 frames/s | 112 frames/s |
+| whole plugin, drift kept | (measured again) | 51 frames/s | (measured again) | 565 frames/s |
+
+("no drift" before is the fit loop of the run with the drift, its prefit taken out; after, a run reading the
+kept drift.)  The drift prefit's share is large here because 1500 frames are a short movie: on the whole Cell01
+(360 000 frames) its 5000 frames are 1.4 %.  At 51 frames/s Cell01 is two hours, with the stand-in model's 24
+iterations; with its own model (Nup96's 10) about one.  Reading from the share (145 frames/s) is no longer slower
+than fitting a dense movie, and on a sparse one it would be: copy the movie locally first.
+
+**What a GPU fitter would gain**, for the later decision.  A fit is about 50 evaluations of 4 × 169 pixels of
+800 multiply-adds -- 30 MFLOP, the same for every molecule, no branches: what a GPU does well, 20-100× the ten
+cores.  But after these changes the Nup96 movie is limited by reading (900 frames/s) and detection (one thread,
+1.2 ms a frame), not the fit: a GPU would gain less than 2× there.  Dense data is where it would pay: tubulin's 73
+molecules a frame keep the CPU at 51-58 frames/s, and a GPU fit would take it to reading's 700-800, 10-15×.
+So the GPU question is one of density: a DECODE-like network for dense 4Pi data (P5) answers the same need.
+
+**Measured again on a quiet Mac (2026-11-25)**, as the reference for the next speed work and the GPU decision.
+M1 Max (8 performance and 2 efficiency cores, 32 GB), main at `b605a3a9`, `benchmarks/fourpi/speed.py --frames
+2000 --kept --repeat 3`, niced, nothing else of ours running: the 1-min load was below 3 before each step (2.5-2.9);
+Word and macOS's `ANECompilerService` (one core) ran throughout, Zoom only before these steps.  Tubulin is now
+fitted with P1's model (§26: `smappy_p1/pupil_680_100_held_4pi.h5`, the channels registered from the bead fields,
+0.5 e-/ADU, 128 nm) instead of the stand-in -- 77 fits a frame after P1's duplicate check; Nup96 as above, 7.8.
+Each number the median of three runs (range):
+
+| | tubulin (P1's model) | Nup96 |
+| --- | --- | --- |
+| reading alone (the channel layer) | 4 735 (903 cold - 4 774) frames/s | 997 (964-1 000) frames/s |
+| detection, in the engine | 1.23 (1.21-1.28) ms/frame | 0.96 (0.96-0.97) ms/frame |
+| C++ fit, one thread | 1 102 (1 099-1 113) fits/s | 1 707 (1 702-1 708) fits/s |
+| C++ fit, ten cores | 6 874 (6 847-6 875) fits/s, 6.2× | 12 396 (12 333-12 533) fits/s, 7.3× |
+| engine (detection + fit, overlapped) | 86 (85-88) frames/s | 815 (808-823) frames/s |
+| whole plugin, drift kept | **84 (83-85) frames/s** | **602 (602-604) frames/s** |
+| whole plugin, drift measured (one run) | 21 frames/s (prefit 71 s) | 142 frames/s (prefit 11 s) |
+
+Tubulin's first read is from the disk (900 frames/s), the next from the page cache; Nup96's `.mat` series decodes
+at 1 000 frames/s however often it is read.  P1's model fits tubulin 1.6× faster on all cores than the stand-in
+did (6 900 against 4 310 fits/s), as §28 expected: its fits converge.  **Where the time goes now**: tubulin is the
+fit's -- 77 fits at 6 874 a second are 11.2 ms a frame against 1.2 ms of detection, so the engine runs at the
+fit's rate (89 frames/s) and the whole plugin at 84; Cell01's 360 000 frames are 72 minutes.  Nup96 is detection's
+and reading's: 0.63 ms of fit a frame beside 0.96 ms of detection (overlapped, 1.23 ms a frame in all), and the
+whole plugin at 602 is bounded by the `.mat` reader's 1 000.  Detection on the tubulin's channel sum is 0.69 ms a
+frame on one thread and 0.47 on all, of which 0.32 ms is turning the four channels into photons and summing them,
+on one thread (`docs/performance.md`, "The fitters' speed on a quiet machine").  So a GPU fit would take tubulin
+from 84 towards detection's ~800 frames/s (about 10×) and gain Nup96 nothing measurable.
+
+**After the photons and the channel sum were threaded (2026-11-25, `d60301c8`)**: the four channels' conversion to
+photons and their sum onto channel 0 are C++ on every core (`csrc/photons.hpp`, `multichannel.detection_image`),
+the same image to the last bit; every other fitter now overlaps its fit with detection as this engine already did
+(`docs/performance.md`, "After").  The channel sum alone (`benchmarks/fitters/speed.py detect`, quiet): 0.46 →
+**0.17 ms a frame** on all cores, 0.70 → 0.48 on one; its photons-and-sum part 0.33 → 0.03 ms.  In the engine
+(`benchmarks/fourpi/speed.py --kept --repeat 3`, before at `3363cece` and after one right after the other): both
+data sets' localizations are **identical** to before (all 129 440 and 13 575, every column, max |d| 0); tubulin's
+whole plugin is 84 (84-84) frames/s before and after, as it must be -- the fit's 11 ms a frame was never waiting
+on detection; Nup96's detection in the engine is 0.96 → **0.41 ms a frame** and the engine alone 813 → **1 118
+frames/s**, past the `.mat` reader's 1 000, which is now all that bounds its whole plugin.  These two Nup96
+numbers were measured with another session's work on the machine (1-min load 15-20, alike before and after), so
+their ratio holds better than their values; the tubulin engine-alone timing after could not be taken quietly
+(the load rose to 150) and is left out.
+
+## 29. In situ on the 2017-11-28 tubulin: no better than the beads, and why (2026-11-25)
+
+§27's in situ run on Gabin's tubulin (Cell01's first 6000 frames), started from P1's bead model (§26: the pupil
+model of the three one-bead scans, 680 nm, 100 nm beads, maps held), and judged as P2 judged it on the Nup96,
+with the authors' fits beside.  The scripts are `benchmarks/fourpi/insitu/tubulin_*.py` (their order in that
+folder's README), their outputs in `smappy_insitu/` beside the data.
+
+**What it tripped on first.**  P1's model was saved the day before pupil models kept their recipe with them, so
+in situ could not start from it (`model_from_calibration` is None) and said only that a bead average will not
+do.  It now says to learn the model again from the same beads (`bead_model_of`); `tubulin_pupil.py 680 100 held`
+gives the same model (objective 851 590, as P1's), recipe and all, in a minute.
+
+**The learning.**  2853 molecules from the odd blocks of 500 frames (photons above the median: 8300 median; z
+−420 to +450 nm), two rounds, 22 min on the Mac's GPU; 1900 from the even blocks held out.  The movie then fitted
+with each model (Spline 4Pi, *4Pi z*, the registration file) and judged on the even blocks; the authors' raw
+fits and final table paired as in §26 (`tubulin_compare.py`).
+
+| model | held out: objective (nats) | deviance / px | uncertain fringes | p < 0.9 | z_phase vs z_env: scatter (× CRLB, nm) | z vs their final: spread, other fringe | envelope z vs their final | x, y vs theirs (nm) | photons ours / theirs | period (nm) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| beads (P1's) | 1 819 070 | 2.83 | 7.2 % | 16.2 % | 2.10, 44.5 | 4.4 nm, 0.1 % | 26.9 nm | −1.9, +0.5 | 1.60 | 294.2 |
+| in situ | **1 634 684** | **2.55** | 13.6 % | 30.0 % | 2.19, 58.2 | 7.7 nm, 1.7 % | 58.8 nm | +14.8, +12.5 | 1.86 | 282.5 |
+| in situ, cavity tied | 1 642 350 | 2.56 | 7.8 % | 16.3 % | 1.71, 43.7 | 6.3 nm, 0.1 % | 30.3 nm | +13.7, +15.2 | 1.89 | 282.8 |
+
+The held-out objective is the 1900 even-block molecules, each localised on each model by uipsf from three z
+starts; the deviance per pixel its mean.  On them the two in-situ models put 15 % (untied) and 5.6 % (tied) on
+another fringe than the beads do, their z otherwise within 89 and 39 nm (robust sd) of the beads'.  The rest are each model's own fit of the movie (the uncertain fringes
+over all of it, the scatter on the even blocks' sure ones), against the authors' as in §26.
+
+**So, plainly: in situ does not help here, and it does not explain the 1.6× photons.**
+- **In situ explains the molecules much better** -- 97 nats per held-out molecule (Nup96: 4) -- **and measures
+  z worse.**  It doubled the uncertain fringes, put 1.7 % of the authors' final localizations on another fringe
+  (beads: 0.1 %), and its envelope z against the authors' phase-precise z spread twice as wide (59 against 27 nm),
+  with a slope of 1.48 where the beads' was 0.86 and a plateau in the middle: the envelope's z axis warped.  The
+  window's check, the held-out likelihood alone, would have recommended it.
+- **Why the z axis can warp.**  Every molecule has its own cavity phase φ, and for the interference a molecule's
+  phase and its z are one number, φ + kz: nothing ties the model's phase against z, or the envelope's scale, to
+  anything.  On simulated molecules (§27's test) the PSF's shape fixed both; on these it did not.  The cavity's
+  phase is the instrument's and common to the molecules of a frame -- here it drifted 0.25 rad over the 60 s and
+  tilts by about 0.05 rad/µm in y (*4Pi z*'s cavity, and the residual of its phases across the field) -- so in situ can tie each molecule's phase to it: a prior
+  of σ 0.2 rad about the cavity's phase, found from the molecules in windows of 1000 frames with a plane over the
+  field (`InSituSettings.cavity_sigma_rad`, `cavity_phases`).  Tied, the envelope stays put (30 nm against the
+  authors', slope 1.10) and the uncertain fringes are the beads' (7.8 against 7.2 %).  The period still moved
+  (294.2 → 282.8 nm, as untied): the molecules' phases scatter 1.5 rad about the cavity's even after learning
+  (the bead model's envelope z error, 2× its CRLB, times k), so the tie holds the envelope, not the period, which
+  the bead scans measure (291.5 nm by the stage) and these molecules cannot.
+- **Tied, in situ is the beads' equal, not better**, though it still explains the held-out molecules by 93 nats each
+  better.  The same fringes and envelope scatter in nm; z against the
+  authors' 6.3 nm against 4.4 (the phase's z less linear in theirs: 5.7 against 3.8 nm about a line); x and y
+  moved 14 nm from theirs (the misalignment Δx, Δy, held by a 1 nm prior, moved 18 -- 24 nm: the data pulled).
+- **What the molecules show that no model fits.**  Their boxes are wider than the bead model's spots (rms width
+  2.3 -- 2.5 against 1.7 -- 1.9 px, at every z), and the deviance is 2 per pixel even at a box's edge, where only
+  background is modelled, rising with the neighbours a molecule has in its box (1.55, 2.23 and 4.17 for 1 -- 2,
+  3 -- 5 and 6 or more localizations within a box in the frame and the two beside it, the
+  molecule's own there counted too): these are dense filaments, and the boxes hold
+  their neighbours' light and their out-of-focus light.  In situ takes it up as PSF: the blur 84 → 106 nm, the
+  coherence 0.82 -- 0.99 → 0.60 -- 0.95 (light that does not interfere with the molecule's), Δ moved.  That
+  describes the boxes better and the molecules worse.  The Nup96, sparse and near the coverslip, had none of it
+  (deviance 1.15).
+- **The photons.**  A Gaussian with a flat background fitted to the model's own spots summed over the channels --
+  what the authors fit, astigmatic, to the sum (`tubulin_gauss.py`, noise-free, at the movie's median photons and
+  background) -- takes 0.76 of the bead model's photons (0.62 at −400 nm, 0.83 at +400 nm; 16-px box) and 0.67 of
+  the in-situ model's, whose spot is wider.  1.60 / 1.31 = 1.22 and 1.86 / 1.50 = 1.24: the rest is the same for
+  both models, so the camera's, and the backgrounds say the same -- ours over theirs 137 / 119.7 = 1.14, 1.18 with
+  the Gaussian's own background bias (+3.5 -- 5 photons a pixel here) taken off theirs.  **So the 1.6× is ~1.3
+  from the Gaussian taking only the spot's core and ~1.2 from the two pipelines' photon scales** (their camera
+  conversion is not in the files; P1 measured 0.40 -- 0.50 e⁻/ADU and took 0.5).  In situ does not explain it: it
+  raises our photons further, to 1.86 -- 1.89.
+
+**What changed.**
+- `fourpi_insitu.bead_model_of` says what to do with a pupil model saved without its recipe.
+- In situ ties the molecules to the cavity's phase, in the window by default (*cavity tie*, 0.2 rad, an advanced
+  setting of the *4Pi in situ* section; 0 learns as §27 did): `uipsf.workflows.fourpi_insitu.cavity_phases`, and
+  `Params.subset` now carries a prior's mean per emitter into a solver's chunk.  §27's Nup96 numbers are untied;
+  that movie was not learnt again tied.
+- The window warns when the in-situ model puts more than 5 % of the held-out molecules on another fringe than the
+  bead model, or moves the period by more than 2 % (`fourpi_insitu.warnings_of`, `FourPiInSituRun.other_fringe`):
+  here 15 % untied and 5.6 % tied, and 4 % for both.  The summary says the first.
+
+**Not done.**  A background that is not flat in a molecule's box, or the neighbours fitted with it, which is what
+this sample needs before in situ can learn from it; molecules chosen sparser (alone over several boxes and
+frames); the period held at the beads' while learning; the tied model on the Nup96.
+
+## 30. DECODE for 4Pi: the design, and the renderer (P5, 2026-11-25)
+
+Work package P5 (§25), step 6 of `docs/decode.md` §10: netfit at C = 4, with the interference phase as one more
+quantity of each molecule.  Three stages, each landed on its own: (1) a torch IAB renderer equal to `CSpline4Pi`,
+with the phase convention settled; (2) the network; (3) judged on simulations against the CRLB and Spline 4Pi, then
+on Nup96 and Gabin's tubulin.  Stage 1 is done (below); Jonas agreed the design on 2026-11-25.
+
+### Stage 1: the renderer (done)
+
+**`netfit/render_4pi.py`, `IABRenderer`.**  Draws ``N (I_c + A_c cos phi + B_c sin phi)`` in every channel in torch,
+on any device, from a `FourPiCalibration` as the fitter reads it (`fit_coeff`, (C, nz, ny, nx, 3, 64)): the
+geometry of `render.SplineRenderer` and of `CSpline4Pi::prepare` -- a square of ``min(nx, ny) - 3`` pixels around the
+nearest pixel, the voxel clamped to the grid and the fraction not, z by `z_nm_to_index`, negative values set to 0
+after I, A and B are summed (as `fourpi.add_frames`).  Each spot is drawn in each channel at that channel's own
+position, ``x``, ``y`` of shape (m, C), so the registration is the caller's.  Checked (`tests/test_netfit_render_4pi.py`):
+
+| check | result |
+| --- | --- |
+| against `fourpi.spots` (numpy), z beyond the grid at both ends, phases beyond pi | < 10^-6 of the peak |
+| noise-free torch spots of 10^5 photons, channels shifted by up to 0.4 px, fitted by Spline 4Pi's C++ | x, y < 0.002 px, z < 0.1 nm, phase < 0.001 rad, N < 0.1 % |
+| frames on the channel images against `fourpi.add_frames` cut by a layout (mirrored and stretched channels) | < 10^-4 of the peak |
+| float32 on MPS against the CPU | < 10^-5 of the peak |
+
+(The C++ fit's own float32 precision is the limit of the second row: the models are one.)  Speed, a 64 × 64
+four-channel frame with 40 spots, 23-px squares, on the Mac while other sessions loaded it: 7 500 spots/s on the CPU,
+9 500 on MPS, against 34 000 and 40 -- 60 000 for one channel's spline (`render.SplineRenderer`).  A 4Pi spot is
+twelve times a one-channel spot's data per pixel (four channels, three splines): the gather of 192 coefficients per
+pixel is the cost, the arithmetic one 64-term product per spot (a spot's fractions are the same for all its
+pixels).  On the CPU 256 spots per gather stay in the caches and run three times as fast as 1024; a GPU takes 1024.
+A training batch of 32 three-frame samples with ~50 molecules each is ~5 000 spots: half a second on the Mac,
+milliseconds on the 4090 or the H100, where the trainings run.
+
+**The phase convention, settled on beads** (`benchmarks/fourpi/phase_convention.py`).  SMAPpy keeps each channel's
+phase offset inside its own A_c and B_c, and the channels share one phase with nothing added (`smappy.fourpi`).
+DECODE_Internal's branch `4pi-simulation` (Hao Sha) reads uiPSF v1's files the same way (A = 2 Re, B = -2 Im) and
+then adds o_c = 0, pi/2, pi, 3 pi/2 per channel, cos(phi + o_c) and sin(phi + o_c) (`psf_kernel.py:1812`, `:2183`).
+Both fitted by the C++ fitter to the 1134 bead ROIs uiPSF v1 learned its model from (18 beads × 3 mirror phases ×
+21 planes), the branch's convention as A and B turned by o_c:
+
+| convention | Σ log L | median log L / ROI | period from the phase | the mirrors' steps (set +2, -2 rad) |
+| --- | --- | --- | --- | --- |
+| SMAPpy's | -2 132 646 | -1 580 | 258.5 nm | +2.06, -2.12 |
+| the branch's | -4 637 977 | -3 713 | 594.8 nm | -0.02, +0.05 |
+
+SMAPpy's fits every one of the ROIs better, and only it gives back the steps and the period; the branch counted the
+channels' offsets twice (`docs/decode.md` §2, "4Pi", item 2).  The renderer, the fitter and the training share
+SMAPpy's.
+
+### Stage 2: the network (built 2026-11-25)
+
+**How Hao's network outputs the phase, and why ours differs.**  The branch's `loss.py` (`_vmmm_core_loss`) has a
+phase head with ``tanh``, read as ``phase = (pi t + pi) mod 2 pi``, and a sigma head read as the concentration
+``kappa = 1 / (sigma + 10^-4)``; the loss is ``3 (GMM(N, x, y, z), bg, 10 VMM(phi))``, the von Mises mixture over the
+pixels with the detection map's weights, separate from the position's mixture.  Three things differ here, each for
+a reason:
+
+1. **One mixture.**  Each component is Normal(N, x, y, z) × von Mises(phi) -- one molecule, one pixel, its phase.
+   In two mixtures a true molecule's phase may be explained by another pixel than its position, and the two
+   likelihoods need weights set by hand (the 10 and the 3).  The joint likelihood needs none: the phase is one more
+   factor of the molecule's density, as z is.
+2. **The mean as a point on the circle.**  The head gives two numbers, (c, s), and the mean is ``atan2(s, c)``
+   (normalised, so only the direction is learnt).  A scalar through ``tanh`` has an edge: phases just below +pi and
+   just above -pi are neighbours on the circle and opposite ends of the output, where ``tanh`` is flattest -- the
+   network has to jump across its whole range between two nearly equal spots, and is least able to there.  (c, s)
+   is continuous all round.
+3. **The concentration as a log.**  ``kappa = exp(k)`` (or softplus), with the von Mises' normaliser
+   ``log I_0(kappa)`` computed stably as ``log i0e(kappa) + kappa`` (torch's ``i0e``).  The reported
+   ``phase_err_rad`` is ``1 / sqrt(kappa)``, the Gaussian width the fitter's CRLB is, to which it tends at the
+   concentrations a molecule has (kappa of a few hundred to thousands).
+
+**What the network outputs is the fitter's table.**  The phase as the fitter reports it -- ``phase_per_nm z +
+phase0``, wrapped -- and z the envelope's (`z_env_nm`), not z from the phase: that needs the cavity's phase0, which
+drifts and is found from many molecules over time (*4Pi z*, `fourpi.cavity_phase`), which no single window can
+know.  So netfit's table has `z_nm` = `z_env_nm`, `phase_rad`, `phase_err_rad`, and *4Pi z* runs on it unchanged.
+One photon count, the total over the channels, as the fitter's shared N (the channels' shares are in their
+splines); a background per channel (Hao's branch had one for all four, though the channels' backgrounds differ).
+
+**Inputs.**  Netfit's two-channel grid (`netfit.channels.TwoChannels`, plex-plan §16) generalised to C channels: the
+network's grid is channel 0's pixels, every other channel moved onto it by a whole-pixel shift, the registration's
+remainder ``d_c(p)`` as two offset maps per channel (six for C = 4), read only where all four channels hold the
+camera's pixels.  The layout and the maps from the 4Pi model or the microscope (`fit_4pi.layout_of`), as Spline 4Pi
+takes them.  Early fusion, which won C = 2's architecture study (plex-plan §16): the four channels and their offset
+maps stacked as one input of the per-frame U-Net; netfit's other parts as they are (ConvGRU, 3 frames; the mixture
+with the reported sigma; `mixture_peak`).
+
+**Training sets** drawn with `IABRenderer`: molecules uniform in the crop at z uniform over the model's range, each
+channel's spot where the registration puts it; the cavity's phase0 per sample uniform on the circle, drifting within
+the window as `fourpi.cavity_drift` draws it (a rate and a random walk per frame, from the prefit); a background
+per channel and frame; the camera on each channel.  On-time 1 -- 3 frames (Jonas's rule).  The models: v2's bead
+model of the Ries-lab Nup96 (`~/.cache/uipsf/p2/bead_v2_4pi.h5`, with its maps) and P1's pupil model of the tubulin
+microscope (`smappy_p1/pupil_680_100_held_4pi.h5`).  The prefit -- backgrounds, photons, the phase's drift rate --
+by Spline 4Pi on the movie, as the two-channel job is prefitted by Spline 3D 2C (`netfit/prefit_two.py`).
+
+**Where, as built.**  `netfit/fourpi.py`: `FourChannels` (the C-channel grid, `TwoChannels`' generalisation, its
+offsets read by `channels.Grid` unchanged), `draw_batch` (frames (b, C, window, s, s), the targets' wrapped phase in
+`Batch.phase`, each target's remainders in `Batch.shift`), `cavity`, `crlb` (the IAB bound, x, y, N, z and the
+phase shared and a background per channel free, by central differences in float64 -- equal to the C++ fitter's
+CRLB to 0.15 %), `unwrap_known` and `phase_scores`.  `settings.ChannelSettings` kind "4pi" (``count``, the cavity's
+``cavity_rate_rad`` and ``cavity_walk_rad``); `network.TwoStageUNet`'s ``phase`` and `Layout.phase` (three
+channels at a slot's end; early fusion now resamples every channel beyond the first by its own offset maps);
+`loss.terms`' von Mises factor; `extract`'s ``phase_rad`` and ``phase_err_rad``; `train.Drawer` and the test
+set's bound and scores.  `tests/test_netfit_fourpi.py`: the grid puts a spot at p + d_c; a batch's targets are what
+Spline 4Pi fits from its frames (isolated molecules: mean error 0.07 of the CRLB, median |error| 0.68, a
+Gaussian's); the bound is the C++ fitter's; the mixture prefers the right phase and, at it, a sharper one; a
+training runs and scores the phase.  Not yet: the prefit, the predictor on a real movie and `fit_decode.py`
+reading a 4Pi model -- stage 3.
+
+### Stage 2: the first trainings (2026-11-25)
+
+**Two networks**, one per microscope, each trained on its own 4Pi model with netfit's default parts and early fusion
+(2.25 M parameters, 3-frame window, on-time 1 -- 3 frames log-uniform, 25 molecules per 40 × 40 px, 6 M samples, bf16;
+settings in `benchmarks/decode/netfit_4pi/`):
+
+| | model | photons (all channels) | background / px / channel | camera | trained on |
+| --- | --- | --- | --- | --- | --- |
+| A, Nup96 | v2 bead model (§27) | 1000 ± 800, from 100 | 1.5 -- 6 | sCMOS, 129 nm | gpuvm, 1.2 h |
+| B, tubulin | P1's pupil model (§26) | 6000 ± 5000, from 300 | 20 -- 60 | sCMOS 0.5 e/ADU, 128 nm | decodebox, 1.0 h |
+
+The ranges are those of the data's Spline 4Pi fits: Nup96's photons 150 -- 2200 (5th -- 99th percentile, median 480),
+backgrounds about 3; tubulin's 1100 -- 28 000 (median 4400), backgrounds about 35.  (The two times are from two machines
+and are not a comparison.)
+
+**Scored** by `benchmarks/decode/netfit_4pi/evaluate.py` on fixed sets drawn as the training draws, 1024 samples
+each, at 5 and 25 molecules per 40 × 40 px and mean on-times of 1 and 3 frames (3-frame window); near focus,
+|z| < 300 nm; the widths are robust widths of the error over the single-frame CRLB of the IAB model, which is Spline
+4Pi's (`results/*_scores.json`):
+
+| net | set | Jaccard | lat. RMSE / width | z RMSE / width | phase RMSE / width | claimed phase width | wrong fringe | z from phase |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| A | d5, on 1 | 0.885 | 25.2 nm / 0.86 | 65.9 nm / 0.93 | 0.275 rad / 0.81 | 1.05 | 6.6 % | 9.2 nm |
+| A | d25, on 1 | 0.852 | 28.2 nm / 0.97 | 75.2 nm / 1.08 | 0.305 rad / 0.90 | 1.07 | 7.8 % | 10.3 nm |
+| A | d5, on 3 | 0.914 | 20.5 nm / 0.77 | 52.5 nm / 0.79 | 0.223 rad / 0.80 | 1.07 | 3.8 % | 7.9 nm |
+| A | d25, on 3 | 0.882 | 23.8 nm / 0.90 | 63.6 nm / 0.98 | 0.255 rad / 0.84 | 1.06 | 5.5 % | 8.4 nm |
+| B | d5, on 1 | 0.813 | 28.9 nm / 0.76 | 59.6 nm / 0.74 | 0.283 rad / 0.72 | 1.03 | 4.6 % | 11.4 nm |
+| B | d25, on 1 | 0.775 | 30.1 nm / 0.92 | 66.7 nm / 0.97 | 0.306 rad / 0.87 | 1.06 | 5.1 % | 10.6 nm |
+| B | d5, on 3 | 0.874 | 26.5 nm / 0.75 | 51.4 nm / 0.74 | 0.265 rad / 0.74 | 1.01 | 3.4 % | 9.5 nm |
+| B | d25, on 3 | 0.826 | 25.4 nm / 0.92 | 51.4 nm / 0.96 | 0.234 rad / 0.85 | 1.04 | 2.7 % | 8.2 nm |
+
+"Wrong fringe" and "z from phase" unwrap the network's phase at its envelope z with the cavity's phase known
+(`fourpi.unwrap_known`): the share more than half a fringe from the truth, and the RMSE of the rest -- what *4Pi z*
+can do at best with these localizations.  Over the whole z range the numbers are within a few hundredths of these
+(the JSON files: widths up to 0.06 higher, wrong fringes up to 1 point lower).
+
+**The phase is learnt as precisely as x, y and z.**  Its error is at its CRLB or below it, at both densities, and
+the network's own sigma for it is right: the error over the claimed sigma has a width of 1.01 -- 1.07.  Widths
+below 1 are not a breach of the bound: the bound is one frame's, and the network reads three (a molecule on in its
+neighbours is pooled, which on-time 3 shows most), and it knows the ranges it was trained on.
+
+**Against Spline 4Pi** (`benchmarks/decode/netfit_4pi/fitter_reference.py`, `results/fitter_reference.txt`): the
+fitter on sets drawn the same way (on the CPU, so other samples), each molecule of the middle frame fitted *at its
+true position* -- perfect detection, which favours it -- in 13-px ROIs in every channel, linked as the plugin links
+them.  Near focus:
+
+| model | set | failed fits | lat. width | z width | phase width | wrong fringe | alone: lat / z / phase width, wrong fringe |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Nup96 | d5, on 1 | 28 % | 1.41 | 1.63 | 1.42 | 15.7 % | 1.04 / 1.36 / 1.00, 6.2 % |
+| Nup96 | d25, on 1 | 34 % | 3.10 | 3.51 | 1.96 | 35.6 % | (1 % alone) |
+| tubulin | d5, on 1 | 15 % | 1.65 | 1.46 | 1.41 | 22.8 % | 1.06 / 1.07 / 1.22, 10.4 % |
+| tubulin | d25, on 1 | 27 % | 7.18 | 5.28 | 2.99 | 45.6 % | (1 % alone) |
+
+("Alone": no other molecule on in the middle frame within 10 px.)  On molecules alone the fitter is at its CRLB, as
+it must be; the rest is neighbours inside its ROIs, which at 5 per 40 × 40 px -- the tubulin movie's density --
+already concern most molecules, and at 25 nearly all.  Its failed fits are Nup96's dimmest molecules (median 140
+photons, which return NaN) and, for tubulin, neighbours.  The network, on the same kind of sets, is at 0.7 -- 1.1 of
+the bound at both densities and puts 3 -- 8 % on a wrong fringe where the fitter puts 16 -- 46 %: what P5 set out to
+show on simulations.  Not shown yet: the network on real movies (a predictor for the 4Pi grid, the prefit), and a
+comparison on the *same* frames with the fitter's own detection -- stage 3.
+
+### Stage 3: on movies, against Spline 4Pi with its own detection (2026-11-25)
+
+**What was added.**  `predict.Predictor` reads a 4Pi model: C channels on its grid, their offset maps, the phase
+out.  `fourpi.localize` runs it over a movie's channels in blocks, each with the window's context, and puts the
+positions where channel 0 saw the molecule on the camera frame, as Spline 4Pi reports them.  `fourpi.prefit` and
+`settings_from_prefit` take a training's photons (uniform over the fits' range, `decode_smlm.prefit.photon_range`),
+each channel's background, z and the cavity's drift from a Spline 4Pi table after *4Pi z* -- the cavity drifts by
+about 3e-5 rad a frame on both data sets, a hundredth of what the trainings drew, so the drift a window sees is
+negligible.  The benchmarks in `benchmarks/decode/netfit_4pi/`: `movie_compare.py` (simulated movies, both
+fitters each with its own detection on the same frames), `real_movie.py` (a model on the real movie, read through
+Spline 4Pi's own source, then *4Pi z*).  SMAPpy's extensions were built on gpuvm (pybind11 in a folder of its
+own), so that both fitters run there: the Mac was short of memory throughout.  Not yet: the DECODE fitter
+(`fit_decode.py`) reading a 4Pi model in the GUI, and a 4Pi job in the *Train DECODE* window.
+
+**The same simulated frames.**  `movie_compare.py`: ten movies of 100 frames each per row, drawn by
+`smappy.fourpi.render_frames` in the model's own layout with its maps (the simulation Spline 4Pi's tests use, not
+the training's), molecules blinking with a mean on-time of 1 or 3 frames, the cavity drifting; Spline 4Pi with the
+plugin's default detection, fit and starts; netfit with the stage-2 networks.  Scored where both read (the grid's
+box less 8 px), near focus: Jaccard / the robust width of the error over the CRLB in x, z and the phase / the
+wrong-fringe share with the cavity known (`results/movie_*.json`):
+
+| model | density / 40² px | on-time | netfit | Spline 4Pi |
+| --- | --- | --- | --- | --- |
+| Nup96 | 5 | 1 | 0.935 / 0.72 0.73 0.75 / 3.9 % | 0.712 / 1.14 1.23 1.08 / 7.0 % |
+| Nup96 | 5 | 3 | 0.946 / 0.67 0.69 0.68 / 3.2 % | 0.712 / 1.19 1.35 1.08 / 6.4 % |
+| Nup96 | 25 | 1 | 0.884 / 0.84 0.89 0.82 / 5.6 % | 0.230 / 1.99 2.81 1.27 / 13.7 % |
+| Nup96 | 25 | 3 | 0.899 / 0.79 0.85 0.76 / 4.0 % | 0.123 / 2.74 4.15 1.43 / 17.2 % |
+| tubulin | 5 | 1 | 0.826 / 0.69 0.69 0.69 / 3.7 % | 0.568 / 1.35 1.39 1.09 / 4.5 % |
+| tubulin | 5 | 3 | 0.879 / 0.65 0.65 0.66 / 2.8 % | 0.624 / 1.48 1.52 1.11 / 4.5 % |
+| tubulin | 25 | 1 | 0.785 / 0.86 0.88 0.81 / 4.3 % | 0.129 / 4.54 4.60 1.61 / 12.3 % |
+| tubulin | 25 | 3 | 0.834 / 0.86 0.88 0.80 / 2.7 % | 0.063 / 7.81 7.46 2.11 / 16.4 % |
+
+Both are precise (0.95 -- 0.99); the difference is recall and, with neighbours in its ROIs, Spline 4Pi's errors.
+At 25 per 40 × 40 px its detection keeps a sixth of the molecules: far beyond the density it is used at (the
+Nup96 movie has about 0.2 per 40 × 40 px, the tubulin movie about 4), so the rows at 5 are the ones that bear on
+the data.  There netfit finds 30 -- 40 % more molecules and puts half as many on a wrong fringe.  Each fitter took
+3 -- 8 s for a row's 1000 frames on gpuvm.
+
+**Real data: the coordinates agree.**  On the first 200 frames, the molecules both find: x, y within 0.1 -- 2.3 nm of
+each other at the median (robust sd 9 -- 14 nm), the envelope's z within 3 nm, the phase within 0.01 rad, the
+photons within 3 %.  netfit finds 85 -- 95 % of Spline 4Pi's molecules and many more of its own: on Nup96 most of
+them dim (median 87 photons, below the 100 the training started at), on tubulin bright ones too.
+
+**Nup96, the whole movie** (138 687 frames, 300 frames/s on the H100), judged by P2's `insitu/evaluate.py` (the even
+files, P2's drift, sure fringes for the rings), netfit's localizations from 150 photons -- Spline 4Pi's 5th
+percentile -- beside Spline 4Pi with the same v2 bead model (`results/nup96_eval.txt`):
+
+| | rows | pores | ring separation (IQR) | uncertain fringes | z_env error claimed (700 -- 1400 ph) | (z - z_env) / z_env_err |
+| --- | --- | --- | --- | --- | --- | --- |
+| Spline 4Pi | 599 449 | 4 182 | 61.9 nm (51.8 -- 72.7) | 10.1 % | 26.7 nm | 1.18 |
+| netfit | 875 741 | 5 636 | 62.5 nm (50.9 -- 76.4) | 9.9 % | 20.5 nm | 1.06 |
+
+A third more pores, the two rings as far apart, as few uncertain fringes; netfit's envelope z is claimed more
+precise and its claim is nearer the truth (the robust width of z_env's error against the phase's z, 1.06 against
+1.18).  Below 150 photons netfit reports 4.1 M more, which a user filters as Spline 4Pi's own detection does.
+
+**Tubulin, the first 6000 frames**, judged by P1's `tubulin_compare.py` against the authors (Zhang et al. 2020):
+
+| | localizations (a frame) | paired with the authors' final, filtered table | z against their final: spread, other fringe | envelope z spread |
+| --- | --- | --- | --- | --- |
+| Spline 4Pi | 369 582 (61.6) | 99 % | 4.4 nm, 0.1 % | 26.9 nm |
+| netfit, from 1000 photons | 655 959 (109.3) | 97 % | 6.4 nm, 0.0 % | 24.4 nm |
+| netfit, all | 1 024 280 (170.7) | 98 % | 6.4 nm, 0.0 % | 24.5 nm |
+
+netfit finds nearly every molecule the authors kept, its phase z agrees with theirs as Spline 4Pi's does (one
+fringe on 0.0 %), its spread against theirs a little larger (6.4 against 4.4 nm; its lateral spread against theirs
+11 -- 12 nm against Spline 4Pi's 7 -- 8).  Its extras: from 1000 photons, 415 000 localizations the authors did not
+report.  Whether they are molecules is judged by the structure, without a truth: a molecule lies on the filaments
+the other blinks trace.  Of netfit's unpaired, 74 % have an authors' localization of another blink (more than 3
+frames away) within 30 nm, against 86 % of Spline 4Pi's unpaired, 98 -- 99 % of either's paired, and 22 % of random
+positions -- so most of netfit's extras lie on the filaments, and up to about a third may not.  Some of those are
+where the authors fit nothing at all (the channels' bottom band, 140 -- 168 px, bright and dense, where Spline 4Pi's
+ROIs do not fit either), which this measure cannot tell from invented molecules.  Undecided; the place to look next
+is the training's flat background against the real movie's out-of-focus light (*uneven backgrounds*, off in these
+trainings).
+
+## 31. 3D drift over the hour-long tubulin movie (P6, 2026-11-25)
+
+§25's P6: the sample's drift in x, y and z over Cell01 (360 000 frames, an hour), measured by *COMET* and *RCC* on
+the phase z after *4Pi z*, against the authors' (`Cell01_DCresult.mat`'s `shifts`, a curve per frame).  The
+script is `benchmarks/fourpi/tubulin_drift.py`, its outputs in `smappy_p6/` beside the data; the simulations are
+`smappy.simulate.simulate_fourpi_drift` and `tests/test_drift_fourpi.py`.
+
+**Which localizations.**  Our own fit covers 45 000 frames (below); the whole hour is the authors' own raw fits, `Cell01_642_tmpresult_20200912.mat`
+(11.8 M), made into a 4Pi table: their x and y, their astigmatic z as the envelope (turned to our direction,
+`-0.8975 zf + 473.7`, fitted to our envelope on the 283 802 pairs of the first 6000 frames, 53 nm scatter), their
+phase (ours less a constant on those pairs, resultant 0.95).  Their CRLB holds x and y but not the phase's error
+or the envelope's, so those are modelled from what they have, fitted to ours on the same pairs (the phase's from
+photons, modulation and background, R² 0.94; the envelope's from photons and the widths' CRLB, R² 0.79).  So the
+localizations are theirs, *4Pi z* and the drift ours: the methods compared on the same data.  *4Pi z* on them:
+4.8 % expected wrong fringes, 86 % at least 90 % sure, the envelope scattering 1.4× its modelled error.
+
+**What changed in the drift plugins, and why** (COMET version 6, RCC 3, Fiducials 5):
+
+1. **Ghosts pull little, but the sure fringes are a free gain.**  A localization on the wrong fringe is a period,
+   294 nm, off in z: beyond COMET's overlap at its 30 nm target width, and a side peak RCC's ±200 nm axial search
+   does not reach.  On simulations with 4 % ghosts the curves from all, from the sure and from the right
+   localizations alone were the same to 0.01 nm; with one in six on the wrong fringe (an envelope four times as
+   wrong as it says), COMET's z came 5 % closer to the truth from the sure fringes (1.01 → 0.96 nm over three
+   seeds), as close as from the right ones; RCC's did not move.  So *sure fringe* (0.9, both plugins): a table
+   with `fringe_probability` is estimated from those at least that sure, and all are corrected.  On Cell01
+   the curves from all and from the sure differ by 0.1 nm rms per axis on our 6000 frames, and over the authors'
+   hour by 0.2 nm (COMET) and 0.3 -- 0.4 nm (RCC) -- each its noise, about.
+2. **z on knots of its own.**  *4Pi z* takes the cavity's phase out in 1000-frame windows; what the cavity does
+   within a window stays in z, the same for every molecule of a frame -- drift, as far as a drift correction can
+   tell.  On our 6000 frames the cavity measured in 100-frame windows (1.5 nm as z) moved 3.8 nm rms away from the
+   1000-frame one; over the authors' hour 5.9 nm.  COMET's spline at 2000 frames cannot follow it, and finer knots
+   for all axes made x and y noisier (on simulations 0.16 → 0.39 nm).  So the spline has a *z knot spacing*, on
+   auto an eighth of the knot spacing for a 4Pi table (250 frames) and the knot spacing otherwise
+   (`drift.z_knot_frames`).  On simulations with Cell01's cavity wander, z against the drift the table shows went
+   from 2.1 to 0.9 nm, x and y unchanged.  On Cell01 the z the fine knots add correlates with the cavity *4Pi z*
+   missed, measured independently in 100-frame windows: 0.84 on our 6000 frames, 0.73 over the authors' hour (a
+   30 % sample); the split-half noise of the fine z is 0.29 nm (0.16 at 2000), against a 12 nm swing.
+3. **The envelope moves with z.**  Every drift correction (`Drift.apply`) now moves `z_env_nm` with `z_nm`: the
+   table says one z twice, and *4Pi z* run again on a corrected table keeps the correction -- its cavity, phase
+   less k z_env, takes the shift up as far as its windows follow it, which a sample's drift they do.  Before, a
+   second *4Pi z* undid the z correction.
+4. COMET's *RCC first* no longer makes RCC's error bar, two RCC runs whose result it threw away.
+
+Order: *4Pi z* first, then the drift.  The drift on the phase z then takes out the sample's drift and what *4Pi z*
+left of the cavity together.
+
+**The whole hour** (the authors' fits; COMET as *RCC first* over 120 windows and then within 50 nm on a random
+30 % of the localizations -- the whole within 300 nm is 19 billion pairs, 457 GB -- 3.5 min each; RCC over 120
+windows, one per 3000-frame cycle as theirs, 3 min):
+
+| ours | x vs theirs (rms) | y | z | peak to peak x, y, z (theirs 44, 77, 104) | correlation x, y, z |
+| --- | --- | --- | --- | --- | --- |
+| COMET, sure fringes, z knots 2000 | 0.5 nm | 0.5 | 34.0 | 45, 79, 80 | 0.999, 1.000, 0.35 |
+| COMET, all, z knots 2000 | 0.6 | 0.6 | 33.9 | 45, 79, 80 | 0.999, 0.999, 0.35 |
+| COMET, sure fringes, z knots 250 (the default) | 0.5 | 0.5 | 34.1 | 45, 79, 87 | 0.999, 1.000, 0.34 |
+| RCC, sure fringes | 0.5 | 0.6 | 34.1 | 46, 79, 79 | 0.999, 0.999, 0.34 |
+| RCC, all | 0.6 | 0.8 | 34.0 | 46, 79, 79 | 0.999, 0.999, 0.35 |
+
+- **Lateral: the same drift**, to half a nanometre over an hour of 44 and 77 nm, by both methods.
+- **z: different curves, the same z.**  The curves differ by 34 nm rms, most around cycle 61, yet the corrected z
+  agree: on the 5.1 M localizations of their final table, our z less our drift minus their final z has a median
+  per cycle that varies by 2.5 nm (sd; 14 nm peak to peak) over the 120 cycles -- 17 nm before our correction.
+  The curves split the same movement differently.  Theirs is the phase's alone: their pipeline has no cavity, so
+  their drift is the sample's and the cavity's together.  Ours is what remains after *4Pi z* has tied each window's
+  z to the envelope.  The event at cycle 61 shows it: near frame 183 000 the envelope and the phase both step by
+  about −45 nm (the sample moved; both curves step), and near frame 209 000 the envelope steps back by +60 nm
+  while the phase does not.  *4Pi z* follows the envelope, so our raw z steps back and our drift with it; theirs,
+  from the phase, never had the second step.  After each pipeline's own correction the z agree throughout.  Which
+  is the sample's "true" z drift depends on the reference -- the objectives' focus (the envelope) or the
+  interference's zero (the phase) -- and does not matter for the picture: a drift correction on the structure
+  takes out whichever is left.
+- **Sure fringes or all, coarse or fine z: the same against theirs** (within 0.1 nm rms), as it must be at
+  their 3000-frame resolution; the fine z's gain is inside a cycle, which their curve cannot show (above).
+
+**Our own fit of 45 000 frames** (Cell01's first 15 files, copied once the share was mounted; a sixteenth filled
+the Mac's disk and was left).  `tubulin_fit.py` with P1's model (pupil, 680 nm, 100 nm beads) and settings: 760 s,
+59 frames/s, 2.08 M localizations, 3.7 GB; *4Pi z*: 5.8 % expected wrong fringes, 86 % at least 90 % sure.  The
+drift on all of them (COMET 15 -- 19 s, RCC 10 -- 16 s):
+
+| ours | x vs theirs (rms) | y | z | peak to peak x, y, z (theirs 13, 36, 17) |
+| --- | --- | --- | --- | --- |
+| COMET, sure fringes, z knots 2000 | 0.6 nm | 0.6 | 4.3 | 16, 36, 6 |
+| COMET, all, z knots 2000 | 0.6 | 0.6 | 4.3 | 15, 36, 6 |
+| COMET, sure fringes, z knots 250 (the default) | 0.6 | 0.6 | 4.8 | 16, 36, 16 |
+| RCC, sure fringes, 15 windows | 0.6 | 0.6 | 4.2 | 16, 37, 6 |
+
+- Lateral again the same as theirs to 0.6 nm.  The z the fine knots add correlates 0.83 with the cavity *4Pi z*
+  missed (3.6 nm rms), as on the first 6000 frames.
+- **The corrected z against their final z**, on the 709 798 of ours paired with their final table (same frame,
+  within 0.5 px): the median difference per cycle has an sd of 1.9 -- 2.0 nm with any of our curves (2.1 before
+  ours).  Per 250 frames it is 4.0 nm with z knots 2000, 3.8 with RCC, 4.7 with 250: the fine z *disagrees* more
+  with theirs inside a cycle, where their z, the phase's, still carries the cavity's wander and their per-cycle
+  curve cannot take it out.
+- **Which is right, measured on the structure itself.**  The drift estimated from one half of the field (x below
+  or above its median), and judged on the other: pairs of its localizations within 15 nm laterally and more than
+  1000 frames apart (1.95 M pairs, fringes 99 % sure), their z difference.  Robust spread, none / knots 2000 /
+  1000 / 500 / 250 / 125: 24.05 / 23.96 / 23.87 / 23.69 / 23.58 / 23.55 nm on one half, 23.32 / 23.24 / 23.11 /
+  22.94 / 22.79 / 22.77 on the other.  Finer z knots make the held-out filaments sharper in z, monotonically, to
+  250; 125 adds nothing.  Taking the variances apart, 250 against 2000 removes about 3 nm rms per localization --
+  the cavity's wander.  So the wander is error in z, the fine knots take it out, and the default of 250 is where
+  the gain stops.
+
+**Not done.**  The ghosts themselves (§25 item 4) stay: the drift no longer cares about them, the picture still
+does.  A blink merged across fringes averages a ghost into its z
+(`group`'s z is a mean); with the sure fringes taken first the estimate does not see it, but a merged picture
+would.
+
+## 32. The output figures (2026-11-25)
+
+Chosen by Jonas on 2026-11-25; drawn by module-level functions (`fourpi.fringe_risk`, `roi_photons`,
+`model_channel_sums`, `model_shares`, `channel_shares`, `molecule_model`) and the plugins' `draw_*`.
+
+- ***4Pi z*'s main figure, four panels**: the stripes with the fringe boundaries dashed (half a period from each
+  stripe, where the choice of fringe flips; no colour coding of points); the wrong-fringe risk along the
+  envelope's z (expected wrong, share below 90 % sure, per z bin); the cavity's phase; and z by fringe on a log
+  scale.  The stripes' grey scale now ends at the bins' 99.5th percentile: on the first 10 000 Nup96 frames a
+  fiducial bead (13 % of the localizations within 50 nm, at z_env ≈ 470 nm) took the scale and left the stripes
+  white.
+- **z by fringe was tried and kept.**  On the 2017 tubulin (6000 frames, in situ model) the filaments' layer
+  shows its ghosts as peaks exactly ±1 and ±2 periods (282 nm) away, each in its fringe's colour, about a tenth
+  of the main peak -- the result line's 13.6 % expected wrong fringes, seen.  On Nup96, where the nucleus fills
+  z, the fringes are bands side by side and show nothing; not misleading, and the page says to read the risk
+  panel there.  A fringe's edges move with the cavity, so one structure can be split between colours.
+- **The channels' split against the phase**, *4Pi z*'s figure *channels* (and so with every Spline 4Pi fit,
+  whose *after the fit* runs *4Pi z*): each channel's share of the photons in bins of the fitted phase, against
+  the model's prediction for the same localizations.  The per-channel photons are **ROI sums less the fitted
+  background**, `roi_photons_ch0..3`, written by the 4Pi engine -- not a refit with photons free per channel,
+  which absorbs the interference into the photons and leaves the phase undetermined (`psf.Global4PiPSF`), and
+  would be a second fit of every molecule.  The model's split is summed over the same box (the table keeps
+  `metadata["fourpi"]["roisize"]`).  It lives in *4Pi z* because the figure is about the phase and *4Pi z*
+  already reads the model; the fit itself only writes the columns.  On Nup96 (in situ v2b) the four sinusoids
+  follow the model to about 0.01 except where the bead's localizations fill one phase bin, where model and data
+  bend together; on the tubulin (in situ) channel 3 sits about 0.02 above the model near ±π and channel 2's
+  minimum is a little late -- the kind of offset the figure is for.  Spline 4Pi's version stays 5: the new columns
+  move no number.
+- **Spline 4Pi's Preview, figure *molecule***: the frame's brightest molecule whose fit is typical (a mean squared
+  Pearson residual within 10 % of the frame's median; the brightest boxes are overlapping pairs), its data,
+  model and residual in noise units in all four channels.  0.4 -- 0.6 s for the whole Preview on both sets.
+  Nup96's residual is noise; the tubulin's shows lobes in channels 1 and 3, the model's shape off there.
+
+## 33. Does 4Pi tolerate higher densities than astigmatism? (2026-11-25)
+
+Jonas's hypothesis: a 4Pi image tolerates denser emitters than a single-objective astigmatic one, because a
+molecule's light is split over the four channels by its phase -- two overlapping molecules at different phases
+are bright in different channels, so in some channel each is much dimmer than its neighbour, and the pair
+separates.  A simulation study, in `benchmarks/decode/density_4pi/`.
+
+### Design
+
+**The same molecules for both.**  One truth per movie -- positions, z, photons, blinking, the cavity's phase --
+drawn as `netfit_4pi/movie_compare.py` draws it (§30, stage 3): molecules switching on at a rate that keeps
+*d* on per 40 × 40 px, an exponential on-time of mean 1 or 3 frames, x, y uniform over the region all four
+channels see, z uniform in ±500 nm, the cavity drifting.  It is drawn twice: as a 4Pi movie
+(`fourpi.render_frames`, the model's own layout and maps) and as a single-channel astigmatic movie of channel 0's
+pixels (`simulate.camera._draw_spline`).  Densities 0.5, 1, 2, 5, 10, 25 and 50 per 40 × 40 px; with 129-nm
+pixels 40 × 40 px is 26.6 µm², so 0.019, 0.038, 0.075, 0.19, 0.38, 0.94 and 1.9 per µm².  Scored where both
+read (the box less 8 px), near the focus (|z| < 300 nm) first, then over the whole ±500 nm.
+
+**Fair photons.**  The default: the same molecule has the same total detected photons in both images (1000 ±
+800, from 100 -- network A's range, Nup96's), and the same background summed over the 4Pi channels as the
+single-channel image has per pixel (3.75 a channel, 15 in the astigmatic image).  The 4Pi image has four times the
+pixels, and each its quarter of the background: per molecule the same light and the same background, only how it
+is spread differs.  The variant: the astigmatic image with half the photons and half the background (one objective
+of the two), the same molecules; there the floor below which a molecule counts neither way is 50 photons, not 100,
+so that the same molecules are judged.
+
+**The PSFs.**  4Pi: the Nup96 v2 bead model (§27).  Astigmatic: the v2 model's *first objective's* pupil alone,
+as it was learnt -- every phase mode, γ, the blur -- drawn by uiPSF at the model's NA (1.35), emission (600 nm),
+immersion (1.406) and pixel, and sampled into a Spline 3D calibration (`make_astig.py`).  Not the 4Pi channels'
+incoherent part, Σ_c I_c: the two objectives' astigmatism is opposite (Noll 6, +46 nm and -32 nm), so their sum is
+nearly round and would be a poor astigmatic microscope.  The first pupil is the same optics and aberrations, minus
+the second objective and the interference.  The bounds at 1000 photons, background as above: lateral 5.7 -- 26 nm
+astigmatic against 5.8 -- 13 nm for 4Pi over ±500 nm (the second objective's opposite astigmatism keeps the 4Pi
+spot compact out of focus); z 20 -- 32 nm astigmatic, the 4Pi envelope's 19 -- 23 nm and its phase's 4.2 -- 5.7 nm.
+
+**Methods, each with its own detection.**  netfit: the 4Pi network A of §30 (25 per 40 × 40 px, on-time 1 -- 3,
+3-frame window, frame stack, early fusion) and two single-channel astigmatic networks trained the same way -- the
+same parts, window, density, on-time and photon range, the background four times A's (6 -- 24) -- one at the
+default photons and one at half (500 ± 400 from 50, background 3 -- 12); `jobs/astig_*.json`, trained on
+decodebox.  Fitters: Spline 4Pi and Spline 3D with the plugins' default detection and fit (*focus* as
+calibrated).
+
+**Metrics against density**: recall, precision and Jaccard; lateral and z RMSE, absolute and as the robust width
+of the error over each mode's own single-frame CRLB; for 4Pi the envelope z and z from the phase with the cavity
+known (`fourpi.unwrap_known`), and the wrong-fringe share.  One axis per metric, both modes on it.
+
+**The mechanism.**  (1) For two molecules of equal brightness at the same place, each channel's share of each
+molecule's light, from the model, against their phase difference Δφ: the largest ratio between the two over the
+channels.  (2) From the density runs, the recall of molecules with a neighbour on in the same frame within
+250 nm laterally, binned by |Δφ| -- for 4Pi it should rise with |Δφ|, for astigmatism (binned by the same Δφ,
+which there means nothing but Δz modulo the fringe period) it should not.
+
+### Results (2026-11-25)
+
+**Yes, but by little: the 4Pi network holds its numbers to about 1.2 times the density the astigmatic one does,
+and the reason is the one Jonas proposed.**  The runs: `sweep.sh` on gpuvm (molecules per row: ~15 000 at the
+sparse end, up to 90 000 at 50 per 40 × 40 px), the astigmatic networks trained on decodebox (`run.sh`, ~40 min
+each), scored by `plot.py` from every molecule (`results/summary.json`, `metrics_vs_density.png`,
+`mechanism.png`; the per-molecule `.npz` files, 170 MB, stay on gpuvm in `~/netfit/smappy_density/bench/
+density_4pi/results`).  Near the focus, |z| < 300 nm, unless the column says otherwise; lateral and z errors over
+each mode's own single-frame CRLB as robust widths:
+
+| per 40² px (per µm²) | | netfit 4Pi | netfit astig. | netfit astig., half | Spline 4Pi | Spline 3D |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0.5 (0.02) | recall / Jaccard (all z) | 0.988 / 0.923 | 0.990 / 0.872 | 0.955 / 0.766 | 0.908 / 0.818 | 0.917 / 0.818 |
+| | lat. RMSE, width | 18.7 nm, 0.71 | 21.0 nm, 0.67 | 26.7 nm, 0.67 | 21.7 nm, 1.04 | 25.5 nm, 1.01 |
+| | z RMSE, width | 52.7 nm, 0.69; phase: 7.6 nm, 3.9 % wrong | 48.2 nm, 0.64 | 57.5 nm, 0.63 | 61.9 nm, 1.05; phase: 9.3 nm, 4.8 % | 58.5 nm, 1.00 |
+| 5 (0.19) | recall / Jaccard | 0.981 / 0.935 | 0.982 / 0.929 | 0.938 / 0.791 | 0.807 / 0.711 | 0.811 / 0.702 |
+| | lat. RMSE, width | 20.0 nm, 0.73 | 24.0 nm, 0.69 | 28.1 nm, 0.70 | 29.7 nm, 1.14 | 36.1 nm, 1.13 |
+| 25 (0.94) | recall / Jaccard | 0.945 / 0.888 | 0.942 / 0.875 | 0.890 / 0.731 | 0.323 / 0.229 | 0.305 / 0.212 |
+| | lat. RMSE, width | 24.5 nm, 0.83 | 29.5 nm, 0.83 | 34.9 nm, 0.81 | 46.0 nm, 2.01 | 57.0 nm, 2.07 |
+| 50 (1.9) | recall / Jaccard | 0.898 / 0.827 | 0.885 / 0.797 | 0.826 / 0.654 | 0.043 / 0.027 | 0.043 / 0.027 |
+| | lat. RMSE, width | 29.5 nm, 0.99 | 35.7 nm, 1.03 | 41.1 nm, 0.99 | 49.5 nm, 3.83 | 61.8 nm, 3.85 |
+| | z RMSE, width | 75.6 nm, 1.09; phase: 10.4 nm, 7.6 % wrong | 75.7 nm, 1.07 | 86.7 nm, 1.02 | 134 nm, 5.07; phase: 9.4 nm, 21.5 % | 144 nm, 5.26 |
+
+(On-time 1 frame, 3-frame window; on-time 3 is the same picture, every network 5 -- 15 % more precise; all in
+`summary.json`.)
+
+**The networks.**  The two full-photon networks lose recall and precision with density almost alike.  From 5 to
+50 per 40² px recall near the focus falls 0.981 → 0.898 (4Pi) and 0.982 → 0.885 (astigmatic), Jaccard over all z
+0.935 → 0.827 and 0.929 → 0.797; the lateral error over the CRLB grows 0.73 → 0.99 and 0.69 → 1.03, z 0.74 →
+1.09 and 0.66 → 1.07.  Read as density at equal quality: a Jaccard of 0.85 at 38 per 40² px for 4Pi and 31 for
+astigmatism, recall near the focus of 0.90 at 49 and 42 -- 1.2 times, at both on-times.  In nm the 4Pi network is
+ahead by its smaller bound, not its handling of neighbours: lateral 18.7 → 29.5 nm (×1.58) against 21.0 → 35.7 nm
+(×1.70).  Over the whole ±500 nm 4Pi's lateral lead is larger (34.5 against 46.5 nm at 50), because its spot stays
+compact out of focus -- the two objectives' astigmatism is opposite -- which is optics, at every density.  The
+envelope's z is no better than astigmatism's (the bounds are alike, 19 -- 23 nm against 20 -- 32 at 1000 photons);
+the phase's z is 6 -- 7 times better at every density, 7.6 → 10.4 nm with 3.9 → 7.6 % on a wrong fringe.  At the
+sparse end both networks are less precise than at 2 -- 5 per 40² px (Jaccard 0.92 and 0.87 at 0.5, recall 0.99):
+they were trained at 25, and invent molecules where there are few.
+
+**Half the photons** (one objective) costs more than any density here: at 0.5 per 40² px the half-photon network
+recalls 0.955 near the focus, what the full-photon networks still recall at 25.  Against that baseline 4Pi's
+advantage is large at every density, but it is the second objective's photons, not the phase.
+
+**The fitters do not see the difference.**  Spline 4Pi and Spline 3D lose molecules identically -- recall 0.81
+and 0.81 at 5 per 40² px, 0.32 and 0.31 at 25, 0.04 at 50 -- because Spline 4Pi's detection finds candidates on
+the channels' sum, which carries no phase; past detection both fits suffer the neighbours in their ROIs alike
+(2× the CRLB at 25, 4× at 50).  Spline 4Pi's phase z keeps 7 -- 9 nm where it fits, but its wrong-fringe share
+rises 4.8 → 21.5 %, the network's 3.9 → 7.6 %.  Only a method that reads the channels apart can use the phase
+for density.
+
+**The mechanism, shown directly** (`mechanism.png`).  *From the model* (`contrast.py`): a molecule's channel
+shares swing between 0.15 and 0.36 with its phase (the modulation over a 4-px disc is 0.45 -- 0.47, less than the
+bead model's coherence of 0.8, because A and B vary across the spot); for two equal molecules at one place the
+channel where one is dimmest against the other has a ratio of 1.38 at Δφ = π/4, 1.8 at π/2 and 2.2 at π (1.6 at
+-300 nm), and 1 in an astigmatic image.  *From the runs*: molecules near the focus with a neighbour on in the same
+frame within 250 nm, densities 5 -- 50 pooled (~20 000 molecules each on-time), recall by |Δφ|:
+
+| \|Δφ\| (rad) | 0 -- 0.5 | 0.5 -- 1.0 | 1.0 -- 1.6 | 1.6 -- 2.1 | 2.1 -- 2.6 | 2.6 -- 3.1 |
+| --- | --- | --- | --- | --- | --- | --- |
+| netfit 4Pi, on 1 | 0.767 | 0.772 | 0.804 | 0.816 | 0.831 | 0.848 |
+| netfit astig., on 1 | 0.783 | 0.779 | 0.794 | 0.797 | 0.800 | 0.791 |
+| netfit 4Pi, on 3 | 0.750 | 0.758 | 0.790 | 0.816 | 0.804 | 0.838 |
+| netfit astig., on 3 | 0.773 | 0.776 | 0.790 | 0.792 | 0.776 | 0.794 |
+| Spline 4Pi / 3D, on 1 | 0.17 / 0.17 | 0.16 / 0.16 | 0.16 / 0.16 | 0.17 / 0.16 | 0.16 / 0.16 | 0.16 / 0.15 |
+
+The 4Pi network separates pairs better the more their phases differ, by 8 -- 9 points from Δφ ≈ 0 to π; the
+astigmatic network, binned by the same Δφ (for it, Δz modulo the fringe period), is flat within 2 points.  At
+Δφ ≈ 0 the 4Pi image is slightly *worse* (0.767 against 0.783): with the phases equal the channels split both
+molecules alike, and what is left is a less astigmatic spot spread over four times the pixels.  So the phase is
+the whole of 4Pi's gain at density, and it is a modest one, because the channel contrast it gives -- at most a
+factor of 2.2 -- is far from the factor that would make a neighbour vanish in a channel.
+
+**What this does not cover.**  One 4Pi model (Nup96's; a model with higher modulation should do better -- the
+contrast grows as (1 + m) / (1 - m)) and one astigmatic counterpart (its first objective's 46 nm of Noll 6;
+stronger astigmatism trades lateral for z precision); networks trained at one density (25 per 40² px); the
+network A of §30 as it was, not retrained beside the astigmatic ones.  Real data adds what neither simulation has
+(uneven background, the cavity's drift on a real model).
+
+## 34. The tubulin model refined in situ, judged by the figures (2026-11-25)
+
+§32's figures showed P1's bead model (§26: three one-bead scans, 680 nm, 100 nm beads, maps held from the bead
+fields) off on Gabin's tubulin: in *4Pi z*'s *channels* figure channel 3 about 0.02 above the model near ±π, in
+Spline 4Pi's Preview residual lobes in channels 1 and 3.  The task: refine the model in situ until they go, with
+the fewest parameters, and judge it by them.  Scripts in `benchmarks/fourpi/insitu/` (`tubulin_misfit.py`,
+`tubulin_channel_drift.py`, `tubulin_refine.py`, `tubulin_share_check.py`, `tubulin_blinks.py`; the README's
+order), outputs in `smappy_refine/` beside the data.  Cell01 now has 45 000 frames; the molecules come from all
+of them, the measures from the first 6000 as in §26 and §29, everything judged on the even blocks of 500 frames
+and learnt from the odd ones.  Learning ran on gpuvm's H100: 1 -- 1.5 minutes a model.
+
+**Most of the *channels* misfit was the figure's own.**  `fourpi.channel_shares` set the data's *median* share in
+a phase bin against the model's *mean* share of the same localizations.  A bin holds molecules at every z, whose
+shares swing far near the focus and little away from it, so they are skewed within a bin, and their mean swings
+less than their median.  Frames drawn with P1's model itself at the tubulin's brightness and background (5500
+photons, 34 a pixel), fitted by the 4Pi engine (`tubulin_share_check.py`), showed the data swinging 1.20 times the
+model's line and channel 3 +0.011 near ±π, channel 1 −0.010 -- with the model the truth; even noise-free shares
+equal to the model's swung 1.20 times.  The line is now the model's median too: the same simulation's residual
+is below 0.001 in every channel, the swing 1.00 (`test_noise_free_data_equal_to_the_model_lie_on_its_line_...`).
+
+**What is left of the misfit with P1's model** (`tubulin_misfit.py`; on the even blocks, the split in 24 phase
+bins; the residual over the ROIs of 300 even frames, the half with the smaller χ² of those above 2000 photons --
+the dense filaments put neighbours in the rest -- binned in 3 z × 4 phase cells, *systematic* the mean residual
+image's n · mean² − 1 per pixel, 0 for noise):
+- *The split*: rms 0.0038, 0.0024, 0.0035, 0.0034 about the model per channel; channel 3 +0.005 near ±π; channels 1
+  and 3 swing 7 % more than the model, in phase with their own swing (coherence too low); the means within 0.003.
+- *The residual*: χ² per pixel 1.32, 1.29, 1.29, 1.24; systematic 16.5, 15.8, 12.8, 9.1 per pixel.  Channel 2
+  shows one dipole, up and down, in every cell of z and phase: a shift.  Channels 1 and 3 show dipoles that turn
+  with the phase, opposite in the two -- what a lateral misalignment of the arms' foci does to the interference
+  term -- and, beneath, a peak at the centre with a dark ring.
+- Spline 4Pi's *channel drift* (x and y free per channel) puts channel 2 at 0.21 px (27 nm) in y and 0.07 px in x
+  from where the registration has it, steadily over the movie, and channels 3 and 4 wandering by 0.16 -- 0.19 px.
+  P1's maps came from the bead fields Cell06 -- 12 (§26), which the movie's alignment no longer is.
+
+**In situ, a few parameters at a time.**  `tubulin_refine.py`: from P1's model (relearnt with its recipe, §29),
+2935 molecules of the odd blocks, 1950 of the even held out, each alone within 1.5 boxes in its frame and the
+frames beside it (`fourpi_insitu.alone`, new: §29's boxes held their neighbours' light), above the median photons
+(5500); two rounds, tied to the cavity (§29, σ 0.2 rad).  The sets, smallest first; *held out* is the gain in
+nats per held-out molecule over the bead model, first on these isolated molecules, then on §29's dense held-out set
+(1900, deviance 2.8 a pixel); *split rms* the four channels'; *systematic* per pixel per channel:
+
+| learnt | held out: isolated / §29's | split rms | ch 3 near ±π | systematic | uncertain fringes | z env vs phase (nm) | z vs their final; other fringe | env. z vs their final | x, y vs theirs (nm) | blink pairs x, y, z (nm) | period (nm) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| beads (P1) | -- | .0038 .0024 .0035 .0034 | +.0053 | 16.5 15.8 12.8 9.1 | 7.17 % | 44.5 | 4.4 nm; 0.1 % | 26.9 | −1.9, +0.5 | 13.5, 15.3, 7.5 | 294.2 |
+| maps | 5.8 / 3.7 | .0039 .0025 .0035 .0037 | +.0054 | 13.9 6.6 9.7 8.6 | 7.24 % | 44.7 | 4.4 nm; 0.1 % | 27.2 | −4.6, −4.7 | 13.5, 15.3, 7.5 | 294.2 |
+| + misalignment Δ | 6.4 / 2.2 | .0038 .0025 .0033 .0036 | +.0050 | 12.4 6.2 8.9 7.7 | 7.19 % | 44.6 | 4.3 nm; 0.1 % | 26.9 | −4.9, −6.1 | 13.4, 15.2, 7.5 | 295.1 |
+| **+ each channel's interference** | **8.5 / −2.0** | **.0022 .0017 .0025 .0021** | **+.0016** | **10.1 5.4 8.5 4.0** | **6.91 %** | **43.8** | **4.4 nm; 0.0 %** | **26.5** | −5.2, −7.9 | 13.4, 15.3, 7.4 | 294.9 |
+| + blur | 4.9 / −20.8 | .0024 .0017 .0025 .0019 | +.0018 | 6.9 4.2 6.5 3.6 | 6.94 % | 44.2 | 4.4 nm; 0.0 % | 26.6 | −5.8, −8.8 | 13.3, 15.2, 7.5 | 296.5 |
+| + pupils (everything) | 5.2 / −21.6 | .0021 .0017 .0026 .0024 | +.0028 | 4.9 3.9 5.3 2.8 | 6.95 % | 44.7 | 4.5 nm; 0.1 % | 26.9 | −6.1, −0.4 | 13.4, 15.2, 7.5 | 296.4 |
+
+*Each channel's interference* is the coherence, the arms' balance, the phase offset and the share; *blink pairs*
+the robust sd of the differences between one blink's fits in consecutive frames (`tubulin_blinks.py`, both sure of
+their fringe), which needs no reference; the measures as `tubulin_evaluate.py` and `tubulin_compare.py` give them.
+
+- **The maps remove channel 2's dipole** (systematic 15.8 → 6.6): its map moved 0.19 px in y and 0.11 px in x,
+  channel 4's 0.16 px in y, the shift the channel drift measured.  But only once Spline 4Pi reads them: with P1's
+  registration file, as P1's script set it, the fitter put the bead fields' maps back and the maps model gave the
+  bead model's numbers to the last digit.  Spline 4Pi now says so (below).
+- **The misalignment and each channel's interference take most of the rest**: Δ (x, y, z) from 28, 70, 106 to
+  5, 48, 133 nm -- a 23 nm lateral misalignment less, which makes the dipoles that turn with the phase -- the
+  coherence 0.985, 0.874, 0.992, 0.824 → 1.00, 0.93, 1.00, 0.89, the balance 0.44, 0.56, 0.36, 0.52 → 0.50, 0.51,
+  0.45, 0.46, the phase offsets by 0.03 rad, the shares by 0.01.  The split's rms falls by 30 -- 40 %,
+  channel 3 near ±π from 0.005 to 0.0016; the held-out molecules are explained 8.5 nats each better, the most of
+  any set.  The tie does not matter here: untied and at σ 0.7 rad, 8.5 and 8.4 nats, the same values.
+- **The blur and the pupils make the Preview cleaner and the model worse.**  The blur from 84 to 74 nm takes the
+  centre peak and its ring out of channels 1 and 3 (systematic 10.1 → 6.9, 8.5 → 6.5), but explains the held-out
+  isolated molecules worse than the channels alone (4.9 against 8.5 nats; untied 4.8: not the tie) and §29's dense
+  ones 21 nats each worse than the beads, and moves the period 0.8 %.  So a narrower core fits the bright typical
+  molecules of the Preview and not the rest: one Gaussian blur cannot do both.
+- **No set changes what is measured.**  The uncertain fringes 7.2 → 6.9 %, the envelope against the phase 44.5 →
+  43.8 nm, z against the authors' final 4.4 nm and 0.0 -- 0.1 % on another fringe for every model, the envelope
+  against it 26.5 -- 27.2 nm, and a blink's two fits differ by 13.4, 15.3 and 7.5 nm in x, y and z under every
+  model (1.7 -- 1.9 times their errors: the dense filaments' neighbours, not the model).  The learnt maps move x, y
+  against the authors' by 5 -- 8 nm and widen y's spread from 8.4 to 9.3 nm; since the blinks' agreement does not
+  change, that is the maps' new origin against the authors' registration (theirs, like P1's, from the bead
+  fields), not lost precision.
+- **What is left is a model-class limit, two of them.**  Channels 1 and 3 still swing 4 % more than the model
+  (the split's first harmonic 0.0026 against a swing of 0.065), with their coherence at its bound of 1: the model
+  cannot make them interfere more.  The light lost to the interference may be the 100 nm bead's blur of the
+  fringe, which P1 deconvolved with an assumed size (§26: coherences 0.82 -- 0.99 at 100 nm, near the bound
+  already), or the arms' pupils overlapping better on the molecules than on the beads -- the pupils, learnt here,
+  did not find it.  And the core: one blur for every z and brightness (above).  Neither moves z.
+
+**Compared with §29.**  §29's in situ learnt everything from molecules alone in their frame only and gained 93
+nats per held-out molecule on §29's dense set by taking the neighbours' light up as blur and low coherence; it
+measured z worse.  Learnt from isolated molecules, the same parameters lose 21.6 nats there and the channels'
+set 2.0: they no longer describe the neighbours.  The dense set's deviance, 2.8 a pixel against 1.5 for the
+isolated, is the neighbours'.
+
+**The model** is kept beside P1's: `smappy_p1/pupil_680_100_held_insitu_channels_4pi.h5` (in situ, the maps, the
+misalignment and each channel's interference).  It improves both figures and worsens no measure, and it is the
+one to use for this movie with Spline 4Pi's *registration* on *the model's*.  In the PSF window: sample *in situ*,
+mode *4Pi*, *bead model* P1's pupil model (saved with its recipe, `smappy_insitu/pupil_680_100_held_4pi.h5`),
+*localizations* a Spline 4Pi fit of the movie with it, and under *more* *alone within* 1.5 boxes, *alone over* 1
+frame, *learn* *maps, misalignment, channels*.  Run through `run_insitu` on the same molecules (a fifth held out at
+random) it took 86 s on the H100, gained 9.4 nats per held-out molecule, raised no warning and learnt the same
+values (Δ 5, 47, 131 nm; coherence 1.00, 0.93, 1.00, 0.89; the blur held at 84 nm).
+
+**What changed.**
+- `fourpi.channel_shares`: the model's line is its median (above); *4Pi z*'s page says why.
+- *Spline 4Pi* says, as a notice, when its model learnt the channels' maps in situ and the *registration* is
+  from a file or beads, which would replace them (`fit_4pi.maps_learnt_in_situ`).
+- *4Pi in situ* (the PSF window): *alone within* (boxes) and *alone over* (frames beside, the molecule's own blink
+  within a pixel not counted; `fourpi_insitu.alone`), defaults as before, 1 box and 0 frames; *learn*:
+  *everything* (§27's set) or *maps, misalignment, channels* (`fourpi_insitu.learnt`, the misalignment
+  loose in x and y too), which is now the default (below).  uiPSF's `InSituSettings.free` learns only the named shared parameters.
+- The tubulin scripts: `TUBULIN_MAPS=model` fits with the model's maps (`tubulin_common.registration_settings`).
+
+**The default** of *learn* is now *maps, misalignment, channels* (decided 2026-11-25): it was better here on
+both held-out sets, and *everything* stays a choice for samples that change the spot (on Nup96 everything was
+learnt and was fine, §27).
+
+**Not done.**  The isolation's default; a blur that depends on z or brightness, or a
+coherence that may exceed what the beads' size allows, for the 4 % of modulation and the core; the remaining
+1.7× scatter of a blink's fits, which is the neighbours'; Nup96 with this set.

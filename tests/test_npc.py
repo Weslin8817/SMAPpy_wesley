@@ -171,7 +171,7 @@ def test_the_corners_with_a_localization_are_counted_at_any_rotation(which):
     values = count_corners(xy[:, 0], xy[:, 1], (510, 190), NPCCornersSettings(),
                            precision=np.full(len(xy), 5.0))
     assert values["n_corners"] == len(list(which))
-    assert values["n_localizations"] == len(xy)
+    assert values["n_locs"] == len(xy)
     if len(list(which)) >= 3:       # one or two corners do not fix a centre
         assert abs(values["x_nm"] - 500) < 8 and abs(values["y_nm"] - 200) < 8
 
@@ -184,7 +184,7 @@ def test_an_imprecise_localization_counts_for_the_pore_but_opens_no_corner():
     precision = np.r_[np.full(len(xy) - 1, 5.0), 25.0]
     values = count_corners(xy[:, 0], xy[:, 1], (0, 0), NPCCornersSettings(), precision)
     assert values["n_corners"] == 2 and values["n_corners_smap"] == 2
-    assert values["n_localizations"] == len(xy)      # 25 nm is better than 30
+    assert values["n_locs"] == len(xy)      # 25 nm is better than 30
 
 
 def test_a_localization_near_the_centre_opens_no_corner():
@@ -297,7 +297,7 @@ def test_segment_evaluate_and_analyse_through_the_session():
     project.evaluate([ChainStep(plugin="Analysis/Measure/NPC Corners")])
     rows = project.results()
     assert len(rows) == len(project.rois)
-    assert {"n_corners", "n_localizations", "n_corners_smap"} <= set(rows[0])
+    assert {"n_corners", "n_locs", "n_corners_smap"} <= set(rows[0])
 
     analyze = plugins.get("Analysis/Regions/Summarize/NPC labelling efficiency")
     result = analyze()(ctx=session.context())
@@ -318,7 +318,7 @@ def test_the_analysis_asks_for_the_corner_counter_when_it_is_missing():
     from smappy.plugins import Context
     with pytest.raises(ValueError, match="NPC Corners"):
         plugins.get("Analysis/Regions/Summarize/NPC labelling efficiency")().run(
-            Context(site_table=[{"roi_id": "a", "n_localizations": 3}]),
+            Context(site_table=[{"roi_id": "a", "n_locs": 3}]),
             LabelingEfficiencySettings())
 
 
@@ -352,7 +352,7 @@ def test_the_npc_chain_gives_what_the_three_steps_give_and_leaves_the_pipeline_a
             "labelling efficiency"} <= set(result.plots)
     assert drawn.id in project.rois and len(project.rois) == len(found) + 1
     assert [i.plugin for i in project.block.steps] == ["Analysis/Measure/Localization Statistics"]
-    assert project.runs[-1]["chain"] == "block each pore"
+    assert project.runs[-1]["chain"] == "NPC Analysis / each pore"
 
     # the analysis run from the GUI afterwards finds the chain's counts
     analysis = plugins.get("Analysis/Regions/Summarize/NPC labelling efficiency")
@@ -365,8 +365,24 @@ def test_the_npc_chain_gives_what_the_three_steps_give_and_leaves_the_pipeline_a
                                  NPCCornersSettings())
     assert abs(by_hand.data["efficiency"] - fitted["efficiency"]) < 1e-6
 
+    # browsing the pores afterwards: the chain's counts are a group of their
+    # own, drawn with the chain's settings, from what each row kept
+    groups = project.groups()
+    assert [(g.name, g.labels) for g in groups] == [("NPC Analysis", ["NPC Corners"])]
+    assert len(groups[0].rois) == len(found) + 1
+    pore = found[0].id
+    browse = project.browse_steps(pore)
+    assert [b.name for b in browse] == ["", "NPC Analysis"]
+    mine = browse[1]
+    assert mine.key("NPC Corners") == "NPC Corners · NPC Analysis"
+    _record, results, updated = project.evaluate_one(
+        pore, steps=mine.steps, reuse=True, force=["NPC Corners"], run="forced")
+    assert updated == [] and results["NPC Corners"].figures()
+    assert project.group_states(pore, groups[0]) == {"NPC Corners": "current"}
+
     rerun = session.run(chain(), chain.Settings())
     assert len(project.rois) == len(found) + 1 and drawn.id in project.rois
+    assert [g.name for g in project.groups()] == ["NPC Analysis"]     # still one
     assert abs(rerun.data["results"]["labelling_efficiency"].data["efficiency"]
                - fitted["efficiency"]) < 1e-6
 

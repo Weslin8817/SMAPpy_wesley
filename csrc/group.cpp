@@ -2,6 +2,8 @@
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 
+#include "parallel_bindings.hpp"
+
 #include <stdexcept>
 
 #include "combine.hpp"
@@ -99,6 +101,7 @@ py::array_t<double> combine(const py::array& values, py::object weights_obj,
 
 PYBIND11_MODULE(_group, m) {
     m.doc() = "Frame-to-frame linking of localizations.";
+    smappy::bind_threads(m);   // what n_threads = 0 means: smappy.resources
     m.def("connect", &connect, py::arg("x"), py::arg("y"), py::arg("frame"),
           py::arg("dx"), py::arg("dt"), py::arg("var") = py::none(),
           py::arg("k2") = 0.0, py::arg("r2min") = 0.0,

@@ -39,7 +39,7 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 
-from . import (NO_FRAME_TIME, Context, FormState, Plot, Plugin, Result, frame_time_notice,
+from . import (layer_param, NO_FRAME_TIME, Context, FormState, Plot, Plugin, Result, frame_time_notice,
                param, register, settings_values)
 
 # traces drawn over each other in a figure; more is a tangle
@@ -101,12 +101,13 @@ class ScatterSettings:
 
 @dataclass
 class StabilitySettings:
+    use_layer: str = layer_param("")
     vibrations: bool = param(True, label="vibrations",
                              help="the jitter of the beads and its spectrum")
     scatter: bool = param(False, label="random scatter",
                           help="the noise that averages away, from point-to-point "
                                "steps, against the precision")
-    id_column: str = param("track_id", label="id column", choices=_id_choices,
+    id_column: str = param("track_id", label="id attribute", choices=_id_choices,
                            help="which localizations are one bead")
     traces: str = param("each", label="traces",
                         choices=(("each", "each bead"),
@@ -138,7 +139,8 @@ class Stability(Plugin):
     per_region = True
     # a bead is localized once per frame: its localizations, whatever the layer shows
     grouping = "ungrouped"
-    version = "2"
+    # 4: random scatter fits the averaging: eta x precision / sqrt(n) and a floor
+    version = "4"
 
     def describe(self, ctx: Optional[Context], settings: StabilitySettings) -> FormState:
         v = settings.vibration
@@ -171,7 +173,7 @@ class Stability(Plugin):
         locs = ctx.locs
         column = settings.id_column
         if column not in locs:
-            raise ValueError(f"no column {column!r}: link the beads first "
+            raise ValueError(f"no attribute {column!r}: link the beads first "
                              "(Analysis/Tracking/Link tracks), or choose one of "
                              + ", ".join(_integer_columns(locs)))
         for c in ("x_nm", "y_nm", "frame"):
@@ -179,7 +181,7 @@ class Stability(Plugin):
                 raise ValueError(f"stability needs {c}: the table has "
                                  + ", ".join(sorted(locs.keys())))
         use = np.asarray(ctx.selection.mask, dtype=bool)
-        ids = np.where(use, np.asarray(locs[column], np.int64), 0)
+        ids = np.where(use, np.asarray(locs[column], np.int64), -1)   # -1: in none
         clock = "time_s" in locs
         axes = ["x", "y"] + (["z"] if settings.use_z and "z_nm" in locs else [])
         xyz = np.column_stack([np.asarray(locs[f"{a}_nm"], float) for a in axes])
@@ -189,7 +191,7 @@ class Stability(Plugin):
                                for a in axes])
         if clock:
             t_s = np.asarray(locs["time_s"], float)
-            dt_s = st.grid_step(t_s[ids > 0])
+            dt_s = st.grid_step(t_s[ids >= 0])
         else:
             ft = settings.frame_time_ms or table_frame_time(locs)
             if not ft:
@@ -201,7 +203,7 @@ class Stability(Plugin):
         if not beads:
             if ctx.per_region:
                 return Result(values={"n_traces": 0}, settings=settings)
-            raise ValueError(f"no beads: no localization has {column} above 0")
+            raise ValueError(f"no beads: no localization has a {column} (-1 is none)")
         traces = st.combine(beads, settings.traces)
         values: Dict[str, Any] = {}
         lines = [f"{len(beads)} bead{'s' if len(beads) != 1 else ''} ({column}), "
@@ -341,10 +343,15 @@ class Stability(Plugin):
             values[f"{p.axis}_scatter_nm"] = p.scatter_nm
             values[f"{p.axis}_scatter_robust_nm"] = p.robust_nm
             values[f"{p.axis}_scatter_ratio"] = float(ratio)
+            eta, floor = st.noise_floor(p)
+            values[f"{p.axis}_scatter_eta"] = eta
+            values[f"{p.axis}_noise_floor_nm"] = floor
             values.setdefault(f"{p.axis}_precision_nm", p.precision_nm)
             text = (f"{p.axis}: random scatter {p.scatter_nm:.3g} nm (robust "
                     f"{p.robust_nm:.3g}), precision {p.precision_nm:.3g} nm, "
-                    f"{ratio:.3g} x")
+                    f"{ratio:.3g} x"
+                    + (f"; averaging: {eta:.3g} x the precision / sqrt(n) and a floor "
+                       f"of {floor:.3g} nm" if np.isfinite(eta) else ""))
             if also:
                 at = p.at(also[0])
                 values[f"{p.axis}_scatter_at_nm"] = at
@@ -521,6 +528,12 @@ def draw_allan(ax, traces, pooled, mark: Optional[int] = None, more: str = "") -
     if np.isfinite(pooled.precision_nm) and ok.any():
         ax.loglog(pooled.tau_s[ok], pooled.precision_nm / np.sqrt(pooled.m[ok]), "--",
                   color="0.4", lw=0.9, label="precision / \u221an")
+        from ..stability import noise_floor
+        eta, floor = noise_floor(pooled)
+        if np.isfinite(eta):
+            model = np.sqrt((eta * pooled.precision_nm) ** 2 / pooled.m[ok] + floor ** 2)
+            ax.loglog(pooled.tau_s[ok], model, "-.", color="tab:red", lw=0.9,
+                      label=f"{eta:.2g} x precision / \u221an, floor {floor:.2g} nm")
     if mark is not None:
         ax.axvline(mark * pooled.step_s, color="0.6", lw=0.8, ls=":")
     ax.set_xlabel("time averaged (s)")

@@ -8,7 +8,7 @@ that reads a column (the layer's filter, colour by a field, the statistics,
 a block repeating over an id) works on them, per layer, with nothing new to
 learn.  The cost is that a histogram of such a column counts localizations,
 not regions (a large cluster weighs more): the distribution over regions is
-*Summarize/Histograms*.
+*Histogram* with *source* on region results.
 
 It is a snapshot, as any column written by a plugin.  A block writes the same
 columns itself at the end of its run (*write values*), so a chain keeps them
@@ -41,6 +41,7 @@ import numpy as np
 from . import Context, FormState, Plugin, Result, param, register
 from ..region_runs import VALUE_RULES
 from .roi import auto_only
+from .roi_results import ROIsFromResultsSettings
 
 # what *results from* is when it is empty: the ROIs, without an evaluation
 NUMBERS = "the ROIs' numbers"
@@ -50,7 +51,7 @@ NUMBERS = "the ROIs' numbers"
 class RegionColumnSettings:
     source: str = param("", label="results from", choices=auto_only,
                         help="what was measured on the ROIs, or per region of "
-                             "an id column; empty: the ROIs, for their numbers")
+                             "an id attribute; empty: the ROIs, for their numbers")
     values: str = param("", label="values",
                         help="comma separated; empty: every number the "
                              "measurement has (no measurement: roi_id and the "
@@ -58,7 +59,7 @@ class RegionColumnSettings:
                              "<line>_angle_deg, <line>_length_nm: its lines; "
                              "<list>_keyword: its keyword's number")
     prefix: str = param("", label="prefix", advanced=True,
-                        help="put before each column's name")
+                        help="put before each attribute's name")
     merge: str = param("last", label="overlaps", choices=VALUE_RULES, advanced=True,
                        help="a localization in two ROIs takes the later ROI's "
                             "value, the first's, or their mean")
@@ -70,13 +71,17 @@ def rows_values(rows: List[Dict[str, Any]], names: List[str]) -> Dict[str, Dict[
     has is an error naming the ones there are."""
     numeric = sorted({k for r in rows for k, v in r.items()
                       if k not in ("roi_id", "file_id") and isinstance(v, (int, float))})
+    from ..region_table import current_name
     wanted = names or numeric
-    missing = [k for k in wanted if k not in numeric]
+    # a value asked for by the name it had before it was renamed is written
+    # under that name, from the value as it is called now
+    source = {k: k if k in numeric else current_name(k) for k in wanted}
+    missing = [k for k in wanted if source[k] not in numeric]
     if missing:
         raise ValueError(f"no region has a number called {', '.join(missing)}; "
                          f"there is {', '.join(numeric) or 'none'}")
-    return {k: {str(r["roi_id"]): r[k] for r in rows
-                if isinstance(r.get(k), (int, float))} for k in wanted}
+    return {k: {str(r["roi_id"]): r[source[k]] for r in rows
+                if isinstance(r.get(source[k]), (int, float))} for k in wanted}
 
 
 KEYWORD = "_keyword"     # a keyword list's column: ``<list>_keyword``
@@ -103,23 +108,30 @@ def own_rows(project) -> List[Dict[str, Any]]:
     out = []
     for roi_id in project.ordered_ids():
         roi = project.rois[roi_id]
-        own = {**line_columns(roi), **keyword_columns(project, roi)} if roi.use else {}
+        own = {**line_columns(roi, project.uses_angles), **keyword_columns(project, roi)} if roi.use else {}
         if own:
             out.append({"roi_id": roi.number, "file_id": roi.file_id, **own})
     return out
 
 
-@register("Analysis/Regions/Regions to column")
 class RegionsToColumn(Plugin):
-    """Writes what was measured per region onto the localizations in it."""
+    """Writes what was measured per region onto the localizations in it.
 
+    *Write results*' destination *the localizations* (`WriteResults`), not a
+    plugin of the tree of its own any more; the class stays for the tests and
+    scripts that call it, and a saved chain naming its old path is read as
+    *Write results* (`plugins.MOVED`)."""
+
+    # the path is the old one, which `MOVED` reads
+    name = "Regions to attribute"
+    path = "Analysis/Regions/Regions to attribute"
     Settings = RegionColumnSettings
     changes_locs = True
     # the values go onto the localizations
     grouping = "ungrouped"
     # 2: roi_id is the ROI's own number, kept when others go; 3: with nothing
     # named, the ROIs' keywords too (`keyword_columns`)
-    version = "3"
+    version = "4"
 
     def describe(self, ctx, settings) -> FormState:
         """*results from*: the evaluations the session has."""
@@ -156,7 +168,7 @@ class RegionsToColumn(Plugin):
                     values = rows_values(region_results.rows(ctx, ev), measured)
             elif not names:
                 # the numbers, and what the user said of the ROIs: which are
-                # used is `roi_id` above 0, the keywords a column a list
+                # used is a `roi_id` (-1: none), the keywords a column a list
                 own = own_rows(ctx.rois)
                 said = sorted({k for r in own for k in r if k.endswith(KEYWORD)})
                 if said:
@@ -188,12 +200,109 @@ class RegionsToColumn(Plugin):
                       values={"regions": len(members), "inside": int(inside.sum())})
 
 
+# ------------------------------------------------------------ write results
+
+DESTINATIONS = (("localizations", "the localizations, as attributes"),
+                ("rois", "the ROIs, as their properties"))
+
+
+@dataclass
+class WriteResultsSettings:
+    to: str = param("localizations", label="write to", choices=DESTINATIONS,
+                    help="onto the localizations of each region, as attributes to "
+                         "filter or colour by; or onto each ROI, as its angle, a "
+                         "range, a line, a keyword or its centre")
+    localizations: RegionColumnSettings = param(default_factory=RegionColumnSettings,
+                                                label="to the localizations")
+    rois: ROIsFromResultsSettings = param(default_factory=ROIsFromResultsSettings,
+                                          label="to the ROIs")
+
+
+def _prefixed(state: FormState, prefix: str) -> FormState:
+    """A part's form state as the whole form's: its names under ``prefix``."""
+    out = FormState(notice=state.notice)
+    for name in ("hints", "active", "choices", "shown", "titles"):
+        setattr(out, name, {f"{prefix}.{k}": v for k, v in getattr(state, name).items()})
+    return out
+
+
+@register("Analysis/Regions/Write results")
+class WriteResults(Plugin):
+    """Writes what was measured per region somewhere it is used: onto the
+    localizations, as attributes, or onto the ROIs, as their properties."""
+
+    Settings = WriteResultsSettings
+    changes_locs = True
+    # the attributes go onto the localizations
+    grouping = "ungrouped"
+    version = "1"
+
+    def changes_locs_for(self, settings) -> bool:
+        return settings.to == "localizations"
+
+    def _part(self, settings):
+        from .roi_results import ROIsFromResults
+        if settings.to == "rois":
+            return ROIsFromResults(), settings.rois
+        return RegionsToColumn(), settings.localizations
+
+    def describe(self, ctx, settings) -> FormState:
+        """Only the chosen destination's part, with what its own form says."""
+        plugin, part = self._part(settings)
+        key = "rois" if settings.to == "rois" else "localizations"
+        state = _prefixed(plugin.describe(ctx, part), key)
+        state.shown.update({"localizations": key == "localizations", "rois": key == "rois"})
+        return state
+
+    def run(self, ctx: Context, settings: WriteResultsSettings) -> Result:
+        if settings.to not in dict(DESTINATIONS):
+            raise ValueError(f"write to {settings.to!r}: one of "
+                             + ", ".join(dict(DESTINATIONS)))
+        plugin, part = self._part(settings)
+        result = plugin.run(ctx, part)
+        result.settings = settings
+        return result
+
+
 # ------------------------------------------------------------ column to ROIs
+
+#: offered without a session; with one, the table's whole-number attributes
+#: (`id_attributes`), so a name is chosen rather than typed
+COMMON_IDS = ("cluster_id", "track_id", "tid")
+#: what an empty *attribute* resolves to, the first the table has: a
+#: two-colour molecule (MINFLUX dual colour's or Classify tracks' pair_id), else a
+#: MINFLUX trace, a linked track, a cluster
+AUTO_COLUMNS = ("pair_id", "tid", "track_id", "cluster_id")
+
+
+def common_ids():
+    return [("", "auto")] + [(c, c) for c in COMMON_IDS]
+
+
+def auto_column(locs, column: str) -> str:
+    """``column``, or on *auto* (empty) the first of `AUTO_COLUMNS` the table
+    has; empty where it has none."""
+    column = (column or "").strip()
+    if column:
+        return column
+    return next((c for c in AUTO_COLUMNS if c in locs), "")
+
+
+def id_attributes(locs) -> List[str]:
+    """The table's whole-number attributes an ROI per id can be made of:
+    the id columns first (`ids.is_id`: cluster_id, track_id, tid, ...), then
+    any other integer column but the ones that only count or index rows."""
+    from ..ids import is_id
+    from ..tracking.columns import integer_columns
+    skip = {"frame", "filenumber", "channel", "group_id", "n_in_group"}
+    names = [n for n in integer_columns(locs) if n not in skip]
+    return sorted(names, key=lambda n: (not is_id(n), n))
+
 
 @dataclass
 class ColumnROIsSettings:
-    column: str = param("cluster_id", label="column",
-                        help="an id column of the table; 0 and below is in no region")
+    column: str = param("cluster_id", label="attribute", choices=common_ids,
+                        help="an id attribute of the table; -1 is in no region")
     min_size: int = param(10, label="at least", unit="locs", min=1,
                           help="the localizations an id needs to become an ROI")
     outline: bool = param(True, label="the cluster's own outline",
@@ -210,7 +319,20 @@ class ColumnROIsSettings:
                                ("outline", "an outline")],
                       help="in the ROI manager: a line through its localizations "
                            "in frame order, or the hull round them; auto: a track "
-                           "for a track column")
+                           "for a track attribute")
+    keep: str = param("", label="keep", kind="text",
+                      help="which ids become ROIs, by their trace's values, e.g. "
+                           "eccentricity >= 3 and displacement_nm >= 300 for "
+                           "motors; empty: all")
+    both_colours: bool = param(False, label="only in both colours",
+                               help="only the ids seen in both colours of a "
+                                    "two-colour table (MINFLUX dual colour's pair_id)")
+    angle: str = param("none", label="angle",
+                       choices=[("none", "none"),
+                                ("axis", "long axis, forward in time"),
+                                ("ends", "first to last localization")],
+                       help="the ROI's angle from its trace: for directed tracks "
+                            "(motors); none for diffusion, where it means nothing")
 
 
 def hull(xy: np.ndarray) -> Optional[List[List[float]]]:
@@ -227,6 +349,102 @@ def hull(xy: np.ndarray) -> Optional[List[List[float]]]:
     return xy[h.vertices].tolist()
 
 
+#: what *keep* of *from an id attribute* can name: each id's localizations
+#: as a trace (`traces.statistics`), in frame order (or ``time_s``)
+TRACE_VALUES = ("n_locs", "displacement_nm", "std_long_nm", "std_short_nm",
+                "eccentricity", "trend_nm", "angle_deg", "ends_angle_deg",
+                "velocity_nm_per_s", "linearity", "n_colours")
+
+
+def trace_values(locs, column: str) -> Dict[int, Dict[str, float]]:
+    """Each id of ``column``'s localizations measured as a trace, in time
+    order: `TRACE_VALUES`.  ``angle_deg`` is the long axis pointing from the
+    trace's first quarter to its last (`traces.axes`), ``ends_angle_deg``
+    the direction from its first localization to its last; both 0-360,
+    anticlockwise from +x.  ``velocity_nm_per_s`` the displacement over the
+    duration (per frame where there is no ``time_s``); ``linearity`` the
+    squared correlation of the position along the long axis with time --
+    near 1 for a motor walking on, near 0 for one stuck or diffusing back and
+    forth along its track, which is as elongated; ``n_colours`` how many
+    colours (`dual_colour.colour_column`) the id holds, 2 for a molecule seen
+    in both.  All ids at once, no loop over them."""
+    from .. import traces as T
+    time = np.asarray(locs["time_s"] if "time_s" in locs else locs["frame"], np.float64)
+    r = T.runs(locs[column], time)
+    if not len(r.ids):
+        return {}
+    x = np.asarray(locs["x_nm"], np.float64)[r.order]
+    y = np.asarray(locs["y_nm"], np.float64)[r.order]
+    t = time[r.order]
+    st = T.statistics(r, x, y, t)
+    first, last = r.start, r.start + r.n - 1
+    ends = np.degrees(np.arctan2(y[last] - y[first], x[last] - x[first])) % 360.0
+    columns = {**{k: np.asarray(st[k], float) for k in TRACE_VALUES if k in st},
+               "ends_angle_deg": ends,
+               "velocity_nm_per_s": np.asarray(st["velocity"], float),
+               "linearity": _linearity(r, x, y, t, np.asarray(st["angle_deg"], float)),
+               "n_colours": _n_colours(locs, r)}
+    return {int(k): {name: float(v[i]) for name, v in columns.items()}
+            for i, k in enumerate(r.ids)}
+
+
+def region_values(ctx: Context | None, column: str) -> dict[int, dict[str, float]]:
+    """Each id of ``column`` with the numbers its region tables hold -- what
+    *Classify tracks* measured per track (``class``, ``together``,
+    ``comoving``), say -- the session's tables, else those the table's
+    metadata keeps.  The first table to name a value wins; values that are
+    not numbers are left out.  Empty without either."""
+    tables = []
+    session = getattr(ctx, "session", None) if ctx is not None else None
+    if session is not None:
+        tables = list((session.id_regions.get(column) or {}).values())
+    if not tables and ctx is not None and ctx.locs is not None:
+        from ..region_table import RegionTable
+        for entry in ((ctx.locs.metadata or {}).get("id_regions") or {}).get(column) or []:
+            table = RegionTable(entry.get("label", ""))
+            table.ids = [str(i) for i in entry.get("ids", [])]
+            table.values = dict(entry.get("values") or {})
+            tables.append(table)
+    out: dict[int, dict[str, float]] = {}
+    for table in tables:
+        for name, column_values in (table.values or {}).items():
+            for i, v in zip(table.ids, column_values):
+                try:
+                    key, number = int(float(i)), float(v)
+                except (TypeError, ValueError):
+                    continue
+                out.setdefault(key, {}).setdefault(name, number)
+    return out
+
+
+def _linearity(r, x, y, t, angle_deg) -> np.ndarray:
+    """Per run, r^2 of its position along its long axis against time, from
+    sums over each run's rows (sorted run by run)."""
+    run = np.repeat(np.arange(len(r.ids)), r.n)
+    a = np.radians(np.nan_to_num(angle_deg))[run]
+    s = x * np.cos(a) + y * np.sin(a)
+    s = s - np.add.reduceat(s, r.start)[run] / r.n[run]
+    tc = t - np.add.reduceat(t, r.start)[run] / r.n[run]
+    sst = np.add.reduceat(s * tc, r.start)
+    sss = np.add.reduceat(s * s, r.start)
+    stt = np.add.reduceat(tc * tc, r.start)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        out = sst ** 2 / (sss * stt)
+    return np.where(r.n > 2, out, np.nan)
+
+
+def _n_colours(locs, r) -> np.ndarray:
+    """Per run, how many colours its localizations have."""
+    from ..dual_colour import colour_column
+    column = colour_column(locs)
+    if column not in locs:
+        return np.ones(len(r.ids))
+    c = np.asarray(locs[column], np.int64)[r.order]
+    run = np.repeat(np.arange(len(r.ids)), r.n)
+    pairs = np.unique(np.column_stack([run, c]), axis=0)
+    return np.bincount(pairs[:, 0], minlength=len(r.ids)).astype(float)
+
+
 def column_regions(locs, column: str, min_size: int = 1, outline: bool = True
                    ) -> List[Dict[str, Any]]:
     """One entry per id of ``column`` with at least ``min_size`` rows:
@@ -241,7 +459,7 @@ def column_regions(locs, column: str, min_size: int = 1, outline: bool = True
     values = np.asarray(locs[column])
     if values.dtype.kind not in "iub" and not (
             values.dtype.kind == "f" and np.all(np.mod(values[np.isfinite(values)], 1) == 0)):
-        raise ValueError(f"{column} is not an id column: its values are not whole numbers")
+        raise ValueError(f"{column} is not an id attribute: its values are not whole numbers")
     x = np.asarray(locs["x_nm"], dtype=float)
     y = np.asarray(locs["y_nm"], dtype=float)
     files = (np.asarray(locs["filenumber"]) if "filenumber" in locs

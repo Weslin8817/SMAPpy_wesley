@@ -10,9 +10,9 @@ results pass a condition, and drops the rest from every layer, view and
 plugin: the nuclear pores with six corners or more, the MINFLUX
 [traces](plugin:Panels/Glossary) whose spread is under 10 nm, the clusters
 of more than 20 localizations.  The results are those the regions were
-measured with -- by the per-region steps, *Id statistics*, a block of a
+measured with -- by the per-region steps, *Region statistics*, a block of a
 chain -- and stay in their [region table](plugin:Panels/Glossary); what
-reaches the localizations is one column, `region_filter` (1 in, 0 out),
+reaches the localizations is one attribute, `region_filter` (1 in, 0 out),
 and a bound on it in every layer.
 
 This is the step for a chain or a batch.  By hand, the Regions tab's
@@ -21,18 +21,18 @@ conditions, with the distribution of each value to set its range on, and
 the Render tab's *regions* button turns the filter off in one layer to
 see what it takes away.
 
-The summaries -- *Histograms*, *Curves*, *Export table* -- then count the
+The summaries -- *Histogram* on region results, *Curves*, *Export table* -- then count the
 regions the filter keeps, as the views show them.
 
 ## How it works
 
 **1. A condition** is one value of one evaluation and a range -- `n_locs`
-of *Id statistics* per `cluster_id`, from 20 up -- or, for a keyword or a
+of *Region statistics* per `cluster_id`, from 20 up -- or, for a keyword or a
 flag, the texts it accepts (an ROI's *use*, `true`).  A missing value (not
 measured, NaN) fails.
 
 **2. A region passes** if it passes every condition on its source -- the
-ROIs, or the regions of one id column.  Of two overlapping pores, one with
+ROIs, or the regions of one id attribute.  Of two overlapping pores, one with
 the corners and the other with the diameter, neither passes.
 
 **3. A localization is kept** if it is in any region that passes (an ROI
@@ -47,13 +47,13 @@ on top.
 ## In detail
 
 The conditions are kept with the table, in its metadata, as the recipes of
-derived columns are; a saved file opens filtered, and an undo brings back
+derived attributes are; a saved file opens filtered, and an undo brings back
 the table's own.  The flag is written again from them whenever the table,
 the ROIs or their results change -- never stored as a snapshot.
 
 After a table change that keeps the regions' ids -- a drift correction --
 the regions' results are out of date; the filter keeps applying them, and
-says so, as long as the id column is the one they were applied to (its
+says so, as long as the id attribute is the one they were applied to (its
 hash is remembered).  A new clustering leaves nothing to apply: that
 source's conditions are suspended, with a warning, until it is measured
 again.  An ROI's values are its newest stored ones, current or not, as
@@ -61,7 +61,7 @@ again.  An ROI's values are its newest stored ones, current or not, as
 
 A region is always measured whatever the filter says: neither
 `region_filter` nor a value written from region results onto the
-localizations (*Regions to column*) narrows a region's measurement, or
+localizations (*Write results* (to the localizations)) narrows a region's measurement, or
 counts among what its results depend on.  Otherwise a filter on a result,
 applied while the result is measured again, would empty the regions that
 failed it, and the next run would drop them for good.
@@ -78,7 +78,7 @@ nothing else.
 
 ### evaluation
 The evaluations offered are those the session has: the ROIs' by name, an
-id column's as "per cluster_id: ...", and *annotations*, an ROI's *use*,
+id attribute's as "per cluster_id: ...", and *annotations*, an ROI's *use*,
 keywords and lines.
 
 ### accept

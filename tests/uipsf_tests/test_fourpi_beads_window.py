@@ -7,7 +7,7 @@ import pytest
 from smappy import fourpi
 from smappy.calibrate.fourpi_beads import FourPiBeadSettings, bead_fits, scan_beads, scan_step_nm
 from smappy.calibrate.pupil import PSFModelSettings
-from smappy.channels import from_corners
+from smappy.channels import FourPiChannelsSettings, from_corners
 from smappy.metadata import CameraMetadata
 
 CAMERA = CameraMetadata(conversion=0.5, offset=100.0, pixelsize_um=0.1)
@@ -32,8 +32,9 @@ def _dcimg_scan(folder, cal, layout, beads_xy, step_nm=20.0, n=31, seed=0):
 
 
 def _settings():
-    return FourPiBeadSettings(layout="typed", x_corners="4, 54, 104, 154", y_corners="2, 2, 2, 2",
-                              width=44, height=44, mirrored="3, 4", roi_size=13)
+    return FourPiBeadSettings(channels=FourPiChannelsSettings(layout="typed", x_corners="4, 54, 104, 154",
+                                                              y_corners="2, 2, 2, 2", width=44, height=44,
+                                                              mirrored="3, 4"), roi_size=13)
 
 
 def test_a_dcimg_bead_scan_gives_its_beads_its_registration_and_its_z_step(tmp_path):
@@ -52,6 +53,84 @@ def test_a_dcimg_bead_scan_gives_its_beads_its_registration_and_its_z_step(tmp_p
     assert np.allclose(found.to_channel(1, [[22.0, 22.0]]), layout.to_channel(1, [[22.0, 22.0]]), atol=0.1)
 
 
+def test_a_one_bead_scan_takes_its_registration_from_a_file_and_cuts_every_channel_there(tmp_path):
+    """One bead, as each of the 2017 tubulin data's scans has: its own scan fixes no turn, so the maps come
+    from a registration measured on a field of beads (*registration*: from a registration file), kept as the
+    layout's, and every channel's box is cut where they put the bead."""
+    from smappy.calibrate.fourpi_beads import ScanRegistrationSettings, fourpi_shown
+    from smappy.channels import save_registration
+    cal = fourpi.model_calibration()
+    turn = np.eye(3)
+    turn[:2, :2] = [[0.998, 0.02], [-0.02, 0.998]]
+    turn[:2, 2] = [0.6, -0.3]
+    geometry = from_corners([4, 54, 104, 154], [2] * 4, 44, 44, flip_x=[0, 0, 1, 1])
+    layout = geometry.with_maps([np.eye(3), turn, np.eye(3), turn])
+    path, _ = _dcimg_scan(tmp_path / "beads", cal, layout, np.array([[30.0, 13.0]]))
+    saved = tmp_path / "registration.json"
+    save_registration(saved, layout, source="a field of beads")
+    settings = _settings()
+    settings.registration = ScanRegistrationSettings(source="file", path=str(saved))
+    assert fourpi_shown(settings)["registration.path"] and not fourpi_shown(settings)["registration.beads"]
+    beads, found, registration = scan_beads([path], settings, CAMERA)
+    assert registration.kind[1:] == ["file"] * 3
+    assert all(np.allclose(a, b) for a, b in zip(found.maps, layout.maps, strict=True))
+    exact = np.array(beads.records[0]["exact_xy"])
+    assert np.allclose(exact[1], layout.to_channel(1, [exact[0]])[0])
+    with pytest.raises(ValueError, match="choose a channel registration"):
+        settings.registration = ScanRegistrationSettings(source="file")
+        scan_beads([path], settings, CAMERA)
+
+
+def test_a_file_the_channels_do_not_fit_beside_a_scan_is_left_out_and_said_so(tmp_path):
+    """A crop of one channel saved beside the DCIMG series in its folder, as the 2017 tubulin data's Cell03
+    has: the scan is read without it, the progress says which file was left out and why, and a folder of
+    nothing else is refused naming it."""
+    import tifffile
+    cal = fourpi.model_calibration()
+    layout = from_corners([4, 54, 104, 154], [2] * 4, 44, 44, flip_x=[0, 0, 1, 1])
+    xy = np.array([[12.0, 12.0], [31.0, 14.0], [14.0, 31.0], [30.0, 30.0]])
+    path, z = _dcimg_scan(tmp_path / "beads", cal, layout, xy)
+    tifffile.imwrite(tmp_path / "beads" / "Cell01_642_000_000.tif", np.zeros((3, 44, 44), np.uint16))
+    said = []
+    beads, _, _ = scan_beads([tmp_path / "beads"], _settings(), CAMERA, progress=said.append)
+    assert beads.data.shape[2] == len(z)
+    assert any(line.startswith("left out Cell01_642_000_000.tif") for line in said)
+    alone = tmp_path / "crop"
+    alone.mkdir()
+    tifffile.imwrite(alone / "crop.tif", np.zeros((3, 44, 44), np.uint16))
+    with pytest.raises(ValueError, match="fit none of the scans -- crop.tif"):
+        scan_beads([alone], _settings(), CAMERA)
+
+
+def test_maps_given_to_the_pupil_learning_are_held_as_given(tmp_path, monkeypatch):
+    """Beads that all sit in one place fix no turn of the channels: with ``maps`` the pupil model takes
+    the registration as given and holds it, and its start does not replace it with the beads' centroids;
+    without, it learns them from there."""
+    from smappy.calibrate.fourpi_beads import learn
+
+    import uipsf.workflows.fourpi as workflow
+    cal = fourpi.model_calibration()
+    layout = from_corners([4, 54, 104, 154], [2] * 4, 44, 44, flip_x=[0, 0, 1, 1])
+    path, _ = _dcimg_scan(tmp_path / "beads", cal, layout, np.array([[22.0, 22.0]]), n=9)
+    beads, _, _ = scan_beads([path], _settings(), CAMERA)
+    turn = np.eye(3)
+    turn[:2, :2] = [[0.998, 0.02], [-0.02, 0.998]]
+    turn[:2, 2] = [0.6, -0.3]
+    seen = {}
+
+    def capture(model, batch, start=None, **kwargs):
+        seen.update(model=model, start=start, specs={s.name: s for s in model.specs(batch, start)})
+
+    monkeypatch.setattr(workflow, "learn_fourpi", capture)
+    learn(beads, NA=1.35, wavelength_nm=660, n_imm=1.406, pixel_size_nm=100, steps_rad=(0.0,),
+          maps=[np.eye(3), turn, turn, turn])
+    spec = seen["specs"]["ch1.transform"]
+    assert spec.fixed and seen["start"]["transforms"] is None
+    assert np.allclose(np.r_[np.asarray(spec.init, float), 1.0].reshape(3, 3), turn, atol=1e-6)
+    learn(beads, NA=1.35, wavelength_nm=660, n_imm=1.406, pixel_size_nm=100, steps_rad=(0.0,))
+    assert not seen["specs"]["ch1.transform"].fixed and seen["start"] is None
+
+
 def test_beads_fitted_back_with_their_own_model_follow_the_stage(tmp_path):
     """The model that drew the beads, fitted back to them: z on the stage, slope one."""
     cal = fourpi.model_calibration()
@@ -64,7 +143,7 @@ def test_beads_fitted_back_with_their_own_model_follow_the_stage(tmp_path):
     assert all(abs(s - 1) < 0.02 for s in fits["phase_slope"].values())
 
 
-def test_4pi_is_a_mode_whose_methods_are_the_pupil_model_and_the_bead_average():
+def test_4pi_is_a_mode_whose_methods_are_the_pupil_model_the_bead_average_and_in_situ():
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication
     from smappy.calibrate.psf_window import PSFCalibrationWindow
@@ -72,28 +151,41 @@ def test_4pi_is_a_mode_whose_methods_are_the_pupil_model_and_the_bead_average():
     window = PSFCalibrationWindow([])
     window.show()
     window.mode_box.setCurrentText("4Pi")
-    assert window.method.key == "fourpi_average"                      # the bead average, in 4Pi
+    assert window.method.key == "fourpi_pupil"                        # the pupil model, the default, in 4Pi
     assert not window.sections["4Pi"].isHidden() and window.sections["beads"].isHidden()
     assert window.use_button.text() == "Use in Spline 4Pi"
+    window.method_box.setCurrentText("bead average")
+    assert window.method.key == "fourpi_average"
     window.method_box.setCurrentText("pupil model (uiPSF)")
     assert window.method.key == "fourpi_pupil"
-    assert not window.fourpi_form.fields["x_corners"].isVisibleTo(window)
-    window.fourpi_form.set(FourPiBeadSettings(layout="typed"))
+    assert not window.fourpi_form.fields["channels"].fields["x_corners"].isVisibleTo(window)
+    window.fourpi_form.set(FourPiBeadSettings(channels=FourPiChannelsSettings(layout="typed")))
     window._show_fourpi()
-    assert window.fourpi_form.fields["x_corners"].isVisibleTo(window)
+    assert window.fourpi_form.fields["channels"].fields["x_corners"].isVisibleTo(window)
     # the magnitude modes are a Zernike magnitude's: hidden for the minimal model, shown for Zernikes (a row
     # under "more", folded, so its row's visibility is asked)
     form = window.fourpi_form
     modes_row = lambda: form.row_layouts["magnitude_modes"].isRowVisible(form.fields["magnitude_modes"])  # noqa: E731
     assert not modes_row()
-    form.set(FourPiBeadSettings(layout="typed", psf=PSFModelSettings(magnitude="symmetric")))
+    form.set(FourPiBeadSettings(channels=FourPiChannelsSettings(layout="typed"),
+                                psf=PSFModelSettings(magnitude="symmetric")))
     window._show_fourpi()
     assert modes_row()
-    # in situ has no 4Pi mode yet: choosing it goes back to one channel
-    window.method_box.setCurrentText("in situ (blinking molecules)")
-    assert window.mode_box.currentText() == "Single channel" and window.sections["4Pi"].isHidden()
-    # and the 4Pi mode, chosen with in situ, takes the pupil model
-    window.mode_box.setCurrentText("4Pi")
+    # in situ has a 4Pi mode of its own (docs/4pi.md §27): its section, not the beads'
+    window.sample_box.setCurrentText("blinking molecules in the sample (in situ)")
+    assert [window.mode_box.itemText(i) for i in range(window.mode_box.count())] == ["Single channel", "4Pi"]
+    window.choose("blinking molecules in the sample (in situ)", "insitu", "4Pi")
+    assert window.method.key == "fourpi_insitu"
+    assert not window.sections["4Pi in situ"].isHidden() and window.sections["4Pi"].isHidden()
+    assert window.sections["in situ"].isHidden() and window.sections["beads"].isHidden()
+    assert window.files_section.button.text() == "movies"
+    assert window.fourpi_insitu_form.fields["fit_frames"].isVisibleTo(window)
+    from smappy.calibrate.fourpi_insitu import FourPiInSituSettings
+    window.fourpi_insitu_form.set(FourPiInSituSettings(localizations="fit.hdf5"))
+    window._show_fourpi_insitu()
+    assert not window.fourpi_insitu_form.fields["fit_frames"].isVisibleTo(window)
+    # and back to beads, the pupil model in the 4Pi mode
+    window.choose("beads in a z stack", "pupil", "4Pi")
     assert window.method.key == "fourpi_pupil"
     assert window.method_box.currentText() == "pupil model (uiPSF)"
     window.close()
@@ -283,7 +375,7 @@ def test_the_4pi_form_learns_the_minimal_model_with_one_gamma_and_shows_what_it_
     assert settings.psf == PSFModelSettings() and settings.psf.magnitude == "minimal"
     assert settings.psf.blur == "round" and settings.psf.pixel_blur and settings.same_magnitude
     shown = fourpi_shown(settings)
-    assert not shown["psf.saf_damping"] and not shown["magnitude_modes"] and not shown["x_corners"]
+    assert not shown["psf.saf_damping"] and not shown["magnitude_modes"] and not shown["channels.x_corners"]
     for magnitude, modes in (("symmetric", True), ("free", True), ("fixed", False)):
         assert fourpi_shown(FourPiBeadSettings(psf=PSFModelSettings(magnitude=magnitude)))["magnitude_modes"] is modes
     assert shown["psf.learn_n_med"] and fourpi_shown(settings, ring=True)["psf.saf_damping"]

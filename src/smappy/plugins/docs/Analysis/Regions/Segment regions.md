@@ -1,6 +1,6 @@
 ---
-version: "2"
-covers: [smappy.plugins.segment.SegmentRegions.run, smappy.plugins.segment.SegmentRegions.react, smappy.plugins.segment.SegmentRegions.replaced, smappy.plugins.segment.SegmentRegions.describe, smappy.plugins.segment.candidates, smappy.plugins.segment.presets, smappy.plugins.segment.made_by, smappy.plugins.segment.draw_as, smappy.plugins.segment.place_positions, smappy.plugins.segment.draw_values, smappy.segmentation.find_circles, smappy.segmentation.ring_kernel, smappy.segmentation.disc_kernel, smappy.segmentation.radii, smappy.segmentation.density_image, smappy.segmentation.filter_radii, smappy.segmentation.peaks, smappy.segmentation.too_close, smappy.segmentation.measure_ring, smappy.segmentation.measure_disc, smappy.segmentation.measure_beads, smappy.segmentation.mark_touching, smappy.segmentation.judge, smappy.segmentation.keep_test, smappy.segmentation.clauses, smappy.segmentation.read_positions, smappy.segmentation.fit_circle, smappy.segmentation.roundness, smappy.fiducials.find_beads, smappy.roi_manager.order.condition, smappy.roi_manager.core.segment_columns, smappy.roi_manager.core.ROIProject.draws_track, smappy.plugins.region_column.column_regions, smappy.plugins.region_column.hull, smappy.roi_manager.core.ROIProject.find]
+version: "5"
+covers: [smappy.plugins.region_column.trace_values, smappy.roi_manager.core.ROIProject.add_site, smappy.plugins.segment.SegmentRegions.run, smappy.plugins.segment.SegmentRegions.react, smappy.plugins.segment.SegmentRegions.replaced, smappy.plugins.segment.SegmentRegions.describe, smappy.plugins.segment.candidates, smappy.plugins.segment.presets, smappy.plugins.segment.made_by, smappy.plugins.segment.draw_as, smappy.plugins.segment.place_positions, smappy.plugins.segment.draw_values, smappy.segmentation.find_circles, smappy.segmentation.ring_kernel, smappy.segmentation.disc_kernel, smappy.segmentation.radii, smappy.segmentation.density_image, smappy.segmentation.filter_radii, smappy.segmentation.peaks, smappy.segmentation.too_close, smappy.segmentation.measure_ring, smappy.segmentation.measure_disc, smappy.segmentation.measure_beads, smappy.segmentation.mark_touching, smappy.segmentation.judge, smappy.segmentation.keep_test, smappy.segmentation.clauses, smappy.segmentation.read_positions, smappy.segmentation.fit_circle, smappy.segmentation.roundness, smappy.fiducials.find_beads, smappy.roi_manager.order.condition, smappy.roi_manager.core.segment_columns, smappy.roi_manager.core.ROIProject.draws_track, smappy.plugins.region_column.column_regions, smappy.plugins.region_column.hull, smappy.roi_manager.core.ROIProject.find, smappy.plugins.segment.learn, smappy.plugins.segment.examples_of, smappy.plugins.segment.similar_shape, smappy.plugins.segment.is_example, smappy.segmentation.measure_rows, smappy.plugins.segment.compared, smappy.plugins.segment.joined_keep, smappy.segmentation.mean_shift, smappy.segmentation.measure_at, smappy.segmentation.similarity_window, smappy.segmentation.window_condition, smappy.segmentation.similar_candidates]
 ---
 
 ## What it does
@@ -18,7 +18,7 @@ manager's three steps:
    [Localization Statistics](plugin:Analysis/Measure/Localization Statistics)
    or [NPC Corners](plugin:Analysis/Measure/NPC Corners).
 3. **Summarise**: summarise the collection of ROIs, for example as
-   [Histograms](plugin:Analysis/Regions/Summarize/Histograms).
+   [Histogram](plugin:Analysis/Measure/Histogram) of the region results.
 
 How the structures are found is the *method*, a model of the structure; the
 form shows only the chosen method's settings:
@@ -28,13 +28,17 @@ form shows only the chosen method's settings:
   structure.
 * **beads** -- bright spots seen in many frames: fiducial beads, for drift
   correction and stability measurements.
-* **from an id column** -- an ROI per region an id column already names,
+* **from an id attribute** -- an ROI per region an id attribute already names,
   such as the clusters [Find clusters](plugin:Analysis/Regions/Find clusters)
   found.
 * **positions from a file** -- an ROI at each position of a table, such as
   one written by [Export table](plugin:Analysis/Regions/Summarize/Export table).
+* **like examples** -- ROIs on every structure like a few you marked by
+  hand: Picasso's *pick similar* (Schnitzbauer et al. 2017,
+  [doi:10.1038/nprot.2017.024](https://doi.org/10.1038/nprot.2017.024)),
+  for a structure no template describes.
 
-The circle template and beads measure every candidate they find -- its
+The circle template, beads and like examples measure every candidate they find -- its
 radius, how round it is, how many localizations it has, and what its model
 adds -- and **keep** decides which candidates become ROIs: one condition on
 those values, written as in [Filter ROIs](plugin:Analysis/Regions/Filter ROIs),
@@ -48,7 +52,13 @@ A **preset** fills the settings for one kind of structure, *keep* included:
 * *CME* -- filled discs of 30 to 150 nm radius, with at least 20
   localizations;
 * *Circles* -- rings of 100 to 500 nm, round, with at least 10
-  localizations on the ring.
+  localizations on the ring;
+* *MINFLUX kinesin* -- *from an id attribute*, every molecule of
+  [MINFLUX dual colour](plugin:Analysis/MINFLUX/MINFLUX dual colour) (`pair_id`;
+  on one colour, every trace, `tid`) with 20 localizations as an ROI, drawn as its track and turned along it;
+  those that walk -- 100 nm, `linearity` of 0.8 or more -- used, the others
+  added unused (*keep rejected*); tick *only in both colours* for the
+  molecules seen in both.
 
 Without a preset, the settings are discs of 30 to 150 nm with at least 10
 localizations: compact structures of any kind, as a first look.
@@ -107,20 +117,20 @@ in nearly every frame, which makes them the reference for
 [drift](plugin:Panels/Glossary) and for the stability of the microscope.
 The beads method finds them as bright, long tracks, with the same linker as
 [Fiducials drift correction](plugin:Analysis/Drift/Fiducials), and puts an
-ROI on each.  [Fiducials](plugin:Analysis/Drift/Fiducials) with *beads from*
+ROI on each.  [Fiducials](plugin:Analysis/Drift/Fiducials) with *markers from*
 set to *ROI manager* then takes each used ROI as a bead, and
 [Stability](plugin:Analysis/Measure/Stability) runs once per ROI -- so the
 beads can be looked at, excluded or annotated before either.
 
-### From an id column
+### From an id attribute
 
-Makes an ROI for every [region](plugin:Panels/Glossary) an id column of the table names -- usually
+Makes an ROI for every [region](plugin:Panels/Glossary) an id attribute of the table names -- usually
 every [cluster](plugin:Panels/Glossary) (localizations lying closer to each
 other than to the rest) a clusterer found (`cluster_id`, from
 [Find clusters](plugin:Analysis/Regions/Find clusters) or any other) -- so the
 clusters can be looked at one by one, reviewed, excluded and annotated.
 
-It works on any column of whole numbers: an id of 0 or below means "in no
+It works on any attribute of whole numbers: an id of -1 means "in no
 region" and gets no ROI, and so does an id with fewer than *at least*
 localizations.  Use it when the clusters need a person's eye or a note; to
 measure every cluster, a block of a [chain](plugin:Panels/Glossary) (plugins
@@ -128,13 +138,30 @@ run one after another as one) repeating over `cluster_id` does it without
 ROIs, and is much faster for thousands of clusters.
 
 It is also how **tracks** are explored.  With *an ROI holds* set to *its id
-alone* and the column `track_id` (from
+alone* and the attribute `track_id` (from
 [Link tracks](plugin:Analysis/Tracking/Link tracks)), each
 [track](plugin:Panels/Glossary) becomes an ROI that holds that track's
 localizations and nothing else -- not the other tracks that cross its path,
 which any shape drawn round it would take in.  The ROI manager draws it as
 its line, selects it by a click on the line, and lists it beside the other
-ROIs, with *use*, keywords, and a frame range and z range of its own.
+ROIs, with *use*, keywords, and ranges of its own (frames, z, or any attribute).
+
+For **motors** -- kinesin on a microtubule, a MINFLUX `tid` that walks --
+the tracks that move one way can be picked out from those that diffuse,
+and each turned so that it runs along $x$, left to right in time.  *keep*
+of this method measures every id as a trace (its length, how elongated it
+is, which way it went) and makes ROIs only of those it keeps:
+`eccentricity >= 4 and displacement_nm >= 300` keeps long straight runs.
+`linearity` -- the squared correlation of the position along the track
+with time -- tells a motor that walks on (near 1) from one stuck or
+diffusing to and fro along its microtubule (near 0), which is as
+elongated; `velocity_nm_per_s` is the displacement over the duration, and
+`n_colours` the colours an id holds, 2 for a molecule seen in both.
+*angle* gives each ROI the direction its trace moved, as its own frame, so
+every step measured in it, such as
+[Find steps](plugin:Analysis/Tracking/Find steps), gets positions along
+the track (`x_site_nm`).  Both are off by default: for diffusing
+molecules, or clusters, a direction means nothing.
 
 ### Positions from a file
 
@@ -143,6 +170,33 @@ Puts an ROI at each position of a table: a csv or tsv with `x_nm` and
 ROI manager's size and shape.  Use it to bring back the sites of an earlier
 analysis -- *Export table* with *ROI position* ticked writes such a table --
 or sites chosen in another program.
+
+### Like examples
+
+Segmentation by example, for a structure that none of the models above
+describes: put ROIs on five or ten good ones in the ROI manager -- clicked
+at its ROI size, or drawn as free shapes -- and the method puts an ROI on
+every other structure of the file that looks like them.  The examples are
+the used ROIs, by default; *examples* can make them all ROIs, or those
+with a keyword, for a project that holds other ROIs too.  "Looks like" is a
+few numbers measured on what each ROI holds: by default how many
+localizations it has (`n_locs`) and how spread out they are (`rmsd_nm`).  A candidate is kept when its numbers lie
+within the examples' mean plus or minus *spread* standard deviations.
+
+There is nothing to tune but the examples.  Choose them as varied as the
+structures you want -- a faint one and a bright one -- since the window
+can only be as wide as they are.  It works best for compact structures of
+one kind, well apart; structures that touch, or whose number of
+localizations varies a lot over the field, are found less reliably.  The
+window it learned is shown in the text and joined to *keep*, so it can be
+read, and narrowed with conditions of your own.
+
+**Which layers it reads.**  With more than one localization
+[layer](plugin:Panels/Glossary) visible, *layer* chooses: all visible layers
+together, the default, or one of them -- what it acts on is what those
+layers show.  With one layer visible the choice is not shown, and a hidden
+layer is never read.  Before version 5 it read layer 1 alone, whichever
+layers were shown.
 
 ## How it works
 
@@ -325,10 +379,13 @@ fraction of the frames it was seen in (`frames_fraction`), its median
 `photons`, and the spread of its positions (`spread_nm`), which includes the
 drift.  *keep* then decides, as for the circle template.
 
-### From an id column
+### From an id attribute
 
 **The regions.**  The localizations are sorted by their id; each id above
-0 with enough localizations is one region.  Membership is the column alone:
+0 with enough localizations is one region.  *attribute* on *auto* takes the
+first the table has of `pair_id` (a two-colour molecule, of MINFLUX dual
+colour or Classify tracks), `tid`
+(a MINFLUX trace), `track_id` and `cluster_id`.  Membership is the attribute alone:
 the layers' filters do not decide which localizations a cluster has.
 
 **The outline.**  With *the cluster's own outline* ticked (the default), the
@@ -339,7 +396,7 @@ Unticked, only the cluster's centre is placed, and the ROI is the circle or
 square of the Regions tab, at its size: the right choice when the clusters
 are alike (pores, say) and every ROI should be measured in the same window.
 Such ROIs follow the Regions tab's shape and size when they are changed
-later, and *Clear shape* in the ROI manager turns a hull ROI into one.  A
+later, and *Clear shape* (the ROI manager's *Polygon* menu) turns a hull ROI into one.  A
 cluster whose localizations all lie on one line has no hull; it gets the
 centre and the Regions tab's shape even with the outline ticked, and the
 text says how many did.
@@ -348,15 +405,68 @@ text says how many did.
 no shape: it holds the localizations with its id, wherever they are, and
 the outline settings do not apply.  The ROI manager draws it from its
 localizations -- with *draw it as* a track, a line through them in frame
-order; as an outline, the hull round them.  On *auto* a column whose name
+order; as an outline, the hull round them.  On *auto* an attribute whose name
 contains `track` (or MINFLUX's `tid`) is drawn as tracks and any other as
 outlines.  Drawing a polygon on such an ROI in the ROI manager makes it the
 part of its id inside the polygon; *Clear shape* makes it the whole id
 again.
 
+**Each id as a trace.**  When *keep* or *angle* is set, every id's
+localizations are measured in time order (`time_s`, else the frame) by the
+same functions as [Trace statistics](plugin:Analysis/Tracking/Trace statistics):
+`n_locs`; `displacement_nm`, first to last; the spread along the long and
+the short axis of their positions (`std_long_nm`, `std_short_nm`), their
+ratio `eccentricity`, and `trend_nm`, the short axis' spread beyond the
+scatter between neighbours; and two directions, `angle_deg`, the long axis
+pointing from the trace's first quarter to its last, and `ends_angle_deg`,
+from its first localization to its last.  *keep* is tested on these, and
+an id that fails it gets no ROI -- or, with *keep rejected*, one that is
+not used; the text counts them, by the clause they failed.  With *only in
+both colours* an id must also hold localizations of both colours
+(`n_colours`, below).  Three more values are there for motors:
+`velocity_nm_per_s`, the displacement over the duration; `linearity`, the
+squared correlation of the position along the long axis with time; and
+`n_colours`.
+
+**What was measured per id.**  *keep* can also name the values a region
+table of the id attribute holds -- what a plugin measured per id before,
+kept in the Regions tab's results.  After
+[Classify tracks](plugin:Analysis/Tracking/Classify tracks), `walker == 1`
+keeps the tracks it called walkers, and `comoving`, `together` or
+`longest_walk_nm` are there too.  The form's note lists every name *keep*
+can read.  A name a condition cannot hold (`class`, a word of Python's) is
+left out.  Before such a table exists -- in a chain whose earlier step
+makes it, as *Kinesin tracking*'s Classify tracks does -- the note says in
+grey which name it waits for; only a name the id's region tables exist and
+lack is flagged as a mistake.  The run refuses a name still missing then.
+
+**Two colours.**  In a table of two colours (`channel`, else `thi`) every
+ROI is annotated in the keyword list *colours*: *dual* where its id holds
+localizations of both colours, *single* where it holds one.  A track of
+one colour whose pairing was measured -- a region table with `together`
+or `comoving`, as Classify tracks leaves it -- is instead *dual* when it
+moves with its partner in the other colour, *apart* when it is only near
+it, and *single* when it has none.  The list is
+made where it is missing, with a third word, *apart*: a molecule in both
+colours that does not move as one, which
+[Find steps](plugin:Analysis/Tracking/Find steps) proposes.  The ROI manager filters and sorts by it, as by
+any keyword.  The values are kept with each ROI and are columns of the results
+table, as the other methods' are.
+
+**The angle.**  *long axis, forward in time* gives each ROI `angle_deg`:
+the axis is fitted to all the localizations, so the jitter of single
+steps hardly moves it, and the first and last quarter only decide which
+way it points.  A motor that sits still for part of its trace pulls it
+somewhat; [Find steps](plugin:Analysis/Tracking/Find steps) run in the ROI
+proposes the direction from the parts where it moves.  *first to last localization* gives `ends_angle_deg`, which
+is noisier but follows a track that curves.  A track that goes out and
+comes back has no clear direction either way; turn such an ROI by hand in
+the ROI manager, and [Write results](plugin:Analysis/Regions/Write results)
+run later leaves it alone.
+
 **The ROI.**  Its centre is the mean position of the cluster's
 localizations, its file the one its localizations came from, and it
-remembers the column, the id and the number of localizations (`origin`).
+remembers the attribute, the id and the number of localizations (`origin`).
 All the ROIs of a run are one step of the ROI manager's undo.
 
 ### Positions from a file
@@ -367,6 +477,79 @@ csv loader finds them, in nm unless the header says otherwise.
 **The file.**  A position goes to the file its row names, by `file_id` (as
 *Export table* writes it, for the same session), `file` (the file's name) or
 `filenumber`; without any of these, to the file the ROI manager shows.
+
+### Like examples
+
+**1. The examples.**  The used ROIs of every file (or all of them, or
+those with the keyword, as *examples* says), leaving out the ones this
+method made.  Each is measured on all the localizations it holds, whatever
+its shape: the number, and how far they lie from their centre.
+
+**2. The window.**  For each value in *compare*, the examples' mean plus or
+minus *spread* standard deviations.  It becomes a condition -- for example
+`23.2 <= n_locs <= 46.8 and 26.7 <= rmsd_nm <= 35.9` -- that is joined to
+*keep*.
+
+**3. Circles everywhere, moved onto the structures.**  ROIs of the ROI
+manager's shape and size -- circles or squares -- are laid over the whole
+file on a triangular grid, half an ROI size apart,
+and those with fewer than 3 localizations are dropped.  Each circle is moved
+to the centre of the localizations inside it, again and again, until it
+stops: it climbs onto the nearest structure, so many circles end up on each
+one.
+
+**4. One candidate per structure.**  The candidates are sorted by how
+close their values are to the middle of the window, and one overlapping a
+better one -- or an ROI already in the file, the examples among them -- by
+more than half a radius is dropped.
+
+**5. Keep.**  The window and *keep* are checked on every candidate, as for
+the circle template.
+
+```figure A simulated field of discs of 40 nm (40 localizations each) beside large and small blobs and background, segmented like five example ROIs (orange).  Left: the discs found (blue) and the candidates rejected (grey).  Right: every candidate's values, the examples (orange) and the window learned from them (red): the discs fall inside it, the large blobs above and the small ones below.
+rng = np.random.default_rng(1)
+def blobs(centres, r, n):
+    out = []
+    for c in centres:
+        k = rng.poisson(n); a = rng.uniform(0, 2 * np.pi, k)
+        rr = r * np.sqrt(rng.uniform(0, 1, k))
+        out.append(np.column_stack((c[0] + rr * np.cos(a), c[1] + rr * np.sin(a)))
+                   + rng.normal(0, 8, (k, 2)))
+    return np.vstack(out)
+good, big, small = (rng.uniform(300, 5700, (n, 2)) for n in (20, 6, 8))
+pts = np.vstack([blobs(good, 40, 40), blobs(big, 90, 160), blobs(small, 15, 12),
+                 rng.uniform(0, 6000, (400, 2))])
+from smappy.locs import Localizations
+field = Localizations({"x_nm": pts[:, 0], "y_nm": pts[:, 1], "frame": np.arange(len(pts)),
+                       "xy_err_nm": np.full(len(pts), 8.0)})
+from scipy.spatial import cKDTree
+held = cKDTree(pts).query_ball_point(good[:5], 75)
+examples = [segmentation.measure_rows(field, rows) for rows in held]
+window = segmentation.similarity_window(examples, segmentation.SIMILAR_COMPARED)
+cands = segmentation.similar_candidates(field, 75, window,
+                                        existing=[e["center"] for e in examples])
+judge(cands, segmentation.window_condition(window), VALUES["similar"])
+fig.set_size_inches(8, 3.4)
+left, right = fig.subplots(1, 2, gridspec_kw={"width_ratios": [1.2, 1]})
+left.scatter(pts[:, 0], pts[:, 1], s=0.4, c="k", linewidths=0)
+for s in cands:
+    left.add_patch(Circle(s["center"], 75, fill=False, lw=0.9,
+                          color="#2f7fd0" if s["use"] else "0.65"))
+for e in examples:
+    left.add_patch(Circle(e["center"], 75, fill=False, lw=1.4, color="#e07b00"))
+left.set_aspect("equal"); left.set_xticks([]); left.set_yticks([])
+v = np.array([[s["values"]["n_locs"], s["values"]["rmsd_nm"]] for s in cands])
+use = np.array([s["use"] for s in cands])
+right.plot(v[~use, 0], v[~use, 1], "o", ms=3, color="0.65", label="rejected")
+right.plot(v[use, 0], v[use, 1], "o", ms=3, color="#2f7fd0", label="kept")
+ev = np.array([[e["values"]["n_locs"], e["values"]["rmsd_nm"]] for e in examples])
+right.plot(ev[:, 0], ev[:, 1], "o", ms=5, color="#e07b00", label="examples")
+(n0, n1), (r0, r1) = window["n_locs"], window["rmsd_nm"]
+right.plot([n0, n1, n1, n0, n0], [r0, r0, r1, r1, r0], color="#d62728", lw=1)
+right.set_xscale("log")
+right.set_xlabel("n_locs"); right.set_ylabel("rmsd_nm (nm)")
+right.legend(fontsize=7, frameon=False)
+```
 
 ## In detail
 
@@ -430,7 +613,7 @@ template reaches -- 100 nm for a pore: a sparse pore found 50 nm off its
 centre, as happens at 500 photons, fails the far test only when the window
 takes in the far side of the pore.  With these rules the *NPC* preset finds
 what the ring template it replaced found: on the simulations of
-`studies/npc_le` with junk, over 18 conditions of labelling, photons and
+`benchmarks/studies/npc_le` with junk, over 18 conditions of labelling, photons and
 blinks, the pores found and the junk kept were within 1 % and 2 % of its,
 and the fitted labelling efficiency within 0.017.  The centre is
 fitted twice with the radius fixed at $R$, the second time on the window
@@ -440,7 +623,7 @@ $\rho(z) = 2w^2\left(\sqrt{1 + z^2/w^2} - 1\right)$: a localization far from
 the circle counts with its distance, not its square.  They are minimised by
 Gauss-Newton with reweighting, up to 30 iterations, on the localizations
 better than *judge on precision*; when fewer than 3 are, or the table has no
-precision column, on all of them.  `radius_nm` is the same fit with the
+precision attribute, on all of them.  `radius_nm` is the same fit with the
 radius free.  `n_ring`, `n_inside` and `n_outside` count every localization
 in the window in the band $R \pm w$, nearer the centre, and further out.
 
@@ -455,7 +638,7 @@ time.  With $m$ far ones, $\mathrm{far\_p} = P(X \geq m)$ for $X$ binomial
 with $n$ trials and a chance of 1 %.  Two things follow.  The test is the
 same at 500 photons as at 5000, because each localization is judged by its
 own precision; and it needs nothing about how often a fluorophore blinks.
-Without a precision column it is 1.  Two touching pores fail it: each sees
+Without a precision attribute it is 1.  Two touching pores fail it: each sees
 the other's localizations in its window, far from its own ring.
 
 **Why not the fractions inside and outside** as the checks.  Counted on
@@ -467,7 +650,7 @@ them, because the ring filter answers a filled disc with a ring of response
 is an arc of the right radius with nothing inside.  On simulations with
 pore-sized clumps among the pores, the far test kept the clumps that reached
 the analysis to 3 to 5 per 300 pores at 5000 photons (16 to 19 with the
-fractions); see `studies/npc_le`.  `n_inside` and `n_outside` are there to
+fractions); see `benchmarks/studies/npc_le`.  `n_inside` and `n_outside` are there to
 look at all the same.
 
 **Why `n_ring >= 4`.**  Every localization in the band counts, precise or
@@ -475,7 +658,7 @@ not.  A pore that shows $k$ corners has at least $k$ of them, so with the
 analysis fitted from 5 corners, any value up to 5 loses no pore the analysis
 uses; 4 removes most of the background.  A higher value removes the sparse
 pores that still show 5 corners: 10 found 27 % of the pores showing 4
-corners in the simulations of `studies/npc_le`, and 14 % with one blink per
+corners in the simulations of `benchmarks/studies/npc_le`, and 14 % with one blink per
 fluorophore at 500 photons.
 
 **A disc's values.**  The window is $1.5 R$.  The centre is the mean
@@ -486,7 +669,7 @@ localizations in the window,
 $$\hat{R} = \sqrt{2 \left( \langle d^2 \rangle - \langle \sigma^2 \rangle \right)},$$
 
 the radius of a uniform disc with that spread, less the localizations' own
-($\langle \sigma^2 \rangle$; nothing without a precision column).  It is
+($\langle \sigma^2 \rangle$; nothing without a precision attribute).  It is
 taken three times, the last two over the localizations within
 $\hat{R} + 2\sqrt{\langle \sigma^2 \rangle}$ (or $1.1 \hat{R}$ without a
 precision): one background localization at the window's edge, counting with
@@ -504,7 +687,7 @@ computes them: 1 for a round structure, $b/a$ for an ellipse of half-axes
 $a$ and $b$.  A ring's own window takes in some background, which makes it
 read a little rounder than it is.  `psf_nm` is the mean `sigma_nm` in the
 window -- SMAP's check that a structure is in focus -- and NaN without that
-column.  `touching` is 1 when the candidate's circle (of `radius_nm`, or of
+attribute.  `touching` is 1 when the candidate's circle (of `radius_nm`, or of
 the template's radius when that is not a number) overlaps at all the circle
 of another candidate that passes *keep* -- *keep* taken first with every
 `touching` 0.  The rejected candidates are not counted: most are background,
@@ -512,7 +695,7 @@ beside every structure, and would flag them all.
 
 **What it runs on.**  In the ROI manager, the file being shown, on its
 localizations after the layer's filters (the lowest and highest values of
-columns, set in the Render tab) -- so a z or frame range set there limits
+attributes, set in the Render tab) -- so a z or frame range set there limits
 the search -- and on the merged blinks when the layer merges them.  The ROIs
 get the manager's size and shape (a circle of 300 nm by default).
 
@@ -548,15 +731,15 @@ $\sqrt{(\mathrm{var}\, x + \mathrm{var}\, y) / 2}$, drift included;
 `radius_nm` $\sqrt{2 \langle d^2 \rangle}$ about the median position, as a
 disc's; `n_locs` its localizations; `roundness` and `psf_nm` as above.
 
-### From an id column
+### From an id attribute
 
 **Which table.**  The localizations, whatever the layer shows: the id
-column is theirs, and a region's outline is drawn round all of its
+attribute is theirs, and a region's outline is drawn round all of its
 localizations.
 
 **An ROI of its id alone** keeps `{column: id}` (`ROI.ids`) with its shape
 switched off (`ROI.spatial`).  Its rows are found through one sort of the
-column, kept while the column is unchanged, so thousands of such ROIs cost
+attribute, kept while the attribute is unchanged, so thousands of such ROIs cost
 a binary search each rather than a pass over the table.  On a layer that
 merges blinks, it holds the blinks its localizations belong to, through
 `group_id`.
@@ -574,12 +757,76 @@ or y are skipped.
 file the manager does not have is skipped, and the text says how many were.
 With *replace*, the ROIs this method made in the files it adds to go first.
 
+### Like examples
+
+**Which table.**  The file the ROI manager shows, under its filter, as for
+the circle template; each example on its own file, under that file's filter.
+The examples may lie in any file, the search is in the one shown.
+
+**The examples** are measured on `ROIProject.indices`: the rows of the
+table the ROI manager shows, under its filter, that the ROI holds -- its
+polygon, or the manager's circle or square, narrowed by its frame and z
+ranges.  An ROI of an id alone (a track) is not an example.
+
+**The values.**  `n_locs` counts the localizations inside;
+`rmsd_nm` is Picasso's: the root-mean-square distance of those
+localizations from their centre of mass, which for a candidate is its
+centre once it has stopped moving.  It includes the localization precision.
+`radius_nm` is a disc's radius from the same spread with the precision
+taken out, $\sqrt{2 (\langle d^2 \rangle - \langle \sigma^2 \rangle)}$,
+as for the circle template's discs; `roundness`, `psf_nm` and `touching` as
+above.  *compare* may name any of them but `touching`.
+
+**The candidates** have the ROI manager's shape and size: a circle of
+diameter $d$, or a square of side $d$ (its localizations those within
+$d/2$ in x and in y).  A free shape among the examples is compared with
+them all the same, so for a structure that fills it the counts agree only
+if its area is about the manager's.
+
+**The mean shift** moves every circle at once to the mean position of the
+localizations inside it until it moves less than 0.1 nm, or 100 times.
+Circles that stop within 0.1 nm of each other are one candidate.
+
+**The grid** is triangular with a spacing of one radius $R$, so no point of
+the field is farther than $R/\sqrt{3}$ from a circle's start and even a
+structure much smaller than the circle starts inside one.
+
+**The window** is $\bar{v} \pm k\, s$ for each value, with $k$ the
+*spread* and $s$ the sample standard deviation of the examples (at least 2
+are needed); for `n_locs`, $s$ is at least $\sqrt{\bar{v}}$ -- a count
+cannot vary less than Poisson's -- and the lower end at least 3.
+
+**Order.**  A candidate's distance from the examples is
+$\sum_v \left( (v - m_v) / h_v \right)^2$, with $m_v$ the middle of the
+window and $h_v$ its half-width; candidates are taken nearest first, and
+one whose circle overlaps one already taken, or an ROI already in the file,
+by more than half the radius is dropped (`too_close`, the circle template's
+rule).
+
+**The examples stay.**  They are ROIs already, so no ROI is made on them.
+An ROI this method made is never an example, so a second run, with
+*replace*, learns from the same ones; with *examples* on a keyword, an ROI
+an earlier run made and that you then gave the keyword is an example and
+*replace* leaves it.
+
+**Picasso** finds the same window from $\bar{v} \pm 2\sigma$ with the
+population standard deviation, lays its grid one diameter apart, and
+keeps the first candidate in grid order where two overlap.  Each is changed here for
+a reason.  Five examples underestimate the spread of the structures they
+stand for: on 150 simulated discs of 40 localizations their standard
+deviation of `n_locs` was 3.6 against the true 9.6, and the
+window found 60 % of the discs; with the sample deviation and the Poisson
+floor, 80 %, and still none of the clutter beside them.  A grid a diameter
+apart leaves points $0.58\,d$ from the nearest start, outside every circle.
+And taking the best candidate first
+keeps one on junk from pushing out a good one beside it.
+
 ## Parameters
 
 ### replace
 On, a second run gives a fresh answer: the ROIs the same *method* made on
 the file before go first (each ROI's origin says which) -- for *from an id
-column*, those it made of the same column, in every file.  ROIs drawn by
+attribute*, those it made of the same attribute, in every file.  ROIs drawn by
 hand or made by another method stay either way: beads found after the
 pores keep the pores.  Off, a run adds to what is there; for the circle
 template and beads a candidate on an existing ROI is suppressed, so running
@@ -639,12 +886,14 @@ table to sort by.  *Preview* shows them too, dotted, without making them
 ROIs.
 
 ### ids.column
-Any column of whole numbers: `cluster_id`, an id a dropped-in clusterer
-wrote, or `roi_id` from *Regions to column* to bring ROIs back from a table.
+Any attribute of whole numbers: `cluster_id`, an id a dropped-in clusterer
+wrote, or `roi_id` from *Write results* (to the localizations) to bring ROIs back from a table.
+The list offers the table's whole-number attributes, the id attributes
+(`..._id`, `tid`) first; frame, file and channel numbers are left out.
 
 ### ids.min_size
 Large clusters are usually the interesting ones and small ones are noise:
-a few times the localizations one fluorophore gives.  The column keeps every
+a few times the localizations one fluorophore gives.  The attribute keeps every
 cluster either way, and a filter on `n_in_cluster` does the same on the
 table.
 
@@ -665,13 +914,49 @@ Read only for *its id alone*.  A track's line shows its direction and its
 steps; an outline is the better picture of a cluster, whose localizations
 have no order.
 
+### ids.keep
+Separate from the other methods' *keep*, which names what they measure.
+For motors, start with `eccentricity >= 4 and displacement_nm >= 300` and
+look at the rejected count: a too strict eccentricity loses tracks that
+pause or curve, a too loose one lets diffusing molecules through.  Empty,
+every id with *at least* localizations becomes an ROI, as before.
+
+### ids.angle
+Only for directed tracks.  *long axis, forward in time* is the robust
+choice for a straight run; *first to last localization* for a track that
+curves.  Left at *none*, the ROIs get no angle and nothing is measured.
+
+### similar.examples
+*used ROIs* is the quick way: put ROIs on a few good structures and run;
+untick one to leave it out.  *a keyword* is for a project that holds other
+ROIs too: make a keyword list under *annotate* in the ROI manager (for
+example *kind*, with the keyword *example*) and give the good structures the
+keyword with its number key.
+
+### similar.keyword_list
+Read only for *a keyword*; the list may hold other keywords too.
+
+### similar.keyword
+As written in the list; the examples need not be used ROIs.
+
+### similar.compare
+`n_locs, rmsd_nm` separates structures by size and brightness, which is
+what Picasso compares.  Add `roundness` to tell round structures from
+elongated ones of the same size; leave out `n_locs` where labelling varies
+a lot over the field.
+
+### similar.spread
+2 keeps about 95 % of structures like the examples if their values are
+normally distributed.  Raise it when too few are found, lower it when
+clutter gets in; the *keep* figure shows where the window falls.
+
 ### file.path
 A table written by *Export table* (with *ROI position*), or any csv with
 `x_nm` and `y_nm`.
 
 ## Output
 
-### Circle template and beads
+### Circle template, beads and like examples
 
 * **ROIs**, one per candidate *keep* passes, added to the current file in the
   ROI manager, used from the start; with *keep rejected*, the rejected
@@ -679,14 +964,18 @@ A table written by *Export table* (with *ROI position*), or any csv with
 * **The values** of each -- `n_locs`, `radius_nm`, `roundness`, `psf_nm`,
   `touching`, and the method's own: `n_ring`, `n_inside`, `n_outside`,
   `far_p` for a ring, `centre_ratio` for a disc, `frames_fraction`, `photons`,
-  `spread_nm` for beads -- are columns of the ROI manager's results table
+  `spread_nm` for beads, `rmsd_nm` for like examples -- are columns of the ROI manager's results table
   (`segment.<name>` where a measurement already has the name), so
   [Filter ROIs](plugin:Analysis/Regions/Filter ROIs),
   [Sort ROIs](plugin:Analysis/Regions/Sort ROIs) and the summaries read them.
   They describe the candidate as it was found, and stay when the ROI is
   moved.
 * **The text** says how many were kept of how many candidates, and how often
-  each part of *keep* failed.
+  each part of *keep* failed; for like examples also how many examples there
+  were and the window learned from them, which is in `data["window"]`.
+  Choose the ROI manager's ROI size to hold a whole structure and little
+  around it, about its radius plus two precisions: smaller and an ROI
+  settles on parts of one structure, larger and it takes in its neighbours.
 * **The main figure** shows the localizations with every candidate's circle,
   at its measured radius: kept in blue, rejected in grey.
 * **The *keep* figure** has a histogram of each value *keep* reads (the
@@ -708,10 +997,13 @@ Run without the ROI manager, from a script (`Context(locs=locs)`), it
 returns every candidate with its values, `use` and what it failed in
 `data["sites"]`, and the centres of those kept in `data["centers"]`.
 
-### From an id column
+### From an id attribute
 
 The ROIs in the ROI manager; the text says how many were made, the smallest
-cluster that became one, and how many clusters had no outline.  It cannot run
+cluster that became one, how many clusters had no outline, and how many ids
+*keep* left out, by the clause they failed.  With *keep* or *angle* set,
+each ROI's trace values are columns of the results table, and with *angle*
+its `roi_angle_deg` is the direction its trace moved.  It cannot run
 inside a block, which repeats over regions: make the ROIs after it.
 
 ### Positions from a file
@@ -771,10 +1063,16 @@ of another SMAP file into the current one, the files matched by their
 order.  Here the positions come from any table, a csv written by *Export
 table* among them, and each goes to the file it names.
 
-### From an id column
+### From an id attribute
 
 New: SMAP has no segmenter that makes sites of clusters; its DBSCAN writes
 the cluster index and makes no ROIs.
+
+### Like examples
+
+New: SMAP has no segmentation by example.  It is ported from Picasso's
+*pick similar* (Render's *Tools*, `postprocess.pick_similar`, MIT licence),
+with the changes in *In detail*.
 
 ### One plugin
 
@@ -784,6 +1082,11 @@ plugin has a method per model of a structure, and a structure is a preset of
 values, so a structure the methods already find needs a file, not a plugin.
 
 ## References
+
+* Schnitzbauer J, Strauss MT, Schlichthaerle T, Schueder F, Jungmann R.
+  Super-resolution microscopy with DNA-PAINT. *Nat Protoc* 12, 1198 (2017).
+  [doi:10.1038/nprot.2017.024](https://doi.org/10.1038/nprot.2017.024)
+  -- Picasso, whose *pick similar* the method *like examples* is.
 
 * Thevathasan JV, Kahnwald M, Cieśliński K, et al. Nuclear pores as
   versatile reference standards for quantitative superresolution

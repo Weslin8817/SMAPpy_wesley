@@ -54,11 +54,31 @@ def attach_help(widget, path: str, within: bool = False) -> None:
     tab shares its window with the plugin panels, whose own F1 would
     otherwise make the key ambiguous, and Qt then fires neither.
     """
-    from PySide6.QtGui import QKeySequence, QShortcut
-    shortcut = QShortcut(QKeySequence.HelpContents, widget,
-                         lambda: show_help(path, widget.window()))
+    shortcut = _HelpShortcut(widget, path)
     if within:
         shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+
+
+class _HelpShortcut(QShortcut):
+    """F1 on its parent, opening a page through a method of its own.
+
+    Not ``QShortcut(key, widget, lambda: show_help(path, widget.window()))``:
+    PySide holds a lambda slot from C++, and this one held ``widget``, whose
+    C++ object holds the shortcut -- a cycle the collector cannot see, so
+    every window with F1 help lived as long as the process (a test worker
+    kept each window it made).  That overload is also PySide's own glue,
+    connecting through an old-style string signal; a worker of a loaded
+    ``--release -n auto`` run segfaulted inside it once (2026-11-20).  A
+    slot that is a bound method of the shortcut itself is held weakly.
+    """
+
+    def __init__(self, widget, path: str):
+        super().__init__(QKeySequence(QKeySequence.HelpContents), widget)
+        self.path = path
+        self.activated.connect(self._open)
+
+    def _open(self) -> None:
+        show_help(self.path, self.parent().window())
 
 
 def help_section(section, path: str) -> None:
@@ -131,6 +151,11 @@ class HelpWindow(QMainWindow):
         if self.dark:
             palette.setColor(QPalette.Link, QColor("#7ab8ff"))
         self.browser.setPalette(palette)
+        # and in a stylesheet too: the application's (`widgets.EDITABLE_STYLE`) paints every read-only
+        # text edit, this one included, in the window's grey, over the palette's base -- the page read on
+        # grey, at less contrast
+        base = "#000000" if self.dark else "#ffffff"
+        self.browser.setStyleSheet(f"QTextBrowser {{ background-color: {base}; color: {self.text_color}; }}")
         self.browser.document().setDefaultStyleSheet(
             docs.DARK_STYLE if self.dark else docs.STYLE)
         # a page is read, not glanced at like a control: the application's
@@ -215,6 +240,9 @@ class HelpWindow(QMainWindow):
 
     def show_page(self, path: str) -> None:
         """Render ``path``'s page.  Importing the plugin is the price of it."""
+        # which pages people read is part of what the usage log is for
+        from .. import usage_log
+        usage_log.event("help", page=path)
         document = self.browser.document()
         try:
             plugin_cls = (docs.panels()[path] if path.startswith(docs.PANEL_ROOT + "/")

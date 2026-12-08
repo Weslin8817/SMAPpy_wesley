@@ -17,7 +17,7 @@ from typing import Dict, Optional
 import numpy as np
 
 from . import _fit3d
-from .io.calibration import SplineCalibration
+from .io.calibration import SplineCalibration, light_at_focus
 
 
 @dataclass
@@ -39,7 +39,10 @@ class PSFModel:
     name = "psf"
 
     def fit(self, rois: np.ndarray, iterations: int = 50,
-            n_threads: int = 0) -> FitResult:
+            n_threads: int = 0, variance: Optional[np.ndarray] = None) -> FitResult:
+        """``variance`` (n, sz, sz): the read noise's variance per pixel of
+        each ROI, already added to ``rois`` (`scmos`); None: one variance for
+        the chip, taken by the background (`pipeline.with_readout`)."""
         raise NotImplementedError
 
     def unpack(self, result: FitResult) -> Dict[str, np.ndarray]:
@@ -65,10 +68,10 @@ class GaussianPSF(PSFModel):
     name = "gauss"
 
     def fit(self, rois: np.ndarray, iterations: int = 50,
-            n_threads: int = 0) -> FitResult:
+            n_threads: int = 0, variance: Optional[np.ndarray] = None) -> FitResult:
         fn = _fit3d.fit_gauss_xy if self.elliptical else _fit3d.fit_gauss_free
         return FitResult(*fn(rois, float(self.sigma), int(iterations),
-                             int(n_threads)))
+                             int(n_threads), variance))
 
     def unpack(self, result: FitResult) -> Dict[str, np.ndarray]:
         p, crlb = result.theta, np.clip(result.crlb, 0, None)
@@ -242,6 +245,10 @@ class _GlobalPSF(PSFModel):
         return ", ".join(n for n, on in zip(names, self.shared) if on)
 
 
+#: how `calibrate.smap_dual` marks a channel of SMAP's two-channel calibration
+SMAP_PAIR = "an SXY entry of a SMAP global"
+
+
 def signal_integral(calibration) -> float:
     """What a spline gives a fitted photon of, at focus.
 
@@ -252,11 +259,23 @@ def signal_integral(calibration) -> float:
     record (SMAP's calibrations, one built by hand) is taken to be normalised
     to one -- unless it is a dual bead calibration of this program's, whose
     shares are then unknown and which has to be rebuilt.
+
+    A channel of SMAP's two-channel calibration (`calibrate.smap_dual`) is not
+    normalised to one: SMAP scales the pair by one channel, so the other
+    carries the beads' split (Fig. 1c's biplane: 0.987 and 0.767 at focus;
+    Fig. 2a's colours 0.901 and 4.18).  Taken as one, a linked biplane fit
+    reported 2 N for the 1.754 N its model put in the frames, and a colour's
+    second count was off by the split.  So its own light at focus is taken:
+    a linked N is then the molecule's total over the channels and a free one
+    each channel's count, as for this program's pairs (Jonas, 2026-11-22: a
+    biplane's N is the total).
     """
     p = getattr(calibration, "parameters", None) or {}
     if "photon_normalization" in p:              # stored with the PSF
         value = float(p["photon_normalization"])
         return value if np.isfinite(value) and value > 0 else 1.0
+    if str(p.get("smappy_conversion", "")).startswith(SMAP_PAIR):
+        return light_at_focus(calibration)
     if str(p.get("method", "")).startswith("smappy_dual_bead"):
         source = getattr(calibration, "source", None)
         raise ValueError(f"{source or 'this dual calibration'} does not store "
@@ -295,6 +314,7 @@ class GlobalSplinePSF(_GlobalPSF):
                 raise ValueError("every channel's spline must share one z grid")
         self._coeff = np.ascontiguousarray(
             np.stack([c.coeff for c in self.calibrations]), np.float32)
+        self._nodes = None
 
     @property
     def is_3d(self) -> bool:
@@ -305,20 +325,67 @@ class GlobalSplinePSF(_GlobalPSF):
         return len(self.calibrations)
 
     @property
+    def field_dependent(self) -> bool:
+        """Whether a channel's PSF depends on where on the chip the spot is: then `fit` wants each
+        channel's ROI position on the chip (`smappy.field_splines`, a grid of its own per channel)."""
+        return any(getattr(c, "field_splines", None) is not None for c in self.calibrations)
+
+    def _field_nodes(self):
+        """(every channel's node coefficients one after another (G, 64, nz, ny, nx), each channel's first
+        node): a channel without a field is a grid of one node, its own spline."""
+        if self._nodes is None:
+            parts, first, at = [], [], 0
+            for c in self.calibrations:
+                fs = getattr(c, "field_splines", None)
+                part = c.coeff[None] if fs is None else fs.coeff
+                if part.shape[1:] != c.coeff.shape:
+                    raise ValueError("a channel's field splines differ in shape from its spline")
+                parts.append(part)
+                first.append(at)
+                at += len(part)
+            self._nodes = (np.ascontiguousarray(np.concatenate(parts), np.float32), first)
+        return self._nodes
+
+    @property
     def calibration(self):
         """The reference channel's, which sets the z scale for all of them."""
         return self.calibrations[0]
 
     def fit(self, rois: np.ndarray, link: np.ndarray = None, iterations: int = 50,
-            n_threads: int = 0) -> FitResult:
+            n_threads: int = 0, variance: Optional[np.ndarray] = None,
+            chip_xy: Optional[np.ndarray] = None) -> FitResult:
+        """``variance`` (n, C, sz, sz) as `PSFModel.fit`'s, per channel.  ``chip_xy`` (n, C, 2), each
+        channel's ROI centre on the camera chip in pixels: with a field-dependent channel each is fitted
+        with its splines blended there; without it, with their grids' centres."""
         if link is None:
             raise ValueError("a global fit needs the link between its channels")
         z_start = float(self.calibration.z_nm_to_index(self.z_start_nm))
+        if self.field_dependent and chip_xy is not None:
+            from .field_splines import bilinear
+            chip_xy = np.asarray(chip_xy, float)
+            n = len(rois)
+            if chip_xy.shape != (n, self.n_channels, 2):
+                raise ValueError(f"chip_xy must be (n, {self.n_channels}, 2): each channel's chip position")
+            coeff, first = self._field_nodes()
+            nodes = np.zeros((n, self.n_channels, 4), np.int32)
+            weights = np.zeros((n, self.n_channels, 4), np.float32)
+            for c, cal in enumerate(self.calibrations):
+                fs = getattr(cal, "field_splines", None)
+                if fs is None:
+                    nodes[:, c] = first[c]
+                    weights[:, c, 0] = 1.0
+                else:
+                    nd, w = bilinear(fs, chip_xy[:, c])
+                    nodes[:, c], weights[:, c] = nd + first[c], w
+            return FitResult(*_fit3d.fit_cspline_field_global(
+                np.ascontiguousarray(rois, np.float32), coeff, nodes, weights,
+                np.ascontiguousarray(link, np.float32), np.array(self.shared, np.int32), z_start,
+                int(iterations), int(n_threads), variance))
         return FitResult(*_fit3d.fit_cspline_global(
             np.ascontiguousarray(rois, np.float32), self._coeff,
             np.ascontiguousarray(link, np.float32),
             np.array(self.shared, np.int32), z_start, int(iterations),
-            int(n_threads)))
+            int(n_threads), variance))
 
     def _fifth(self, value, error):
         cal = self.calibration
@@ -327,13 +394,13 @@ class GlobalSplinePSF(_GlobalPSF):
     def photon_scales(self) -> np.ndarray:
         """What one fitted photon of each channel is: `signal_integral`.
 
-        A dual bead calibration normalises both halves by the *main* half's
+        A dual bead calibration normalises both channels by the *main* channel's
         integral (`calibrate.core.positive_pair_models`), so that the pair
         keeps the beads' brightness split: the secondary spline integrates to
         that split, not to one.  A photon number fitted against it is then in
         bead units, and read as photons it put ``photons_ch1`` out by the
         split -- the total 3.4x the truth for a splitter sending a fifth of
-        the light to the second half -- and the ratio against the beads'
+        the light to the second channel -- and the ratio against the beads'
         rather than the dye's.  SMAP divides by the same number
         (``PhotonRatios / normf``).  A calibration without the record (SMAP's,
         one built by hand) is taken to be normalised per channel.
@@ -386,13 +453,13 @@ class GlobalGaussianPSF(_GlobalPSF):
         return len(self.sigma)
 
     def fit(self, rois: np.ndarray, link: np.ndarray = None, iterations: int = 50,
-            n_threads: int = 0) -> FitResult:
+            n_threads: int = 0, variance: Optional[np.ndarray] = None) -> FitResult:
         if link is None:
             raise ValueError("a global fit needs the link between its channels")
         return FitResult(*_fit3d.fit_gauss_global(
             np.ascontiguousarray(rois, np.float32), self._sigma,
             np.ascontiguousarray(link, np.float32),
-            np.array(self.shared, np.int32), int(iterations), int(n_threads)))
+            np.array(self.shared, np.int32), int(iterations), int(n_threads), variance))
 
     def __str__(self) -> str:
         widths = ", ".join(f"{s:g}" for s in self.sigma)
@@ -445,15 +512,15 @@ class Global4PiPSF(_GlobalPSF):
         return self.calibration.n_channels
 
     def fit(self, rois: np.ndarray, link: np.ndarray = None, iterations: int = 50,
-            n_threads: int = 0) -> FitResult:
+            n_threads: int = 0, variance: Optional[np.ndarray] = None) -> FitResult:
         if link is None:
             from .fourpi import link as plain
             link = plain(len(rois), self.n_channels)
         return FitResult(*_fit3d.fit_cspline4pi_global(
-            np.ascontiguousarray(rois, np.float32), self.calibration.coeff,
+            np.ascontiguousarray(rois, np.float32), self.calibration.fit_coeff,
             np.ascontiguousarray(link, np.float32), np.array(self.shared, np.int32),
             int(self.n_starts), int(self.phase_starts), int(self.z_step),
-            int(iterations), int(n_threads)))
+            int(iterations), int(n_threads), variance))
 
     def _fifth(self, value, error):
         cal = self.calibration
@@ -519,20 +586,23 @@ class SplinePSF(PSFModel):
         return getattr(self.calibration, "field_splines", None) is not None
 
     def fit(self, rois: np.ndarray, iterations: int = 50,
-            n_threads: int = 0, chip_xy: Optional[np.ndarray] = None) -> FitResult:
+            n_threads: int = 0, chip_xy: Optional[np.ndarray] = None,
+            variance: Optional[np.ndarray] = None) -> FitResult:
         """``chip_xy`` (n, 2), each ROI's centre on the camera chip in pixels:
         with a field-dependent calibration each ROI is fitted with the splines
-        blended there; without it, with the grid's centre."""
+        blended there; without it, with the grid's centre.  ``variance`` as
+        `PSFModel.fit`."""
         z_start = float(self.calibration.z_nm_to_index(self.z_start_nm))
         field = getattr(self.calibration, "field_splines", None)
         if field is not None and chip_xy is not None:
             from .field_splines import bilinear
             nodes, weights = bilinear(field, chip_xy)
             return FitResult(*_fit3d.fit_cspline_field(
-                rois, field.coeff, nodes, weights, z_start, int(iterations), int(n_threads)))
+                rois, field.coeff, nodes, weights, z_start, int(iterations), int(n_threads),
+                variance))
         return FitResult(*_fit3d.fit_cspline(rois, self.calibration.coeff,
                                              z_start, int(iterations),
-                                             int(n_threads)))
+                                             int(n_threads), variance))
 
     def unpack(self, result: FitResult) -> Dict[str, np.ndarray]:
         p, crlb = result.theta, np.clip(result.crlb, 0, None)
