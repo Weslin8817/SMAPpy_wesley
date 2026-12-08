@@ -4,7 +4,9 @@ The window (`psf_window`) shows one method at a time and knows none of them:
 each entry says which of the window's sections it reads (`sections`), how a
 run goes, its result pages, its bead table and how it
 saves.  A method added later -- in situ learning from blinking molecules, a
-field-dependent model -- is one more entry, not a branch through the window
+field-dependent model -- is one more entry, not a branch through the window;
+the window's *sample* only narrows which entries the method box lists
+(`SAMPLE_METHODS`)
 (`docs/uipsf/plan.md` §7.5).  No Qt here: a test or a script uses an entry
 as the window does.
 
@@ -14,6 +16,9 @@ as the window does.
 * **pupil model (uiPSF)**: `pupil.run_calibration` and uipsf's figures.
 * **in situ (blinking molecules)**: `insitu_run.run_insitu` on movies, uipsf's figures and the in situ
   pages (`insitu_views`); its table counts molecules by state, with no marks.
+* **molecules on the coverslip** (`MoleculeStack`, `MoleculeElliptical`): `molecule_stack_run.run_molecule_stack`
+  on z sweeps of molecules stuck to the glass, each detection at a known defocus; the pupil model's pages and
+  its own (`molecule_views`), the table counting molecules by state.
 * **elliptical Gaussian**: no PSF model at all, the curves of an elliptical Gaussian's widths in z
   (`elliptical`), for Astigmatic z rather than a fitter; saved as ``<name>_astigz.h5`` and never listed
   for the fitters' *auto*.
@@ -45,6 +50,7 @@ from typing import Callable, Optional
 
 import numpy as np
 
+from .core import doubles
 from .model_views import SECTIONS
 
 #: what only averaging reads, shown with the bead average's settings and hidden for the pupil model
@@ -74,6 +80,24 @@ class Detected:
     text: str
     positions: list = field(default_factory=list)
     seconds: Optional[float] = None                    # about how long calibrating will take, if known
+    z_steps_nm: tuple = ()                             # the stacks' own z steps, for *z step* on auto
+
+
+def file_z_steps(paths) -> tuple:
+    """The distinct z steps (nm) the bead stacks' metadata give, rounded to 0.1 nm, for the *z step*
+    field's auto to say after a detection: a wrong step in the metadata otherwise went unnoticed until
+    the model's z was off.  Stacks without a usable step, and anything that is not a bead stack, add
+    nothing."""
+    from .input import discover_acquisitions, is_fourpi_scan, read_bead_stacks
+    steps = set()
+    for path in discover_acquisitions(paths):
+        if is_fourpi_scan(path):
+            continue
+        try:
+            steps.update(round(abs(st.dz), 1) for st in read_bead_stacks(path))
+        except Exception:                               # no z step, a movie: nothing to say
+            continue
+    return tuple(sorted(steps))
 
 
 class LearningProgress:
@@ -136,6 +160,30 @@ class LearningProgress:
         return (self.clock() - self.started) * (1 - self.fraction) / self.fraction
 
 
+def memory_text(plan, dual: bool = False) -> str:
+    """", at most 8.5 GB of the 14 GB free, 4 beads at a time": what `pupil.estimate_memory` found, for the
+    line after *Detect beads*; empty where nothing could be measured.  On a CUDA card its own free memory,
+    and a warning when even one bead does not fit there."""
+    if plan is None or plan.peak_bytes is None:
+        return ""
+    what = "pairs" if dual else "beads"
+    where = " on the graphics card" if getattr(plan, "on_card", False) else ""
+    held = plan.peak_bytes / 1e9
+    if plan.available_bytes is not None and plan.peak_bytes > plan.available_bytes:
+        return (f", {held:.1f} GB for one {what[:-1]}, more than the {plan.available_bytes / 1e9:.1f} GB "
+                f"free{where}: it will be slow -- fewer slices or a smaller box need less")
+    free = "" if plan.available_bytes is None else f" of the {plan.available_bytes / 1e9:.1f} GB free{where}"
+    return f", at most {held:.1f} GB{free}, {plan.chunk} {what if plan.chunk != 1 else what[:-1]} at a time"
+
+
+def spill_text(spilled: int) -> str:
+    """What a run that went beyond the graphics card's memory says after it (`uipsf.memory.cuda_spill`)."""
+    if not spilled:
+        return ""
+    return (f"the graphics card's memory ran out and its driver used about {spilled / 1e9:.0f} GB of system "
+            "memory instead, which makes learning slow: fewer beads, slices or a smaller box need less")
+
+
 def duration(seconds: float) -> str:
     """"40 s", "3 min", "1.5 h": a duration as one reads it at a glance."""
     if seconds < 90:
@@ -183,12 +231,15 @@ def _positions(records) -> list:
 
 def _detected_rows(columns, records, marks, brightness) -> list:
     """(values, greyed) per bead found, before any calibration: the method's own columns, those only a
-    calibration fills left empty; state "found" or "too dim", and a mark "-> exclude on Calibrate".
+    calibration fills left empty; state "found", "too dim" or "double?" (`core.judge_shapes`), and a mark
+    "-> exclude on Calibrate".
     ``brightness(record)`` is what the method's *brightness* column shows."""
     out = []
     for i, record in enumerate(records):
         bright = bool(record.get("brightness_accepted", True))
         state = "found" if bright else str(record.get("brightness_reason", "too dim"))
+        if record.get("double"):
+            state = "double?"
         if marks.get(i):
             state = f"{state} -> {marks[i]} on Calibrate"
         values = {"bead": i, "stack": int(record.get("stack", 0)) + 1,
@@ -196,6 +247,46 @@ def _detected_rows(columns, records, marks, brightness) -> list:
                   "brightness": brightness(record), "state": state}
         out.append((tuple(values.get(c, "") for c in columns), not bright or i in marks))
     return out
+
+
+def figure_pages(source, figures: dict) -> list:
+    """Pages of uipsf's figures (`uipsf.diagnostics.figures`, or a dict of the same draws) of ``source``, a
+    `Calibration` or a `LearnedPSF`: the pupil's in a choice of *units* (`PHASE_UNIT` first, the one shown),
+    the aberration maps of a field-dependent model with *show* too (`aberration_map_page`); the bead plot
+    left out, the window's own *Beads* page shows it."""
+    from uipsf.diagnostics.figures import unit_choices
+    pages = []
+    for title, draw in figures.items():
+        if title == "Beads":
+            continue
+        if title.startswith("Pupil and Zernikes"):
+            pages.append(Page(title, lambda f, s, e, chosen, draw=draw: draw(f, units=chosen["units"]),
+                              follows_selection=False, controls={"units": unit_choices()}))
+        elif title.startswith("Aberration map"):
+            tag = title.removeprefix("Aberration map").strip()
+            pages.append(aberration_map_page(source, int(tag) - 1 if tag else 0, title))
+        else:
+            pages.append(Page(title, lambda f, s, e, draw=draw: draw(f), follows_selection=False))
+    return pages
+
+
+def aberration_map_page(source, channel: int = 0, title: str = "Aberration map") -> Page:
+    """*Aberration map* of a field-dependent model (`uipsf.diagnostics.field.field_maps`): the total RMS
+    wavefront and the modes across the field; *show* picks the families (those varying most first), *units*
+    the phase's.  The maps are made once, when the page is made: the choices are their families."""
+    from uipsf.diagnostics.field import field_maps, show_choices
+    from uipsf.diagnostics.figures import draw_field_maps, unit_choices
+    maps = field_maps(source, channel)
+
+    def draw(figure, selected, excluded, chosen):
+        draw_field_maps(figure, source, channel, show=chosen["show"], units=chosen["units"], maps=maps)
+        if maps is None:
+            return None
+        rms = maps.rms * maps.wavelength_nm / (2 * np.pi)
+        return (f"total RMS wavefront {rms.min():.0f} to {rms.max():.0f} nm over the {len(maps.points)} "
+                f"used emitters' field (the maps reach only as far as they do)")
+    return Page(title, draw, follows_selection=False,
+                controls={"show": show_choices(maps), "units": unit_choices()})
 
 
 def _model_page(run: Run) -> Page:
@@ -212,6 +303,24 @@ def _model_page(run: Run) -> Page:
     # average: the learnt average whatever the table's selection, so that a bead can be picked by its row
     # and compared with the average without losing the selection
     return Page("Model vs data", draw, controls={"section": SECTIONS, "average": False})
+
+
+def _crlb_page(run: Run, calibration_of) -> Page:
+    """*CRLB*: the precision the run's spline allows against z (`plots.draw_crlb`), as the bead average's.  A run
+    not yet saved has no spline: it is sampled once as saving would (``calibration_of``) and kept with the run,
+    never in its result, whose spline is the one Save writes with the window's *spline* settings."""
+    from . import plots
+
+    def draw(figure, selected, excluded):
+        cal = getattr(run.result, "calibration", None)
+        if cal is None:
+            cal = run.extra.get("crlb spline")
+            if cal is None:
+                cal = calibration_of(run.result)
+                run.result.calibration = None
+                run.extra["crlb spline"] = cal
+        return plots.draw_crlb(figure, run.result, dual=run.dual, calibration=cal)
+    return Page("CRLB", draw, follows_selection=False)
 
 
 def _counted(report, start: float, end: float):
@@ -248,6 +357,10 @@ class BeadAverage:
         return Detected(beads, f"{len(beads.records)} {what} found, {bright} bright enough to average; "
                                f"averaging takes seconds", _positions(beads.records))
 
+    def detected_marks(self, detected: Detected) -> dict:
+        """The beads marked doubles (`core.judge_shapes`), marked to be left out: let in again by hand."""
+        return {b: "exclude" for b in doubles(detected.found.records)}
+
     def detected_rows(self, detected: Detected, marks: dict) -> list:
         return _detected_rows(self.columns, detected.found.records, marks,
                               lambda r: f"{r.get('brightness_adu', float('nan')):.4g}")
@@ -262,7 +375,9 @@ class BeadAverage:
         elif detected is not None:
             beads = detected.found
         else:
+            # no detection to have marked the doubles in the table: left out as it would have marked them
             beads = self.detect(paths, dual, inputs, progress).found
+            excluded = sorted(set(excluded) | set(doubles(beads.records)))
         build = build_dual_calibration if dual else build_calibration
         result = build(beads, excluded=excluded, progress=_counted(progress, 0.0, 0.8))
         run = Run(result, dual)
@@ -322,6 +437,7 @@ class BeadAverage:
         if dual:
             pages.append(Page("Field diagnostics", lambda f, s, e: plots.draw_field(f, result, s, e)))
         pages.append(Page("Bead diagnostics", lambda f, s, e: plots.draw_beads(f, result, s, e, dual=dual)))
+        pages.append(Page("CRLB", lambda f, s, e: plots.draw_crlb(f, result, dual=dual), follows_selection=False))
         return pages
 
     def rows(self, run: Run, marks: dict) -> list:
@@ -361,7 +477,37 @@ class BeadAverage:
 
     def summary(self, run: Run) -> str:
         result = run.result
-        return f"{int(np.sum(result.accepted))} of {len(result.beads.records)} beads used"
+        return (f"{int(np.sum(result.accepted))} of {len(result.beads.records)} beads used"
+                + focal_text(getattr(result, "calibration", None)))
+
+
+def _field_text(cal, spline) -> str:
+    """With *field dependence*: how much astigmatism and coma vary over the emitters and whether it is real,
+    per channel that has a field, and when the saved spline grid is too coarse for it
+    (`field_splines.limit_warning`); "" without a field."""
+    from uipsf.diagnostics import field_report
+    text = ""
+    for c in range(cal.model.n_channels):
+        field = field_report(cal, c)
+        if field is not None:
+            text += "; " + ("" if cal.model.n_channels == 1 else f"channel {c + 1}: ") + field.summary()
+    channels = [spline] if spline is None or not hasattr(spline, "main") else [spline, spline.main,
+                                                                                  spline.secondary]
+    limits = {(getattr(s, "parameters", None) or {}).get("field_warning") for s in channels} - {None}
+    return text + "".join(f"; {w}" for w in sorted(limits))
+
+
+def focal_text(spline) -> str:
+    """"; focal separation ..." of a run's spline (`focal_planes`), where its PSF is narrowest in x and in y:
+    whether the cylindrical lens or the camera moved since the last calibration; "" without a spline yet
+    (a pupil model's is sampled for the CRLB page, or on saving) or where it cannot be told."""
+    if spline is None:
+        return ""
+    from .focal_planes import of_calibration, summary_text
+    try:
+        return "; " + summary_text(of_calibration(spline))
+    except Exception:                    # a number in the summary, never a reason to lose the summary
+        return ""
 
 
 class PupilModel:
@@ -401,15 +547,25 @@ class PupilModel:
         return halves
 
     def detect(self, paths, dual, inputs, progress=None) -> Detected:
-        from .pupil import bead_rois, estimate_seconds
+        from .pupil import bead_rois, estimate_memory, estimate_seconds
         tell = progress or (lambda entry: None)
         tell({"message": "reading the stacks and finding the beads", "fraction": 0.0})
         rois = bead_rois(paths, inputs.get("camera"), dual=dual, settings=inputs["detection"])
         tell({"message": "timing the model on a few beads", "fraction": 0.7})
         seconds = estimate_seconds(rois, inputs["optics"], inputs["model"])
+        tell({"message": "measuring the memory one bead takes", "fraction": 0.85})
+        try:
+            memory = memory_text(estimate_memory(rois, inputs["optics"], inputs["model"]), dual)
+        except Exception:                # an estimate, never a reason not to offer the run
+            memory = ""
         what = "pairs" if dual else "beads"
         return Detected(rois, f"{rois.batch.n_emitters} {what} to learn from ({'; '.join(rois.messages)}); "
-                              f"learning takes about {duration(seconds)}", _positions(rois.records), seconds)
+                              f"learning takes about {duration(seconds)}{memory}", _positions(rois.records),
+                        seconds)
+
+    def detected_marks(self, detected: Detected) -> dict:
+        """The beads marked doubles (`core.judge_shapes`), marked to be left out: let in again by hand."""
+        return {b: "exclude" for b in doubles(detected.found.records)}
 
     def detected_rows(self, detected: Detected, marks: dict) -> list:
         return _detected_rows(self.columns, detected.found.records, marks,
@@ -417,12 +573,24 @@ class PupilModel:
 
     def run(self, paths, dual, inputs, progress=None, cancel=None, previous: Optional[Run] = None,
             marks: Optional[dict] = None, detected: Optional[Detected] = None) -> Run:
+        from uipsf.memory import cuda_spill, reset_cuda_spill
+
         from .pupil import run_calibration
+        reset_cuda_spill()
         done = run_calibration(paths, dual, inputs["optics"], inputs["model"], inputs["detection"],
                                inputs["spline"], inputs["run"], camera=inputs.get("camera"),
-                               previous=None if previous is None else previous.result, decisions=marks or None,
+                               previous=None if previous is None else previous.result,
+                               # after a detection the table's marks are the decisions, doubles unmarked by
+                               # hand included; without one, None leaves the doubles out as it would mark them
+                               decisions=dict(marks or {}) if detected is not None or previous is not None
+                               else marks or None,
                                progress=progress, cancel=cancel, rois=None if detected is None else detected.found)
-        return Run(done, dual, done.saved)
+        run = Run(done, dual, done.saved, extra={"spilled": cuda_spill()})
+        from .pupil import bead_size_warning
+        warning = bead_size_warning(inputs["model"])
+        if warning:
+            run.extra["warning"] = warning
+        return run
 
     def finish(self, run: Run, progress=None) -> Run:
         """The fit quality (Spline 3D on every bead) and the model against the data, kept with the run;
@@ -441,7 +609,7 @@ class PupilModel:
     def save_as(self, run: Run, path) -> Path:
         from .pupil import calibration_of, save
         done = run.result
-        done.saved, _ = save(path, done.cal, calibration_of(done), overwrite=True)  # sampled if not saved yet
+        done.saved = save(path, done.cal, calibration_of(done), overwrite=True)  # sampled if not saved yet
         run.saved = done.saved
         return run.saved
 
@@ -457,21 +625,13 @@ class PupilModel:
 
         from . import plots
         cal = run.result.cal
-        from uipsf.diagnostics.figures import unit_choices
         pages = []
         halves = getattr(cal, "halves", None)            # after *Uncertainty from halves*
-        for title, draw in figures(cal, reference=run.result.start, halves=halves).items():
-            if title == "Beads":
-                continue
-            if title.startswith("Pupil and Zernikes"):
-                # the phase in nm, waves or rad: a choice above the page, `PHASE_UNIT` first (the one shown)
-                units = unit_choices()
-                pages.append(Page(title, lambda f, s, e, chosen, draw=draw: draw(f, units=chosen["units"]),
-                                  follows_selection=False, controls={"units": units}))
-            else:
-                pages.append(Page(title, lambda f, s, e, draw=draw: draw(f), follows_selection=False))
+        pages += figure_pages(cal, figures(cal, reference=run.result.start, halves=halves))
         pages.append(Page("Zernike table", None, follows_selection=False,
                           table=lambda: zernike_table(cal, reference=run.result.start, halves=halves)))
+        from .pupil import calibration_of
+        pages.append(_crlb_page(run, calibration_of))
 
         def quality(figure, selected, excluded):
             found = run.extra.get("quality")
@@ -498,8 +658,11 @@ class PupilModel:
                 state = f"{state} -> {wish} on Calibrate"
             elif row.manual and wish is None:
                 state = f"{state} -> automatic on Calibrate"         # a choice by hand withdrawn
+            reason = row.reason
+            if record.get("double") and row.state == "excluded":
+                reason = f"double? (shape {record.get('shape', float('nan')):.2f})"
             out.append(((row.bead, record.get("stack", 0) + 1, f"{record.get('x_px', '')}, {record.get('y_px', '')}",
-                         record.get("brightness_reason", ""), state, row.reason,
+                         record.get("brightness_reason", ""), state, reason,
                          f"{final.get('deviance', row.scores.get('deviance', float('nan'))):.3f}",
                          f"{row.scores.get('photons', float('nan')):.2f}",
                          f"{row.scores.get('xy_offset_px', float('nan')):.2f}"),
@@ -526,17 +689,13 @@ class PupilModel:
         cal = run.result.cal
         if cal.result.stop_reason == "cancelled":
             return "stopped, nothing saved"
-        from uipsf.diagnostics import field_report
         from uipsf.diagnostics.figures import model_text
         # γ, the ring, σ, the drift and the tilt, where the model has them
         numbers = model_text(cal)
-        # with *field dependence*: how much astigmatism and coma vary over the beads, and whether it is real
-        field = field_report(cal)
-        # and when the saved spline grid is too coarse for the field (`field_splines.limit_warning`)
-        spline = getattr(run.result, "calibration", None)
-        limit = (getattr(spline, "parameters", None) or {}).get("field_warning")
+        spill = spill_text(run.extra.get("spilled", 0))
         return (f"{len(cal.beads.used)} of {len(cal.beads.rows)} beads used" + (f"; {numbers}" if numbers else "")
-                + ("" if field is None else f"; {field.summary()}") + ("" if limit is None else f"; {limit}"))
+                + _field_text(cal, getattr(run.result, "calibration", None)) + (f"; {spill}" if spill else "")
+                + focal_text(getattr(run.result, "calibration", None) or run.extra.get("crlb spline")))
 
 
 class InSitu:
@@ -546,7 +705,9 @@ class InSitu:
     spline as the pupil model's, and its own (*in situ*: the focus, the start's astigmatism, the coverslip,
     the rounds; the detection's settings under *more*).  One channel.  There is no table of molecules to
     mark: thousands of them are chosen by rules, not by hand, so the table counts them by state."""
-    key, label = "insitu", "in situ (blinking molecules)"
+    # its own label: its spline means something else than the others' -- valid at the imaging focus, z the
+    # height in the sample
+    key, label = "insitu", "pupil model (in situ)"
     sections = {"start from": True, "microscope": True, "model": True, "spline": True, "averaging": False,
                 "in situ": True}
     columns = ("state", "units", "molecules")
@@ -597,30 +758,24 @@ class InSitu:
         from .insitu_run import calibration_of
         from .pupil import save
         done = run.result
-        done.saved, _ = save(path, done.cal, calibration_of(done), overwrite=True)
+        done.saved = save(path, done.cal, calibration_of(done), overwrite=True)
         run.saved = done.saved
         return run.saved
 
     def pages(self, run: Run) -> list:
         from uipsf.diagnostics import figures
-        from uipsf.diagnostics.figures import unit_choices, zernike_table
+        from uipsf.diagnostics.figures import zernike_table
 
         from .insitu_views import draw_model_vs_data, draw_rounds, draw_z_bins
         result = run.result
         cal = result.cal
         pages = [Page("z bins", lambda f, s, e: draw_z_bins(f, result.rois, result.run), follows_selection=False),
                  Page("Rounds and edge", lambda f, s, e: draw_rounds(f, result.run), follows_selection=False)]
-        for title, draw in figures(cal, reference=result.start).items():
-            if title == "Beads":
-                continue
-            if title.startswith("Pupil and Zernikes"):
-                units = unit_choices()
-                pages.append(Page(title, lambda f, s, e, chosen, draw=draw: draw(f, units=chosen["units"]),
-                                  follows_selection=False, controls={"units": units}))
-            else:
-                pages.append(Page(title, lambda f, s, e, draw=draw: draw(f), follows_selection=False))
+        pages += figure_pages(cal, figures(cal, reference=result.start))
         pages.append(Page("Zernike table", None, follows_selection=False,
                           table=lambda: zernike_table(cal, reference=result.start)))
+        from .insitu_run import calibration_of
+        pages.append(_crlb_page(run, calibration_of))
 
         def versus(figure, selected, excluded):
             views = run.extra.get("views")
@@ -654,7 +809,8 @@ class InSitu:
         numbers = model_text(result.cal)            # σ and the tilt, where learnt
         text = (f"{len(result.cal.beads.used)} frames used, {len(result.run.rounds)} rounds, focus {focus:.0f} nm"
                 + (f", {numbers}" if numbers else "") + ("" if twin is None else f", twin test: {twin.verdict}"))
-        return text + "".join(f"; {w}" for w in result.messages)
+        return (text + "".join(f"; {w}" for w in result.messages)
+                + _field_text(result.cal, getattr(result, "calibration", None)))
 
     def states(self, run: Run) -> dict:
         """Each unit's state, for its ring on the Stacks page: the last round's."""
@@ -706,6 +862,10 @@ class EllipticalGaussian:
         bright = sum(bool(r.get("brightness_accepted", True)) for r in beads.records)
         return Detected(beads, f"{len(beads.records)} beads found, {bright} bright enough; calibrating takes "
                                f"seconds", _positions(beads.records))
+
+    def detected_marks(self, detected: Detected) -> dict:
+        """The beads marked doubles (`core.judge_shapes`), marked to be left out: let in again by hand."""
+        return {b: "exclude" for b in doubles(detected.found.records)}
 
     def detected_rows(self, detected: Detected, marks: dict) -> list:
         return _detected_rows(self.columns, detected.found.records, marks,
@@ -820,16 +980,19 @@ class _FourPi:
         if camera is None:
             raise ValueError("4Pi beads need the camera's conversion and offset: give them under microscope")
         tell = _counted(progress, 0.0, 1.0) or (lambda text: None)
-        from .fourpi_beads import brightness_outliers
+        from .fourpi_beads import SCAN_REGISTRATIONS, brightness_outliers
         settings = inputs["fourpi"]
         beads, layout, registration = scan_beads(paths, settings, camera, tell)
         E, C, J, M = beads.data.shape[:4]
         rms = ", ".join(f"{r:.2f}" for r in registration.rms_px[1:])
+        how = (f"the channels registered from {min(registration.pairs[1:])} pairs ({rms} px)"
+               if settings.registration.source == "scans" else
+               "the channels registered " + dict(SCAN_REGISTRATIONS)[settings.registration.source])
         outliers = brightness_outliers(beads, settings.brightness_range)
         found = {"beads": beads, "layout": layout, "registration": registration, "outliers": outliers}
         text = (f"{E} beads in {C} channels, {J} slices x {M} phase step{'s' if M > 1 else ''}"
                 + (f" ({len(outliers)} marked out by brightness)" if outliers else "")
-                + f"; the channels registered from {min(registration.pairs[1:])} pairs ({rms} px)")
+                + f"; {how}")
         detected = Detected(found, text, [(r["stack"], r["x_px"], r["y_px"], i) for i, r in enumerate(beads.records)])
         detected.seconds = self.seconds(detected, self.detected_marks(detected))
         return detected
@@ -1045,7 +1208,10 @@ class FourPiPupil(_FourPi):
                     spec=settings.psf, photons_per_observation=settings.photons_per_observation,
                     bead_radius_nm=settings.bead_diameter_nm / 2, progress=progress, cancel=cancel,
                     kind="vector" if settings.vectorial else "scalar",
-                    magnitude_modes=magnitude_modes_of(settings), same_magnitude=settings.same_magnitude)
+                    magnitude_modes=magnitude_modes_of(settings), same_magnitude=settings.same_magnitude,
+                    # maps from a field of beads or a file are kept: the scans' beads may all sit in one
+                    # place, which fixes no turn or scale (docs/4pi.md §26)
+                    maps=None if settings.registration.source == "scans" else found["layout"].maps)
         run = Run({"fit": fit, "found": found, "excluded": excluded, "settings": settings,
                    "wavelength_nm": optics["wavelengths"][0]}, False)
         if inputs["run"].save_model:
@@ -1091,13 +1257,397 @@ class FourPiAverage(_FourPi):
         return run.saved
 
 
+class MoleculeStack:
+    """The pupil model from molecules on the coverslip imaged through z sweeps (`molecule_stack_run`): each
+    detection its own emitter at a known defocus, learnt in rounds with a z check after each, and saved as a
+    bead model is -- a PSF at the coverslip against defocus, for Spline 3D.
+
+    Its files are z sweeps of a blinking sample; its sections the microscope, the model, *start from* and the
+    spline as the pupil model's, and its own (*molecules*: how many, and under *more* the detection and the
+    molecules' height).  Thousands of molecules are chosen by rules, so the table counts them by state, as
+    in situ's does."""
+    key, label = "molecules", "pupil model (uiPSF)"
+    sections = {"start from": True, "microscope": True, "model": True, "spline": True, "averaging": False,
+                "molecules": True}
+    columns = ("state", "units", "molecules")
+    marks_include = False
+    marks = False
+    has_stack = False
+    files = "z sweeps"
+    finds = "molecules"
+
+    def detect(self, paths, dual, inputs, progress=None) -> Detected:
+        from .molecule_stack_run import estimate_seconds
+        if dual:
+            from .molecule_dual import dual_molecule_rois
+            rois = dual_molecule_rois(paths, inputs["molecules"], inputs.get("camera"), progress=progress)
+        else:
+            from .molecule_stack import molecule_rois
+            rois = molecule_rois(paths, inputs["molecules"], inputs.get("camera"), progress=progress)
+        (progress or (lambda entry: None))({"message": "timing the model on a few molecules", "fraction": 0.95})
+        seconds = estimate_seconds(rois, inputs["optics"], inputs["model"], inputs["molecules"])
+        used = len(rois.ids("used"))
+        return Detected(rois, f"{used} molecules in {rois.sweeps} sweeps to learn from "
+                              f"({'; '.join(rois.messages)}); learning takes about {duration(seconds)}",
+                        _unit_positions(rois), seconds)
+
+    def detected_rows(self, detected: Detected, marks: dict) -> list:
+        return _state_rows(detected.found.units, detected.found.state)
+
+    def run(self, paths, dual, inputs, progress=None, cancel=None, previous: Optional[Run] = None,
+            marks: Optional[dict] = None, detected: Optional[Detected] = None) -> Run:
+        from .molecule_stack_run import run_molecule_stack
+        rois = detected.found if detected is not None else (previous.result.rois if previous is not None else None)
+        done = run_molecule_stack(paths, inputs["optics"], inputs["model"], inputs["molecules"], inputs["spline"],
+                                  inputs["run"], camera=inputs.get("camera"), rois=rois, progress=progress,
+                                  cancel=cancel, save_to=previous.saved if previous is not None else None,
+                                  dual=dual)
+        run = Run(done, dual, done.saved)
+        warnings = [m.removeprefix("warning: ") for m in done.messages if m.startswith("warning: ")]
+        if warnings:
+            run.extra["warning"] = "; ".join(warnings)
+        return run
+
+    def finish(self, run: Run, progress=None) -> Run:
+        """The model against the data per defocus, kept with the run; nothing after a stopped run."""
+        from .molecule_views import model_vs_data
+        if run.result.cal.result.stop_reason == "cancelled":
+            return run
+        (progress or (lambda entry: None))({"message": "the model against the data", "fraction": 0.97})
+        run.extra["views"] = model_vs_data(run.result)
+        return run
+
+    def save_as(self, run: Run, path) -> Path:
+        from .molecule_stack_run import calibration_of
+        from .pupil import save
+        done = run.result
+        done.saved = save(path, done.cal, calibration_of(done), overwrite=True)
+        run.saved = Path(path)
+        return run.saved
+
+    def pages(self, run: Run) -> list:
+        from uipsf.diagnostics import figures
+        from uipsf.diagnostics.figures import zernike_table
+
+        from .insitu_views import draw_model_vs_data
+        from .molecule_views import draw_foci, draw_selection, draw_z_check
+        result = run.result
+        cal = result.cal
+        pages = [Page("Selection", lambda f, s, e: draw_selection(f, result.rois, result), follows_selection=False),
+                 Page("z check", lambda f, s, e: draw_z_check(f, result), follows_selection=False),
+                 Page("Foci and plane", lambda f, s, e: draw_foci(f, result), follows_selection=False)]
+        pages += figure_pages(cal, figures(cal, reference=result.start))
+        pages.append(Page("Zernike table", None, follows_selection=False,
+                          table=lambda: zernike_table(cal, reference=result.start)))
+        from .molecule_stack_run import calibration_of
+        pages.append(_crlb_page(run, calibration_of))
+
+        def versus(figure, selected, excluded):
+            views = run.extra.get("views")
+            if views is None:
+                _not_yet(figure, "the model against the data is drawn after calibrating")
+                return None
+            return draw_model_vs_data(figure, views)
+        pages.append(Page("Model vs data", versus, follows_selection=False))
+        return pages
+
+    def _state(self, run: Run) -> list:
+        """Each unit's state after the run: the selection's, the last round's used ones "used", and those
+        the learning or the z check dropped "rejected: in learning"."""
+        used = set(np.asarray(run.result.used()).tolist())
+        return ["used" if i in used else ("rejected: in learning" if s == "used" else s)
+                for i, s in enumerate(run.result.rois.state)]
+
+    def rows(self, run: Run, marks: dict) -> list:
+        return _state_rows(run.result.rois.units, self._state(run))
+
+    def initial_marks(self, run: Run) -> dict:
+        return {}
+
+    def mark(self, run: Run, bead: int):
+        return None
+
+    def stacks(self, run: Run):
+        return None, None
+
+    def summary(self, run: Run) -> str:
+        result = run.result
+        if result.cal.result.stop_reason == "cancelled":
+            return "stopped, nothing saved"
+        from uipsf.diagnostics.figures import model_text
+        numbers = model_text(result.cal)
+        text = (f"{len(result.cal.beads.used)} molecules used, {len(result.run.rounds)} rounds"
+                + (f", {numbers}" if numbers else ""))
+        text += "".join(f"; {m}" for m in result.messages if not m.startswith("warning: "))
+        # with *field dependence*, as the beads' (`PupilModel.summary`)
+        return (text + _field_text(result.cal, getattr(result, "calibration", None))
+                + focal_text(getattr(result, "calibration", None) or run.extra.get("crlb spline")))
+
+    def states(self, run: Run) -> dict:
+        return {i: s.split(":")[0] for i, s in enumerate(self._state(run))}
+
+    def detected_states(self, detected: Detected) -> dict:
+        return {i: s.split(":")[0] for i, s in enumerate(detected.found.state)}
+
+    def positions(self, run: Run) -> list:
+        return _unit_positions(run.result.rois)
+
+
+class MoleculeElliptical(EllipticalGaussian):
+    """The elliptical Gaussian's width curves from molecules on the coverslip in z sweeps, for *Astigmatic
+    z*: the molecules found and chosen as for the pupil model (`molecule_stack`), each fitted in the *fit
+    box* with the elliptical Gaussian the data will be fitted with, its z the stage's less its file's focus
+    (where the spots are round), and one defocus curve per axis fitted to all of them.  Seconds, no torch."""
+    key = "molecules elliptical"
+    sections = {"start from": False, "microscope": False, "model": False, "spline": False, "averaging": False,
+                "elliptical": True, "molecules": True}
+    columns = ("state", "units", "molecules")
+    files = "z sweeps"
+    finds = "molecules"
+    marks = False
+
+    def detect(self, paths, dual, inputs, progress=None) -> Detected:
+        from .molecule_stack import molecule_rois
+        if dual:
+            raise ValueError("the elliptical Gaussian calibration is one channel only")
+        rois = molecule_rois(paths, inputs["molecules"], inputs.get("camera"), progress=progress)
+        used = len(rois.ids("used"))
+        return Detected(rois, f"{used} molecules in {rois.sweeps} sweeps ({'; '.join(rois.messages)}); "
+                              f"calibrating takes seconds", _unit_positions(rois))
+
+    def detected_rows(self, detected: Detected, marks: dict) -> list:
+        return _state_rows(detected.found.units, detected.found.state)
+
+    def run(self, paths, dual, inputs, progress=None, cancel=None, previous: Optional[Run] = None,
+            marks: Optional[dict] = None, detected: Optional[Detected] = None) -> Run:
+        from .elliptical import bead_residuals, calibrate_widths, save_path
+        from .molecule_stack import molecule_widths
+        from .pupil import pixel_size_nm
+        rois = (detected.found if detected is not None else previous.result["rois"] if previous is not None
+                else self.detect(paths, dual, inputs, progress).found)
+        settings = inputs["elliptical"]
+        widths = molecule_widths(rois, pixel_size_nm(rois.camera), settings)
+        names = ", ".join(sorted({Path(str(s.get("path", ""))).name for s in rois.sources}))
+        cal = calibrate_widths(widths, settings.higher_orders, source=names)
+        result = {"rois": rois, "widths": widths, "calibration": cal, "excluded": [], "manual": [],
+                  "residuals": bead_residuals(widths, cal)}
+        run = Run(result, False)
+        if inputs["run"].save_model:
+            path = previous.saved if previous is not None and previous.saved is not None else save_path(paths)
+            run.saved = cal.save(path)
+        return run
+
+    def pages(self, run: Run) -> list:
+        from .elliptical import draw_widths, draw_z_back
+        from .molecule_views import draw_selection
+        r = run.result
+        return [Page("Widths in z", lambda f, s, e: draw_widths(f, r["widths"], r["calibration"]),
+                     follows_selection=False),
+                Page("z from the widths", lambda f, s, e: draw_z_back(f, r["widths"], r["calibration"]),
+                     follows_selection=False),
+                Page("Selection", lambda f, s, e: draw_selection(f, r["rois"]), follows_selection=False)]
+
+    def rows(self, run: Run, marks: dict) -> list:
+        return _state_rows(run.result["rois"].units, run.result["rois"].state)
+
+    def initial_marks(self, run: Run) -> dict:
+        return {}
+
+    def mark(self, run: Run, bead: int):
+        return None
+
+    def summary(self, run: Run) -> str:
+        cal = run.result["calibration"]
+        return (f"{cal.beads} molecules used; rms residual {cal.residual_nm[0]:.1f} / {cal.residual_nm[1]:.1f} nm "
+                f"in x / y")
+
+    def detected_states(self, detected: Detected) -> dict:
+        return {i: s.split(":")[0] for i, s in enumerate(detected.found.state)}
+
+    def states(self, run: Run) -> dict:
+        return {i: s.split(":")[0] for i, s in enumerate(run.result["rois"].state)}
+
+    def positions(self, run: Run) -> list:
+        return _unit_positions(run.result["rois"])
+
+
+class FourPiInSitu(_FourPi):
+    """In situ in the 4Pi mode: the 4Pi pupil model learnt from the movie's own molecules, started from a bead
+    model (`fourpi_insitu.run_insitu`; docs/4pi.md §27).  Its files are movies; its section *4Pi in situ*
+    names the bead model and, if there is one, the fit of the movie with it.  A share of the molecules is held
+    out and judges the learnt model against the bead model: the summary says by how much it explains them
+    better, the evidence that in situ helped on these data."""
+    key, label = "fourpi_insitu", "pupil model (in situ), 4Pi"
+    sections = {"start from": False, "microscope": False, "model": False, "spline": False, "averaging": False,
+                "4Pi in situ": True}
+    columns = ("state", "molecules")
+    marks = False
+    has_stack = False
+    files = "movies"
+    finds = "molecules"
+    needs_torch = True
+
+    def detect(self, paths, dual, inputs, progress=None) -> Detected:
+        from .fourpi_insitu import detect
+        if dual:
+            raise ValueError("4Pi in situ reads the 4Pi mode's four channels")
+        tell = _counted(progress, 0.0, 1.0) or (lambda text: None)
+        settings = inputs["fourpi_insitu"]
+        molecules, layout = detect(paths, settings, inputs.get("camera"),
+                                   lambda entry: tell(entry.get("message", "")))
+        n = len(molecules)
+        held = round(settings.held_out * n)
+        text = (f"{n} molecules (median {np.median(molecules.start['photons']):.0f} photons), {n - held} to "
+                f"learn from and {held} held out; learning takes about {duration(0.6 * n)}")
+        return Detected({"molecules": molecules, "layout": layout}, text, [])
+
+    def detected_text(self, detected: Detected, marks: dict) -> str:
+        return detected.text
+
+    def detected_marks(self, detected: Detected) -> dict:
+        return {}
+
+    def detected_rows(self, detected: Detected, marks: dict) -> list:
+        return [(("chosen", len(detected.found["molecules"])), False)]
+
+    def run(self, paths, dual, inputs, progress=None, cancel=None, previous: Optional[Run] = None,
+            marks: Optional[dict] = None, detected: Optional[Detected] = None) -> Run:
+        from .fourpi_insitu import run_insitu
+        from .pupil import default_save_path
+        settings = inputs["fourpi_insitu"]
+        found = detected.found if detected is not None else None
+        save_to = None
+        if inputs["run"].save_model:
+            if previous is not None and previous.saved is not None:
+                save_to = previous.saved
+            else:
+                base = default_save_path(paths, False)
+                save_to = base.with_name(base.stem + "_insitu_4pi.h5")
+        done = run_insitu(paths, settings, inputs.get("camera"), save_to=save_to, progress=progress, cancel=cancel,
+                          molecules=found["molecules"] if found else None, layout=found["layout"] if found else None)
+        run = Run({"insitu": done, "settings": settings, "calibration": done.calibration}, False, done.saved)
+        from .fourpi_insitu import warnings_of
+        warnings = warnings_of(done)
+        if warnings:
+            run.extra["warning"] = "; ".join(warnings)
+        return run
+
+    def finish(self, run: Run, progress=None) -> Run:
+        return run
+
+    def _calibration(self, run: Run):
+        """The in-situ model's calibration: the saved one, or one written to a temporary file to draw."""
+        done = run.result["insitu"]
+        if done.calibration is None:
+            import tempfile
+            from .fourpi_insitu import save
+            save(done, Path(tempfile.mkdtemp()) / "insitu_4pi.h5")
+            done.saved = None
+        return done.calibration
+
+    def save_as(self, run: Run, path) -> Path:
+        from .fourpi_insitu import save
+        done = run.result["insitu"]
+        save(done, path)
+        run.result["calibration"] = done.calibration
+        run.saved = Path(path)
+        return run.saved
+
+    def pages(self, run: Run) -> list:
+        from types import SimpleNamespace
+
+        from uipsf.diagnostics.figures import unit_choices
+
+        from .fourpi_beads import MODEL_PARTS, draw_model, draw_pupils
+        from .fourpi_insitu import draw_molecules, parameter_rows
+        done = run.result["insitu"]
+        cal = self._calibration(run)
+        fit = SimpleNamespace(model=done.fit.model, shared=lambda: done.fit.shared)
+        bead = SimpleNamespace(model=done.bead[0], shared=lambda: done.bead[1])
+        return [Page("Pupils", lambda f, s, e, chosen: draw_pupils(f, fit, chosen["units"]), follows_selection=False,
+                     controls={"units": unit_choices()}),
+                Page("Bead model's pupils", lambda f, s, e, chosen: draw_pupils(f, bead, chosen["units"]),
+                     follows_selection=False, controls={"units": unit_choices()}),
+                Page("Model", lambda f, s, e, chosen: draw_model(f, cal, chosen["show"]), follows_selection=False,
+                     controls={"show": MODEL_PARTS}),
+                Page("Molecules", lambda f, s, e: draw_molecules(f, done), follows_selection=False),
+                Page("Parameters", None, follows_selection=False, table=lambda: parameter_rows(done))]
+
+    def rows(self, run: Run, marks: dict) -> list:
+        done = run.result["insitu"]
+        n = len(done.molecules)
+        learnt = n - len(done.held)
+        used = len(done.fit.kept)
+        return [(("used", used), False), (("left out as poor fits", learnt - used), True),
+                (("held out", len(done.held)), False)]
+
+    def initial_marks(self, run: Run) -> dict:
+        return {}
+
+    def mark(self, run: Run, bead: int):
+        return None
+
+    def stacks(self, run: Run):
+        return None, None
+
+    def states(self, run: Run) -> dict:
+        return {}
+
+    def positions(self, run: Run) -> list:
+        return []
+
+    def summary(self, run: Run) -> str:
+        done = run.result["insitu"]
+        if done.fit.result is None or done.fit.result.stop_reason == "cancelled":
+            return "stopped, nothing saved"
+        coherence = ", ".join(f"{float(c):.2f}" for c in done.fit.shared["fourpi.coherence"])
+        text = f"{len(done.fit.kept)} molecules learnt; coherence {coherence}"
+        if done.calibration is not None:
+            text += f"; fringe period {done.calibration.period_nm:.1f} nm"
+        gain = done.gain_nats
+        if gain is not None:
+            text += (f"; on {len(done.held)} held-out molecules {abs(gain):.1f} nats per molecule "
+                     f"{'better' if gain > 0 else 'worse'} than the bead model")
+        other = done.other_fringe
+        if other is not None:
+            text += f", {other:.0%} of them on another fringe"
+        return text
+
+
+#: what the window's *sample* box offers: what was imaged, first, before the method
+SAMPLES = ("beads in a z stack", "molecules on the coverslip in a z stack",
+           "blinking molecules in the sample (in situ)")
+
 #: what the window's *mode* box offers: the channel geometry, beside the method that makes the PSF
 MODES = ("Single channel", "Dual colour", "4Pi")
 
-METHODS = (BeadAverage(), PupilModel(), InSitu(), EllipticalGaussian())
+METHODS = (BeadAverage(), PupilModel(), InSitu(), EllipticalGaussian(), MoleculeStack(), MoleculeElliptical())
+
+#: the methods each sample offers, by key, as the method box lists them -- the first the default: for beads
+#: the pupil model (the user's, 2026-11-05), which models the PSF rather than averaging the beads' noise
+SAMPLE_METHODS = {SAMPLES[0]: ("pupil", "average", "elliptical"),
+                  SAMPLES[1]: ("molecules", "molecules elliptical"),
+                  SAMPLES[2]: ("insitu",)}
 
 #: the methods in the 4Pi mode, by the key of the method they are in the others
-FOURPI = {"average": FourPiAverage(), "pupil": FourPiPupil()}
+FOURPI = {"average": FourPiAverage(), "pupil": FourPiPupil(), "insitu": FourPiInSitu()}
+
+#: the methods that run in one channel only
+ONE_CHANNEL = ("insitu", "elliptical", "molecules elliptical")
+
+
+def by_key(key: str):
+    return next(m for m in METHODS if m.key == key)
+
+
+def methods_of(sample: str) -> tuple:
+    """The methods a sample offers, as the method box names them."""
+    return tuple(by_key(k) for k in SAMPLE_METHODS[sample])
+
+
+def sample_of(method) -> str:
+    """The sample a method (as the method box names it) learns from."""
+    return next(s for s, keys in SAMPLE_METHODS.items() if method.key in keys)
 
 
 def modes_of(method) -> tuple:
@@ -1107,10 +1657,10 @@ def modes_of(method) -> tuple:
 
 def for_mode(method, mode: str):
     """The entry that runs ``method`` in ``mode``, or None where there is none: the 4Pi variant in the 4Pi
-    mode, the method itself in the others -- except in situ (one channel, for now) and the elliptical
-    Gaussian (one channel)."""
+    mode, the method itself in the others -- except those of one channel (`ONE_CHANNEL`).  (sample, method,
+    mode) picks one entry: no entry asks which sample it is, the method does (`SAMPLE_METHODS`)."""
     if mode == "4Pi":
         return FOURPI.get(method.key)
-    if mode == "Dual colour" and method.key in ("insitu", "elliptical"):
+    if mode == "Dual colour" and method.key in ONE_CHANNEL:
         return None
     return method

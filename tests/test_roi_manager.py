@@ -5,10 +5,19 @@ import pytest
 
 from smappy.locs import Localizations
 from smappy.group import GroupSettings
-from smappy.roi_manager import Histograms
 from smappy.roi_manager.pipeline import Step, errors, merged_values
-from smappy.plugins.roi import HistogramSettings, histograms
+from smappy.plugins.histogram import HistogramSettings, region_histograms
+from smappy.region_groups import numeric_fields
 from test_roi_session import rois_of, set_bounds              # noqa: E402
+
+
+def histograms(rows):
+    """Histogram's region source on every numeric measure, as a script calls it."""
+    return region_histograms(rows, numeric_fields(rows))
+
+
+def counted(entry):
+    return int(sum(h.counts.sum() for h in entry["groups"]))
 
 
 def table(x, y=None):
@@ -45,10 +54,10 @@ def test_statistics_use_and_stale_results():
     roi.use = True
     run = p.evaluate()
     values = merged_values(run['records'][roi.id])
-    assert values['n_localizations'] == 3
+    assert values['n_locs'] == 3
     assert [step['label'] for step in run['pipeline']] == ['Localization Statistics']
-    assert values['mean_precision_nm'] == 11
-    assert values['mean_photons'] == 200
+    assert values['precision_mean_nm'] == 11
+    assert values['photons_mean'] == 200
     assert len(p.results()) == 1
     roi.comment = 'Good pore'
     assert not p.stale_steps(roi.id)
@@ -59,11 +68,11 @@ def test_statistics_use_and_stale_results():
     assert p.stale_steps(roi.id)
     assert not p.results()
     p.evaluate()
-    assert p.results()[0]['n_localizations'] == 2
+    assert p.results()[0]['n_locs'] == 2
     set_bounds(p, {'photons': (200, None)})
     assert p.stale_steps(roi.id)
     p.evaluate()
-    assert p.results()[0]['n_localizations'] == 1
+    assert p.results()[0]['n_locs'] == 1
     roi.use = False
     assert not p.results()
     assert not p.evaluate()['records']
@@ -91,13 +100,13 @@ def test_empty_and_nonfinite_measurements():
     p.add_roi(s.id, [1000, 1000])
     p.evaluate()
     rows = p.results()
-    assert rows[0]['mean_photons'] == 200
-    assert rows[1]['n_localizations'] == 0
-    assert np.isnan(rows[1]['mean_photons'])
-    hist = histograms(rows, HistogramSettings(bins=10))
-    assert hist['n_localizations']['counts'].sum() == 2
-    assert hist['mean_photons']['counts'].sum() == 1
-    assert hist['mean_photons']['missing'] == 1
+    assert rows[0]['photons_mean'] == 200
+    assert rows[1]['n_locs'] == 0
+    assert np.isnan(rows[1]['photons_mean'])
+    hist = histograms(rows)
+    assert counted(hist['n_locs']) == 2
+    assert counted(hist['photons_mean']) == 1
+    assert hist['photons_mean']['missing'] == 1
 
 
 def test_grouped_render_and_analysis_share_filters_after_regrouping():
@@ -154,13 +163,13 @@ def test_find_rings_and_blobs_review_evaluate_histogram():
         assert np.min(np.linalg.norm(centers - roi.center, axis=1)) < 15
     assert not p.find(s.id)  # repeat finding does not duplicate existing ROIs
     p.evaluate()
-    assert [row['n_localizations'] for row in p.results()] == [30] * 4
-    hist = histograms(p.results(), HistogramSettings(bins=10))
-    assert hist['n_localizations']['counts'].sum() == 4
+    assert [row['n_locs'] for row in p.results()] == [30] * 4
+    hist = histograms(p.results())
+    assert counted(hist['n_locs']) == 4
     set_bounds(p, {'photons': (2000, None)})
     assert not p.find(s.id)
     # the statistics are out of date; what the segmenter measured stays
-    assert not any('n_localizations' in row for row in p.results())
+    assert not any('photons_mean' in row for row in p.results())
 
 
 def test_a_failing_step_costs_its_columns_and_not_the_run():
@@ -229,11 +238,11 @@ def test_the_default_histograms_draw_every_number_the_statistics_gave():
     p.session.layers[0].show_grouped(False)
     p.find(s.id)
     p.evaluate()
-    drawn = histograms(p.results(), HistogramSettings(bins=10))
+    drawn = histograms(p.results())
     # and what Segment regions measured on each candidate
     from smappy.segmentation import VALUES
-    assert set(drawn) == {'n_localizations', 'mean_photons', 'median_photons',
-                          'photons_n0', 'mean_precision_nm', 'median_precision_nm',
+    assert set(drawn) == {'n_locs', 'segment.n_locs', 'photons_mean', 'photons_median',
+                          'photons_n0', 'precision_mean_nm', 'precision_median_nm',
                           'sigma_c_nm', 'on_time_frames', 'on_time_s', 'n_blinks',
                           *VALUES['disc']}
 
@@ -247,7 +256,7 @@ def test_results_live_in_a_table_per_evaluation_and_runs_are_only_a_log():
     assert 'records' not in p.runs[-1] and p.runs[-1]['regions'] == 2
     kept = p.tables['Localization Statistics']
     assert kept.ids == [a.id, b.id]
-    assert kept.columns()['n_localizations'].tolist() == [2, 1]
+    assert kept.columns()['n_locs'].tolist() == [2, 1]
     assert kept.step(a.id)['plugin'] == 'Analysis/Measure/Localization Statistics'
 
 
@@ -284,13 +293,14 @@ def test_the_region_histograms_are_a_titled_grid_and_say_which_measures_had_no_v
     """Twelve panels stacked in one column overlapped and named nothing."""
     from matplotlib.figure import Figure
     from smappy.plugins import Context
-    from smappy.plugins.roi import Histograms, grid_shape, measure_title
+    from smappy.plugins.histogram import Histogram
+    from smappy.plugins.roi import grid_shape, measure_title
     rng = np.random.default_rng(0)
     rows = [{"roi_id": i, "file_id": "", "radius_nm": float(rng.normal(50, 3)),
              "n_corners": int(rng.integers(0, 9)), "angle_deg": float(rng.uniform(0, 45)),
              "efficiency": float("nan")} for i in range(40)]
-    monkeypatch.setattr(Histograms, "rows", lambda self, ctx, s: (rows, None))
-    result = Histograms().run(Context(), HistogramSettings(bins=10))
+    monkeypatch.setattr(Histogram, "rows", lambda self, ctx, s: (rows, None))
+    result = Histogram().run(Context(), HistogramSettings(source="regions"))
     assert "no values for efficiency" in result.text
     figure = Figure()
     result.plot.draw(figure)
@@ -298,3 +308,47 @@ def test_the_region_histograms_are_a_titled_grid_and_say_which_measures_had_no_v
     assert titles == ["radius (nm)", "n corners", "angle (°)"]
     assert grid_shape(12) == (3, 4) and grid_shape(4) == (2, 2)
     assert measure_title("sigma_c_nm") == "sigma c (nm)"
+
+
+def test_the_panes_draw_every_visible_layer_of_the_file_as_the_main_view_does():
+    from smappy.layer_state import render_panels
+    from smappy.render import FieldOfView
+    p, a = rois_of(table(np.arange(7) * 10.0), table([0.0, 5.0]), filters={})
+    b = p.source_of(1)
+    session = p.session
+    first_layer = session.layers[0]
+    first_layer.set_files(None)                 # both layers show both files
+    second = session.add_layer(like=0)
+    second.set_ranges({'photons': (500, None)})
+    p.sync()
+
+    first, other = p.view(a.id)
+    assert first.visible and other.visible
+    # each layer its own bounds over this file's rows alone
+    assert first.indices.tolist() == list(range(7))
+    assert other.locs['photons'][other.indices].tolist() == [500, 600, 700]
+    assert len(p.view(b.id)[1].indices) == 0
+
+    # the picture is the layers added up, as the main view adds them
+    fov = FieldOfView.fit((-10, 70), (-10, 10), 80, 20)
+    (rgb,), _ = render_panels(p.view(a.id), fov)
+    alone = first.image(fov, white_background=False)[0]
+    assert rgb.sum() > np.clip(alone, 0, 1).sum()
+
+    # a bound moved in the main view follows on sync; a hidden layer is left out
+    second.set_ranges({'photons': (700, None)})
+    p.sync()
+    other = p.view(a.id)[1]
+    assert other.locs['photons'][other.indices].tolist() == [700]
+    second.visible = False
+    assert not p.view(a.id)[1].visible
+
+    # a layer that shows the other file alone is not drawn over this one's
+    # ROIs; with none left, the layer the ROIs follow is drawn regardless
+    second.visible = True
+    second.set_files([1])
+    assert not p.view(a.id)[1].visible and p.view(b.id)[1].visible
+    first_layer.set_files([1])
+    first, other = p.view(a.id)
+    assert first.visible and not other.visible
+    assert first.locs['x_nm'][first.indices].tolist() == list(np.arange(7) * 10.0)

@@ -35,7 +35,7 @@ is for working with the localizations.
 
 The layers and the 3D view are serialised once, here, for two uses: the
 handoff, and the session block a saved file carries (`session_block`,
-`/gui/session`) for *File > Open and restore* to put back (`gui.restore`).
+`/gui/session`) for *File > Restore saved session* to put back (`gui.restore`).
 """
 from __future__ import annotations
 
@@ -73,6 +73,18 @@ def _plain(value):
     if isinstance(value, Path):
         return str(value)
     return value
+
+
+def _carried_out(metadata: dict) -> dict:
+    """The calibration the table was fitted with is bytes (`io.embedded`): base64 in the JSON."""
+    from .io.embedded import plain
+    return plain(metadata)
+
+
+def _carried_in(metadata: dict) -> dict:
+    """`_carried_out` undone."""
+    from .io.embedded import unplain
+    return unplain(metadata)
 
 
 def _json_default(value):
@@ -130,6 +142,7 @@ def layer_states(session) -> list:
             "name": layer.name, "visible": bool(layer.visible),
             "grouped": bool(layer.grouped),
             "bounds": {f: [lo, hi] for f, (lo, hi) in ranges.items()},
+            "inverted": sorted(layer.inverted),
             "files": None if layer.files is None else list(layer.files),
             "render": _plain(layer.state.settings),
             "display": _plain(layer.get_display()),
@@ -174,6 +187,7 @@ def apply_layers(session, configs) -> None:
         return
     session.set_layer_configs([{"grouped": c.get("grouped"),
                                 "bounds": c.get("bounds") or {},
+                                "inverted": c.get("inverted") or [],
                                 "files": c.get("files")} for c in locs_configs])
     locs_layers = [l for l in session.layers if not l.is_image]
     for layer, config in zip(locs_layers, locs_configs):
@@ -256,7 +270,7 @@ BLOCK_VERSION = 1
 
 def session_block(session, view=None, projection=None, windows=None) -> Dict[str, Any]:
     """What a saved file needs beyond its table, ROIs and tabs to bring the
-    session back (*File > Open and restore*): the layers, the merge settings,
+    session back (*File > Restore saved session*): the layers, the merge settings,
     the 3D view, and -- from the GUI -- the 2D view's range and the windows.
     The table's metadata, files and results are in the file already."""
     return {
@@ -283,11 +297,105 @@ def apply_session_block(session, block: Optional[Dict[str, Any]]) -> None:
     apply_view_state(session, block.get("view3d"))
 
 
+# --------------------------------------------- copy and paste of settings
+#: the key that marks clipboard text as copied settings, and their version
+SETTINGS_KEY = "smappy settings"
+
+
+def view_settings(session) -> Dict[str, Any]:
+    """How the localization layers are drawn and filtered, and the merge
+    settings, to put onto another dataset (*Edit > Copy settings* with
+    the Render tab in front).
+
+    Comparing many positions of one sample means many instances, each a
+    file, each to be set up the same way; the clipboard is shared between
+    them, so a copy here and a paste there is all it takes.  Only what
+    describes the looking, not the data: no view range (the positions
+    differ), no image layers (their images are this file's), no ROIs.  The
+    layers' file restrictions go along, but `apply_view_settings` keeps them
+    only where the other session has as many files.
+    """
+    return {SETTINGS_KEY: VERSION,
+            "n_files": len(session.files),
+            "layers": [c for c in layer_states(session) if c.get("kind", "locs") != "image"],
+            "group_settings": _plain(session.group_settings)}
+
+
+def plugin_settings(entries) -> Dict[str, Any]:
+    """A plugin's settings to put into another instance (*Edit > Copy
+    settings* with its section or window in front): ``entries`` are
+    ``(path, values, instance_id)``, the values by dotted name as a form
+    saves them.  The id finds the same pinned instance in a window started
+    from the same GUI file; elsewhere the path finds the plugin."""
+    return {SETTINGS_KEY: VERSION,
+            "plugins": [{"plugin": path, "id": ident or "", "values": _plain(values)}
+                        for path, values, ident in entries]}
+
+
+def settings_text(settings: Dict[str, Any]) -> str:
+    """Settings as the text the clipboard holds: JSON, so it can be kept in
+    a text file and pasted from there."""
+    return json.dumps(settings, indent=1, default=_json_default)
+
+
+def view_settings_text(session) -> str:
+    """`view_settings` as the text the clipboard holds."""
+    return settings_text(view_settings(session))
+
+
+def parse_view_settings(text: Optional[str]) -> Optional[Dict[str, Any]]:
+    """The settings ``text`` holds, or None if it is not copied settings --
+    whatever else the user copied last."""
+    try:
+        settings = json.loads(text or "")
+    except ValueError:
+        return None
+    if not isinstance(settings, dict) or SETTINGS_KEY not in settings:
+        return None
+    if not isinstance(settings.get("layers"), list) \
+            and not isinstance(settings.get("plugins"), list):
+        return None
+    return settings
+
+
+def apply_view_settings(session, settings: Dict[str, Any]) -> None:
+    """Make ``session``'s localization layers those ``settings`` describe,
+    as many as there were; its image layers stay where they are.  A bound on
+    a column this table lacks is dropped (`Session.set_layer_configs`)."""
+    from .group import GroupSettings
+    if not isinstance(settings.get("layers"), list):
+        return                          # a plugin's settings: the GUI's to put
+    if settings.get("group_settings"):
+        group = _from_plain(GroupSettings, settings["group_settings"])
+        if group != session.group_settings:
+            session.set_group_settings(group)
+    pasted = [dict(c) for c in settings.get("layers") or []]
+    if not pasted:
+        return
+    # file numbers mean the same thing only between sessions with as many
+    # files -- otherwise a layer of "file 2" would show nothing
+    if settings.get("n_files") != len(session.files):
+        for config in pasted:
+            config["files"] = None
+    # the pasted layers in the slots this session's localization layers
+    # have, the image layers between them kept; extra ones go at the end
+    configs, queue = [], iter(pasted)
+    for config in layer_states(session):
+        if config.get("kind", "locs") == "image":
+            configs.append(config)
+        else:
+            nxt = next(queue, None)
+            if nxt is not None:
+                configs.append(nxt)
+    configs.extend(queue)
+    apply_layers(session, configs)
+
+
 def session_state(session, gui_state=None, view=None) -> Dict[str, Any]:
     """Everything the new instance opens with, but the table's columns."""
     return {
         "version": VERSION,
-        "metadata": _plain(session.file_metadata()),
+        "metadata": _carried_out(_plain(session.file_metadata())),
         "files": [_plain(f.to_dict()) for f in session.files],
         "results": _plain(session.results),
         "layers": layer_states(session),
@@ -472,7 +580,7 @@ def receive(path) -> Tuple[Localizations, Dict[str, Any]]:
     finally:
         block.close()
     path.unlink(missing_ok=True)
-    return Localizations(columns, dict(state.get("metadata") or {})), state
+    return Localizations(columns, _carried_in(dict(state.get("metadata") or {}))), state
 
 
 def take(path, group_settings=None, progress=None):

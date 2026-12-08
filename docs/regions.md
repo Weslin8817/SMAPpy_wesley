@@ -14,8 +14,9 @@ annotates and organises ROIs; it is not the only place they can be measured.
 
 * **An ROI** (`roi_manager.core.ROI`, kept by the session's `ROIProject`,
   `Session.rois`, which takes its data, filters and grouping from the
-  session).  Its shape is a `regions.Region` (rect, polygon, line, circle):
-  its own polygon, or the project's circle or square of `size_nm` round its
+  session).  Its shape is a `regions.Region` (rect, polygon, line, circle,
+  ellipse): its own polygon or ellipse (`ROI.ellipse`, centre, semi-axes and
+  tilt, held exactly), or the project's circle or square of `size_nm` round its
   centre, worked out when asked for (`ROI.region`) so that changing the
   project's shape is one edit for every ROI.  Its named *lines*
   (`ROI.lines`, names from `ROIProject.line_names`), keywords, *use*,
@@ -30,8 +31,9 @@ annotates and organises ROIs; it is not the only place they can be measured.
   is given once and never reused, so ROI 5 stays 5 in the list, in a
   `roi_id` column and in the results after ROI 3 is deleted.
   An ROI is a filter more than a shape: its rows are its shape narrowed by
-  `ROI.ids` (``{column: id}``), `ROI.frames` and `ROI.z` (``[low, high]``,
-  either end open) -- or, with `ROI.spatial` off, its id alone, which is
+  `ROI.ids` (``{column: id}``) and `ROI.ranges` (``{attribute: [low,
+  high]}``, either end open; `ROI.frames` and `ROI.z` the ``frame`` and
+  ``z_nm`` ones, the attributes offered `ROIProject.range_columns`) -- or, with `ROI.spatial` off, its id alone, which is
   how a track is an ROI (*Segment regions*, *from an id column*, *its id
   alone*): its localizations, and not the tracks crossing its path, which a
   shape round it would take in (`ROIProject.members`, `core.narrow`; the
@@ -44,8 +46,8 @@ annotates and organises ROIs; it is not the only place they can be measured.
 * **An id column** (`region_runs.ColumnRegions`; `ROIRegions` is the same
   interface over the ROIs, and `regions_of` picks one): one sort splits the table
   (`split_ids`).  Any integer column serves -- `cluster_id`, `roi_id`,
-  `channel`.  An id of 0 or below (DBSCAN's noise), or NaN, is in no region
-  and is never measured.
+  `tid`.  Every value is an id, 0 included; -1 (DBSCAN's noise, `ids.NONE`)
+  or NaN is in no region and is never measured.
 
 **Membership is the region alone**; each layer's filter then applies inside
 it, and a region left with nothing is not measured.  ROIs may overlap, so an
@@ -65,7 +67,15 @@ the region where the drawn ROI would be** (`ROIProject.region_context`,
 `ColumnRegions.tables`).  `ctx.locs` is the region's rows of the table the
 layer shows, `ctx.table(i)` and `ctx.layer_selection(i)` each layer cut to
 the region with its own filter, `ctx.region` the ROI's shape (None for a
-cluster), `ctx.region_id` the region's id.  No drawn ROI or 3D slab narrows
+cluster), `ctx.region_id` the region's id.  In an ROI, `ctx.frame` is its
+own frame (`regions.SiteFrame`: its centre and its angle, whether or not
+the ROI manager shows it turned -- *rotate* is a way of looking, and must
+not change what is measured), and every table carries it as `x_site_nm` /
+`y_site_nm` beside the absolute `x_nm` / `y_nm` -- SMAP's `xnmrot`; a
+rotated project's square turns with the ROI's angle.  The angle is set by
+hand, by the segmenter that made the ROI (a site's `angle`,
+`ROIProject.add_site`) or by *Write results* (to the ROIs) from a measured column, as are an ROI's ranges, lines, keywords and centre;
+`ROI.set_by` says which (`{"angle": "hand"}`), and a method leaves one set by hand alone.  No drawn ROI or 3D slab narrows
 it.  A layer's grouped table is cut too -- for an ROI by its shape, for an
 id column through `group_id`, so a blink whose localizations fall in two
 regions is in both.  Whether a plugin measures per layer or several layers
@@ -155,6 +165,25 @@ per-localization arrays, which would be the table again.  Off, a figure
 comes back by running the step on that region again, which gives the same
 figure since the row is signed with what made it.
 
+**What a chain measured is browsed as it ran** (`ROIProject.groups`,
+`browse_steps`; the plan and its reasons in `docs/region-runs-plan.md`).
+Every run on the ROIs is logged (`ROIProject.runs`: its steps, which of
+them changed the table, and who ran it -- ``"NPC Analysis / each pore"``
+for a chain's block, `ChainPlugin.run` handing the chain's name to it).  A
+row whose label is not one of the project's own steps belongs to the
+newest run with its step, and the run's name is its group: the Regions tab
+shows a folded section per group (`gui/region_groups.py`) with each step's
+state for the selected ROI, a *draw* tick per step (`navigation["draw"]`,
+by the group's name), *Measure all* (`measure_group`) and *Add to
+per-region steps* (`adopt_group`).  A group's tab in the ROI results window
+is drawn by running that run's steps as their own block in their own
+scratch table -- a measurement after a filter drawn after the same filter
+-- never mixed with the project's steps; selecting an ROI never measures a
+group, *Measure this ROI* does, storing and logging only the group's own
+results under its name.  Copying a chain's block into the project's own
+was rejected: a chain would rewrite the user's steps, and two chains or a
+user's step would collide on labels.
+
 ## Where results live, and how they are read
 
 Two stores, and both stay, because what differs is ownership:
@@ -162,7 +191,12 @@ Two stores, and both stay, because what differs is ownership:
 * **`ROIProject.tables`** -- per ROI, one table per evaluation name.  An ROI
   is edited alone, so its row is checked alone: `ROIProject.evaluations(roi)`
   is what still describes it (its file, place, every layer's filters and
-  grouping, and the step).  The name makes the evaluation: the same plugin
+  grouping, and the step -- with, for a step after one that changed the
+  table, that step too, checked against the logged run that made the row,
+  `_row_state`); `ROIProject.stored(roi)` is every row, current or not,
+  which shows a stale chain result as stale rather than not at all.  The
+  log keeps only the runs that could have made a stored row
+  (`kept_runs`, on save and load).  The name makes the evaluation: the same plugin
   renamed and run with other settings is a second evaluation beside the
   first; run again under its old name, it replaces the old numbers.  Rows of
   removed ROIs stay until a save, so an undo brings an ROI back with them.
@@ -171,7 +205,7 @@ Two stores, and both stay, because what differs is ownership:
   a new table, a new clustering -- so a table is current or not as a whole:
   one signature per step and table (`region_runs.column_inputs`), which is why
   checking 10^5 clusters costs one digest.  A plugin that measures every
-  region at once (*Id statistics*) hands its table back whole
+  region at once (*Region statistics*) hands its table back whole
   (`Result.id_regions`), made by `region_runs.column_table`, which signs
   it as a block's run would -- so it is current, and goes out of date, on
   the same terms.
@@ -229,7 +263,7 @@ To colour localizations by what was measured in their region, to compute
 with it per localization, or to compare two filters in two layers, a
 region's number is written onto its rows as a column
 (`region_runs.write_values`): by *write values* on a block, at the end of
-every run so a chain keeps it current, or by *Regions to column* for results
+every run so a chain keeps it current, or by *Write results* (to the localizations) for results
 already there, the ROIs' own numbers (`roi_id`) among them.  NaN outside any
 region or where the region has no value; where ROIs overlap, the last, the
 first or the mean (*any* is for write back, and refused here).  Everything that reads a column then works on it: each layer's
@@ -250,7 +284,7 @@ not narrow a region's measurement.
 
 ## Clusters
 
-A clusterer writes **`cluster_id`** (1, 2, ... by size, 0 for none) and
+A clusterer writes **`cluster_id`** (1, 2, ... by size, -1 for none) and
 **`n_in_cluster`** onto every localization, as recipes with the rule `max`
 so a blink keeps its cluster (`plugins/clusters.py`, *Find clusters*: DBSCAN,
 Voronoi or HDBSCAN).  Filtering
@@ -265,10 +299,11 @@ square on its centre.
 
 ```
 Analysis/Measure/...                every measurement: on the view, per ROI, per cluster
-Analysis/Regions/Segment regions    ROIs: a circle template (ring, disc), beads, an id column, a file
+Analysis/Regions/Segment regions    ROIs: a circle template (ring, disc), beads, an id column, a file, like examples
 Analysis/Regions/Find clusters      DBSCAN, Voronoi or HDBSCAN (cluster_id)
-Analysis/Regions/Summarize/...      Histograms, Curves, NPC labelling efficiency, qPAINT: read a region table
-Analysis/Regions/Regions to column  what was measured per region onto the table
+Analysis/Regions/Summarize/...      Curves, Compare groups, NPC labelling efficiency, qPAINT: read a region table
+Analysis/Measure/Histogram          source "region results": the histograms of a region table
+Analysis/Regions/Write results  what was measured per region onto the table or the ROIs
 Analysis/Regions/Filter regions     keep the regions whose results pass: one flag, region_filter
 Analysis/Regions/Average ROIs       the used ROIs centred, turned and superimposed: a new file
 Analysis/Regions/Workflow/...       NPC Analysis, a shipped chain with a block

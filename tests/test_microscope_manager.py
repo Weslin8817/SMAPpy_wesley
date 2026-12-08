@@ -29,11 +29,16 @@ def app():
 
 @pytest.fixture
 def config(tmp_path, monkeypatch):
+    from smappy import config as settings
     monkeypatch.setenv("SMAPPY_CONFIG_DIR", str(tmp_path / "config"))
+    settings.load(reload=True)
     camera_db.database(reload=True)
     microscope_db.database(reload=True)
     yield tmp_path / "config"
     monkeypatch.undo()
+    # a fit's file recognised here is the "last used" microscope (`config`, cached): read the session's
+    # again, or a later test of an unrecognised file is given it as a stand-in
+    settings.load(reload=True)
     camera_db.database(reload=True)
     microscope_db.database(reload=True)
 
@@ -77,7 +82,8 @@ def test_the_manager_shows_an_entry_as_tables_and_reads_it_back(app):
         shipped = microscope_db.database().get(name)
         manager.load(name)
         back = manager.entry().to_dict()
-        for part in ("identify", "devices", "parameters", "channels", "camera", "versions"):
+        for part in ("identify", "devices", "parameters", "channels", "camera", "versions",
+                     "objective", "filters", "main_channel", "layout", "pupils"):
             assert back.get(part) == shipped.to_dict().get(part), (name, part)
     manager.close()
 
@@ -90,9 +96,7 @@ def test_the_manager_checks_the_entry_against_a_file_as_it_is_edited(app, tmp_pa
     shown = {manager.result.item(r, 0).text(): manager.result.item(r, 1).text()
              for r in range(manager.result.rowCount())}
     assert shown["device: 3DA"] == "on" and shown["pixel_nm"] == "127 × 116"
-    table = manager.tables["parameters"]
-    row = next(r for r in range(table.rowCount()) if table.item(r, 0).text() == "NA")
-    table.item(row, 2).setText("1.3")                        # checked again at once
+    manager.objective["NA"].setText("1.3")                   # checked again at once
     shown = {manager.result.item(r, 0).text(): manager.result.item(r, 1).text()
              for r in range(manager.result.rowCount())}
     assert shown["NA"] == "1.3"
@@ -115,18 +119,19 @@ def test_saving_writes_the_users_file_and_keeps_the_old_entry_dated(app, config)
     from smappy.gui.microscope_editor import MicroscopeManager
     manager = MicroscopeManager()
     manager.load("M2")
-    table = manager.tables["parameters"]
-    row = next(r for r in range(table.rowCount()) if table.item(r, 0).text() == "NA")
-    table.item(row, 2).setText("1.45")
+    manager.objective["NA"].setText("1.45")
     manager.until.setText("2026-10-01")
     assert manager.save()
     stored = json.loads((config / "microscopes.json").read_text())["microscopes"]
     assert [m["name"] for m in stored] == ["M2"]
-    assert stored[0]["parameters"]["NA"] == 1.45
+    assert stored[0]["objective"]["NA"] == 1.45
+    # the arrangement and the mirror, read back from the channels tab
+    assert stored[0]["main_channel"] == "transmitted"
+    assert stored[0]["channels"]["reflected"]["mirror"] == "x"
     # the Evolve setup it shipped with, then what this save replaced
     assert stored[0]["versions"][0]["camera"] == "Evolve 1"
-    assert stored[0]["versions"][-1] == {"until": "2026-10-01", "parameters": {"NA": 1.43}}
-    assert microscope_db.database().get("M2").parameters["NA"] == 1.45
+    assert stored[0]["versions"][-1] == {"until": "2026-10-01", "objective": {"NA": 1.43}}
+    assert microscope_db.database().get("M2").objective["NA"] == 1.45
     assert "(yours)" in manager.entries.currentItem().text()
     manager.close()
 
@@ -161,7 +166,8 @@ def test_the_found_microscope_shows_its_rows_and_offers_a_choice(app):
 def test_psf_calibration_names_the_stacks_microscope_and_takes_one_chosen(app, tmp_path, config):
     from smappy.calibrate.psf_window import PSFCalibrationWindow
     window = PSFCalibrationWindow()
-    tags = {k: v for k, v in M2_BEADS.items() if k != "Focus-lock-Serial ID"}
+    window.method_box.setCurrentText("bead average")      # reads no optics: unrecognised, nothing missing
+    tags = {k: v for k, v in M2_BEADS.items() if k != "Luxx638-Serial Number"}
     window.add_paths([a_tiff(tmp_path / "beads_MMStack.ome.tif", tags)])
     form = window.optics_form
     assert form.title == "no microscope recognised" and form.status == "unrecognised"
@@ -258,7 +264,7 @@ def test_the_menu_opens_the_manager(app, config):
 
 # ------------------------------------------- a missing value blocks only what reads it
 
-def test_a_gaussian_fit_runs_without_the_optics_a_psf_model_needs(app, tmp_path):
+def test_a_gaussian_fit_runs_without_the_optics_a_psf_model_needs(app, tmp_path, config):
     """No NA, no emission, a lens in no known state: the fit only needs the camera."""
     from smappy.plugins.fit import GaussianFit
     tags = dict(M2_BEADS, **{"Servos-Position1": "abc"})          # 3DA reads nothing
@@ -275,9 +281,10 @@ def test_a_gaussian_fit_runs_without_the_optics_a_psf_model_needs(app, tmp_path)
 
 # ------------------------------------------- in situ's start astigmatism, from the entry
 
-@pytest.mark.parametrize("tags, expected", [(M2_BEADS, 62.0), (M2_MOVIE, 0.0), (M2_EVOLVE, -73.0)])
+@pytest.mark.parametrize("tags, expected", [(M2_BEADS, 59.119), (M2_MOVIE, 0.0), (M2_EVOLVE, -73.0)])
 def test_in_situ_starts_from_the_astigmatism_of_the_microscopes_3d_lens_state(tmp_path, config, tags, expected):
-    # the iXon's sign, the Evolve's mounted turned by 90 degrees the other; the lens out none
+    # the iXon's from the pupil shipped with M2 (its beads of 260829); the Evolve's, mounted turned by 90
+    # degrees, the other sign, from the entry -- the iXon's pupil is not the Evolve's; the lens out none
     from smappy.calibrate.insitu_run import InSituModelSettings, start_astigmatism
     from smappy.io.tiff import open_stack
     from smappy.plugins.fit import CameraSettings
@@ -290,12 +297,13 @@ def test_the_astigmatism_field_shows_only_when_neither_the_entry_nor_a_start_mod
                                                                                             config):
     from smappy.calibrate.psf_window import PSFCalibrationWindow
     window = PSFCalibrationWindow()
-    window.method_box.setCurrentText("in situ (blinking molecules)")
+    window.sample_box.setCurrentText("blinking molecules in the sample (in situ)")
     window._ask = lambda box: None
     form = window.insitu_form
     window.add_paths([a_tiff(tmp_path / "movie_MMStack.ome.tif", M2_BEADS)])
     field = form.fields["astigmatism_nm"]
-    assert field.widget.text() == "62" and form.labels["astigmatism_nm"].styleSheet() == ""
+    # the shipped pupil's, over the entry's 62
+    assert field.widget.text() == "59.119" and form.labels["astigmatism_nm"].styleSheet() == ""
     assert not form.more_section.button.isChecked()                     # under more, closed
     # a start model: the field is not used, so not shown
     window.start_form.set_values({"start_from": str(tmp_path / "m.uipsf.h5")})
@@ -332,17 +340,21 @@ def test_a_kept_pupil_is_found_for_files_taken_in_the_same_lens_state_and_surviv
         return CameraSettings().resolve(source, require=False)
     beads = scope(M2_BEADS, "beads")
     key, path = microscope_db.keep_pupil(beads.microscope, PUPIL)
-    assert key == "3DA: on" and path == microscope_db.user_file()
+    assert key == "3DA: on \u00b7 far red" and path == microscope_db.user_file()   # by lens and colour
     assert microscope_db.pupil_of(beads.microscope)["phase_nm"]["11"] == 21.0
     assert microscope_db.pupil_of(scope(M2_MOVIE, "movie").microscope) is None      # the lens out
     # in situ's start astigmatism: the pupil's, over the entry's +62
     assert start_astigmatism(InSituModelSettings(), beads)[0] == 58.0
-    # the entry before is kept, dated; an edit in the manager carries the pupil through
+    # no version for it: the objective's pupil holds for the files taken before it was kept too
     entry = microscope_db.database().get("M2")
-    assert entry.versions[-1]["pupils"] == {"3DA: on": None}
+    assert all("pupils" not in v for v in entry.versions)
+    assert microscope_db.pupil_of(scope(M2_BEADS, "again").microscope)["phase_nm"]["11"] == 21.0
+    # a red file with the lens in does not take the far-red model; a far-red one does
+    assert entry.pupil_for({"3DA": "on"}, 600.0) is None
+    assert entry.pupil_for({"3DA": "on"}, 700.0)["gamma"] == 0.36
     manager = MicroscopeManager()
     manager.show_entry(entry)
-    assert "3DA: on" in manager.pupils_label.text()
+    assert manager.pupil_table.item(0, 0).text() == "3DA: on \u00b7 far red"
     assert manager.entry().pupils == entry.pupils
     manager.close()
 
@@ -357,7 +369,7 @@ def test_gamma_is_the_microscope_s_whatever_its_3d_lens_and_from_its_nearest_col
         return CameraSettings().resolve(open_stack(a_tiff(tmp_path / f"{name}_MMStack.ome.tif", tags)),
                                         require=False).microscope
     beads, movie = scope(M2_BEADS, "beads"), scope(M2_MOVIE, "movie")
-    assert microscope_db.gamma_of(movie, 676.0) == (None, None, "")
+    assert microscope_db.gamma_of(movie, 676.0) == (0.2017, None, "M2's kept pupil at 700 nm")    # shipped
     microscope_db.keep_pupil(beads, PUPIL)
     assert microscope_db.pupil_of(movie) is None                       # its pupil follows the lens, γ not
     assert microscope_db.gamma_of(movie, 680.0) == (0.36, None, "M2's kept pupil at 676 nm")
@@ -388,3 +400,131 @@ def test_a_pupil_without_its_kind_is_neither_kept_nor_found(app, tmp_path, confi
     entry = copy.deepcopy(microscope_db.database().get("M2"))           # not the cached database's
     entry.pupils["3DA: on"] = old
     assert entry.pupil_for({"3DA": "on"}) is None
+
+
+# ------------------------------------------------------------- the third round's tabs
+
+def test_the_channels_are_drawn_on_the_chip_where_the_fitters_cut_them():
+    from matplotlib.figure import Figure
+    from smappy.gui.microscope_editor import draw_channels
+    m2 = microscope_db.database().get("M2")
+    ax = Figure().add_subplot()
+    draw_channels(ax, m2, "iXon 1", (100, 0, 64, 32), np.zeros((32, 64)))
+    (main, other) = ax.patches
+    # the transmitted arm on the right half of the frame, the main one; its corner on the chip
+    assert (main.get_x(), main.get_width()) == (131.5, 32) and other.get_x() == 99.5
+    labels = [t.get_text() for t in ax.texts]
+    assert labels == ["transmitted (main)", "reflected, mirrored x"]
+    # a 4Pi's regions need no file: they are on the chip already
+    ax = Figure().add_subplot()
+    draw_channels(ax, microscope_db.database().get("4Pi-SMS example"))
+    assert [p.get_x() + 0.5 for p in ax.patches] == [93, 469, 1409, 1769]
+    # a split without a file says what it needs instead
+    ax = Figure().add_subplot()
+    draw_channels(ax, m2, "iXon 1")
+    assert not ax.patches and "check with a file" in ax.texts[0].get_text()
+
+
+def test_the_manager_draws_the_split_on_the_files_frame_as_it_is_edited(app, tmp_path):
+    from smappy.gui.microscope_editor import MicroscopeManager
+    manager = MicroscopeManager(path=a_tiff(tmp_path / "beads.ome.tif", M2_BEADS))
+    manager.load("M2")
+    assert len(manager.channels_figure.axes[0].patches) == 2
+    assert not manager.layout_choice.isEnabled()             # the arms' sides say the split
+    table = manager.tables["channels"]
+    table.item(0, 4).setText("10 0 22 32")                   # the arms placed: drawn again there
+    table.item(1, 4).setText("0 0 10 32")
+    main = manager.channels_figure.axes[0].patches[0]
+    assert (main.get_x(), main.get_width()) == (9.5, 22)
+    assert manager.entry().channels[0].region == [10, 0, 22, 32]
+    table.item(0, 2).setText("left")                         # a side its region contradicts: said
+    assert "by its region" in manager.channels_figure.axes[0].texts[0].get_text()
+    manager.close()
+
+
+def test_a_versions_day_is_moved_and_a_version_removed_where_it_is_saved(app, config):
+    from smappy.gui.microscope_editor import MicroscopeManager
+    manager = MicroscopeManager()
+    manager.load("M2")
+    assert manager.version_table.item(0, 0).text() == "2026-07-15"
+    assert "camera" in manager.version_table.item(0, 1).text()
+    manager.version_table.item(0, 0).setText("2026-07-20")
+    assert manager.save()
+    stored = json.loads((config / "microscopes.json").read_text())["microscopes"][0]
+    assert [v["until"] for v in stored["versions"]] == ["2026-07-20"]
+    manager.version_table.selectRow(0)
+    manager.remove_version()
+    assert manager.save()
+    assert microscope_db.database().get("M2").versions == []
+    manager.version_table.setRowCount(0)
+    manager.close()
+
+
+def test_a_day_that_is_not_one_is_refused_before_saving(app, config):
+    from smappy.gui.microscope_editor import MicroscopeManager
+    manager = MicroscopeManager()
+    manager.load("M2")
+    manager.version_table.item(0, 0).setText("July")
+    assert manager.save() is None and "not a day" in manager.message.text()
+    manager.close()
+
+
+def test_a_kept_pupil_is_drawn_and_can_be_dropped(app):
+    from smappy.gui.microscope_editor import MicroscopeManager, pupil_phase
+    pupil = {"kind": "minimal", "phase_nm": {"6": 50.0}, "gamma": 0.3}
+    # Noll 6 is sqrt(6) rho^2 cos(2 phi): 50 nm of it is 122 nm at the rim along x, -122 along y
+    phase = pupil_phase(pupil, size=65)
+    assert phase[32, 64] == pytest.approx(50 * 6 ** 0.5) and phase[64, 32] == pytest.approx(-50 * 6 ** 0.5)
+    assert np.isnan(phase[0, 0])
+    entry = microscope_db.Microscope(name="test", pupils={"3DA: on · far red": pupil})
+    manager = MicroscopeManager()
+    manager.show_entry(entry)
+    assert "Z6 +50" in manager.pupil_figure.axes[0].get_title()
+    manager.pupil_table.selectRow(0)
+    manager.remove_pupil()
+    assert manager.entry().pupils == {}
+    manager.close()
+
+
+def test_the_filters_tab_types_a_band_and_names_what_no_name_gives(app):
+    from PySide6.QtWidgets import QTableWidgetItem
+    from smappy.gui.microscope_editor import MicroscopeManager, unnamed_filters
+    entry = microscope_db.Microscope.from_dict({
+        "name": "test",
+        "devices": {"wheel": {"tag": "Wheel-Label", "states": {"676/37": "1", "665LP": "2"}}},
+        "channels": {"transmitted": {"filter": "wheel"}}})
+    assert unnamed_filters(entry) == ["665LP"]
+    manager = MicroscopeManager()
+    manager.show_entry(entry)
+    assert "665LP" in manager.unnamed.text()
+    table = manager.tables["filters"]
+    table.insertRow(0)
+    for column, text in enumerate(["665LP", "", "665", "720"]):
+        table.setItem(0, column, QTableWidgetItem(text))
+    assert manager.entry().filters == {"665LP": {"band_nm": [665.0, 720.0]}}
+    assert manager.unnamed.text() == ""
+    manager.close()
+
+
+def test_the_fitters_channels_part_is_one_line_on_the_microscope_and_its_fields_by_hand(tmp_path, config):
+    from smappy.plugins.fit import SplineFit
+    plugin = SplineFit()
+    settings = plugin.Settings()
+    settings.source.path = a_tiff(tmp_path / "beads.ome.tif", M2_BEADS)
+    settings.channels.split = "two channels"
+    state = plugin.describe(None, settings)
+    said = "M2's: right-left mirrored, main right, the frame halved"
+    assert state.titles["channels"] == "two channels, " + said
+    assert state.hints["channels.layout"] == said
+    # the main channel a choice on the microscope's too, its two halves offered: the split is not
+    assert state.shown["channels.main_channel"] and not state.shown["channels.split_position"]
+    assert state.choices["channels.main_channel"] == [("microscope", "the microscope's (right)"),
+                                                      "left", "right"]
+    settings.channels.main_channel = "left"                    # the dyes swapped
+    state = plugin.describe(None, settings)
+    assert state.titles["channels"] == ("two channels, M2's: right-left mirrored, main left, "
+                                        "swapped, the frame halved")
+    settings.channels.layout, settings.channels.main_channel = "up-down", "lower"
+    state = plugin.describe(None, settings)
+    assert state.titles["channels"] == "two channels, up-down, main lower"
+    assert state.shown["channels.main_channel"] and state.shown["channels.split_position"]

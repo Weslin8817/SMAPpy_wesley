@@ -24,9 +24,10 @@ from PySide6.QtWidgets import (QApplication, QDoubleSpinBox, QFileDialog, QGraph
 from ..layer_state import LayerSnapshot, render_panels, snapshot_layers
 from ..picture import (FrameSource, ViewFrame, bar_label, colour_bar_labels, colour_scales,
                        nice_below, nice_step)
-from ..regions import Region
+from ..regions import Region, readable
 from ..render import FieldOfView, axis_unit
 from ..session import Session
+from ..tracking.columns import NoTracks
 from . import folders
 from .widgets import CompactSpinBox
 
@@ -68,6 +69,9 @@ atexit.register(stop_render_threads)
 # outline stays equally readable at any zoom.
 ROI_PEN = pg.mkPen((255, 255, 0), width=2)
 ROI_HALO_PEN = pg.mkPen((0, 0, 0, 200), width=5)
+#: a freehand outline takes a corner every this many screen pixels of the drag: smooth to the eye,
+#: and a polygon the ROI manager can still edit corner by corner
+FREEHAND_STEP_PX = 6
 DRAW_PEN = pg.mkPen((255, 255, 0), width=2, style=Qt.DashLine)
 DRAW_HALO_PEN = pg.mkPen((0, 0, 0, 200), width=5)
 
@@ -160,8 +164,10 @@ class RenderWorker(QObject):
             # Always answer.  Returning in silence left the view waiting for
             # this render forever, so it never asked for another: one failure
             # -- a layer that cannot be drawn -- and the image stayed black
-            # for good.
-            traceback.print_exc()
+            # for good.  A table without tracks in the tracks mode is the
+            # data's state, said over the picture: no traceback for it.
+            if not isinstance(e, NoTracks):
+                traceback.print_exc()
             self.failed.emit(f"{type(e).__name__}: {e}", generation)
             return
         self.done.emit(result, generation)
@@ -189,6 +195,7 @@ class PanelJob:
 class RenderView(QWidget):
     render_requested = Signal(object, int)  # a `PanelJob`, generation
     render_failed = Signal(str)             # shown by the window, not swallowed
+    roi_dragged = Signal(object)            # the ROI as it is dragged, a `Region`
 
     def __init__(self, session: Session, parent=None):
         super().__init__(parent)
@@ -242,7 +249,7 @@ class RenderView(QWidget):
         self.frame_source = FrameSource()
         session.view_frames["2D"] = self.frame_source
 
-        # pan/zoom fires many range changes; render once they settle
+        # pan/zoom fires many range changes; render at most every 40 ms
         self._timer = QTimer(singleShot=True, interval=40)
         self._timer.timeout.connect(self.render)
         self.view.sigRangeChanged.connect(self.schedule)
@@ -534,7 +541,12 @@ class RenderView(QWidget):
         return images
 
     def schedule(self) -> None:
-        self._timer.start()
+        # A throttle, not a debounce: restarting the timer on every range
+        # change drew nothing while a scroll or pinch went on, only once it
+        # stopped.  The render is on a thread and the newest view wins
+        # (`_pending`), so asking every 40 ms keeps the picture following.
+        if not self._timer.isActive():
+            self._timer.start()
 
     def reset(self) -> None:
         """Show everything."""
@@ -838,12 +850,37 @@ class RenderView(QWidget):
 
     def _roi_menu(self, where) -> None:
         menu = QMenu(self.graphics)
+        menu.addAction("add to ROI manager", lambda: self.keep_roi(where))
         menu.addAction("delete ROI", self.clear_roi)
         menu.exec(where)
 
+    def keep_roi(self, where=None) -> Optional[str]:
+        """The drawn ROI as an ROI of the ROI manager (`ROIProject.add_drawn`): of the file most of
+        its localizations come from, its outline as it is -- the manager's *Add drawn region*,
+        without opening the manager.  What happened, said beside the cursor; returned too."""
+        region = self.session.roi
+        if region is None:
+            said = "draw an ROI first"
+        elif not self.session.axes().is_default:
+            # an ROI of the manager is a place in nanometres; this one is in the picture's units
+            said = "the 2D view shows custom axes: switch them off to keep an ROI"
+        else:
+            try:
+                roi = self.session.rois.add_drawn(region)
+            except (ValueError, KeyError) as error:
+                said = str(error)
+            else:
+                self.session.changed("rois")
+                name = getattr(self.session.rois.sources.get(roi.file_id), "name", "")
+                said = f"added as ROI {roi.number}" + (f" of {name}" if name else "")
+        if where is not None:
+            from PySide6.QtWidgets import QToolTip
+            QToolTip.showText(where, said, self.graphics)
+        return said
+
     def _draw_event(self, event) -> bool:
-        """Rectangle, circle and line: press, drag, release.  Polygon: a
-        press per vertex, a double-click (or right button) closes it."""
+        """Rectangle, circle, ellipse and line: press, drag, release.  Freehand: press, draw,
+        release.  Polygon: a press per vertex, a double-click (or right button) closes it."""
         pos = self.view.mapSceneToView(self.graphics.mapToScene(event.position().toPoint()))
         kind = event.type()
         if kind == QEvent.MouseButtonDblClick or event.button() == Qt.RightButton:
@@ -857,9 +894,17 @@ class RenderView(QWidget):
             else:
                 self._points = [pos]
             return True
+        if kind == QEvent.MouseButtonRelease and self._pressed and self.drawing == "freehand":
+            self._pressed = False
+            points = self._points + [pos]
+            if len(points) >= 3:
+                self._finish(points)
+            else:
+                self._points = []
+            return True
         if kind == QEvent.MouseButtonRelease and self._pressed:
             self._pressed = False
-            if self.drawing in ("rect", "circle", "line") and self._points:
+            if self.drawing in ("rect", "circle", "ellipse", "line") and self._points:
                 start = self._points[0]
                 if (pos - start).manhattanLength() > 0:        # a drag, not a tap
                     self._finish([start, pos])
@@ -872,12 +917,19 @@ class RenderView(QWidget):
         if not self.drawing or not self._points:
             return
         pos = self.view.mapSceneToView(scene_pos)
+        if self.drawing == "freehand" and self._pressed:
+            # the outline follows the drag: a corner every few screen pixels, not every event
+            last = self.view.mapViewToScene(self._points[-1])
+            if (scene_pos - last).manhattanLength() >= FREEHAND_STEP_PX:
+                self._points.append(pos)
         pts = self._points + [pos]
         if self.drawing == "rect":
             (x0, y0), (x1, y1) = (pts[0].x(), pts[0].y()), (pos.x(), pos.y())
             xs, ys = [x0, x1, x1, x0, x0], [y0, y0, y1, y1, y0]
         elif self.drawing == "circle":
             xs, ys = self._circle(pts[0], pos).outline()
+        elif self.drawing == "ellipse":
+            xs, ys = self._ellipse(pts[0], pos).outline()
         else:
             xs, ys = [p.x() for p in pts], [p.y() for p in pts]
         self._preview_halo.setData(xs, ys)
@@ -890,6 +942,8 @@ class RenderView(QWidget):
             region = Region.rect(pts[0].x(), pts[0].y(), pts[1].x(), pts[1].y())
         elif kind == "circle":
             region = self._circle(pts[0], pts[1])
+        elif kind == "ellipse":
+            region = self._ellipse(pts[0], pts[1])
         elif kind == "line":
             region = Region.line((pts[0].x(), pts[0].y()), (pts[1].x(), pts[1].y()),
                                  self.line_width)
@@ -897,6 +951,14 @@ class RenderView(QWidget):
             region = Region("polygon", [(p.x(), p.y()) for p in pts])
         self._show_roi(region)
         self.session.set_roi(region)
+
+    @staticmethod
+    def _ellipse(corner: QPointF, opposite: QPointF) -> Region:
+        """The ellipse in the box dragged from one corner to the other; turned afterwards by its
+        handle."""
+        cx, cy = (corner.x() + opposite.x()) / 2, (corner.y() + opposite.y()) / 2
+        return Region.ellipse((cx, cy), abs(opposite.x() - corner.x()) / 2,
+                              abs(opposite.y() - corner.y()) / 2)
 
     @staticmethod
     def _circle(centre: QPointF, rim: QPointF) -> Region:
@@ -926,6 +988,14 @@ class RenderView(QWidget):
             p = region.points                      # corners: p0+n, p1+n, p1-n, p0-n
             start, end = (p[0] + p[3]) / 2, (p[1] + p[2]) / 2
             item = pg.LineROI(start, end, region.width, pen=ROI_PEN)
+        elif region.kind == "ellipse":
+            # pyqtgraph's ellipse turns about its box's corner (`pos`): the
+            # corner is put where the turn leaves the centre in place
+            (cx, cy), (a, b) = region.points[0], region.axes
+            t = np.radians(region.tilt)
+            corner = (cx - (a * np.cos(t) - b * np.sin(t)),
+                      cy - (a * np.sin(t) + b * np.cos(t)))
+            item = pg.EllipseROI(corner, [2 * a, 2 * b], angle=region.tilt, pen=ROI_PEN)
         else:
             item = pg.PolyLineROI(region.points.tolist(), closed=True, pen=ROI_PEN)
         item.sigRegionChangeFinished.connect(self._roi_edited)
@@ -945,6 +1015,11 @@ class RenderView(QWidget):
             return
         self.roi_halo.setPath(self.roi_item.mapToParent(self.roi_item.shape()))
         self._mirror_roi()
+        # the size in the status line follows the drag, not only its end:
+        # a line ROI is how a distance is measured
+        region = self._item_region()
+        if region is not None:
+            self.roi_dragged.emit(region)
 
     def _mirror_roi(self) -> None:
         """The ROI's outline on every other panel, where it is drawn, not edited."""
@@ -954,9 +1029,15 @@ class RenderView(QWidget):
             mirror.show_outline(path)
 
     def _roi_edited(self) -> None:
+        region = self._item_region()
+        if region is not None:
+            self.session.roi_edited(region)        # no redraw: the item is the truth
+
+    def _item_region(self) -> Optional[Region]:
+        """The ROI as the item on screen has it, mid-drag or after."""
         item, old = self.roi_item, self.session.roi
         if item is None or old is None:
-            return
+            return None
         if old.kind == "rect":
             pos, size = item.pos(), item.size()
             region = Region.rect(pos.x(), pos.y(), pos.x() + size.x(), pos.y() + size.y())
@@ -970,10 +1051,15 @@ class RenderView(QWidget):
             start = ((corners[0].x() + corners[3].x()) / 2, (corners[0].y() + corners[3].y()) / 2)
             end = ((corners[1].x() + corners[2].x()) / 2, (corners[1].y() + corners[2].y()) / 2)
             region = Region.line(start, end, size.y())
+        elif old.kind == "ellipse":
+            size = item.size()
+            centre = item.mapToParent(QPointF(size.x() / 2, size.y() / 2))
+            region = Region.ellipse((centre.x(), centre.y()), size.x() / 2,
+                                    size.y() / 2, item.angle())
         else:
             pts = [item.mapToParent(pg.Point(p)) for p in item.getState()["points"]]
             region = Region("polygon", [(p.x(), p.y()) for p in pts])
-        self.session.roi_edited(region)            # no redraw: the item is the truth
+        return region
 
     # ------------------------------------------------------------- saving
     def view_frame(self) -> ViewFrame:
@@ -1126,6 +1212,15 @@ def frame_canvas(graphics) -> None:
     graphics.setStyleSheet("QGraphicsView { border: 1px solid #808080; }")
 
 
+class PixelSizeBox(CompactSpinBox):
+    """The pixel size as the ROI sizes are written (`regions.readable`):
+    the decimals that keep it within 3 % -- the ones a zoom far in needs,
+    without 523.7 at an ordinary one."""
+
+    def textFromValue(self, value: float) -> str:
+        return readable(value).replace(".", self.locale().decimalPoint())
+
+
 class RenderToolBar(QToolBar):
     """What is done to the picture, in groups: draw an ROI, then look --
     everything, 3D, the layers' layout, the zoom -- then, at the right edge,
@@ -1155,8 +1250,11 @@ class RenderToolBar(QToolBar):
         self.roi_menu = QMenu(self.roi_button)
         kinds = QActionGroup(self.roi_menu)
         self.kind = "line"
+        # the ROI manager's kinds too (`roi_window.SHAPE_TOOLS`): an ellipse and a freehand
+        # outline drawn here go to the manager as they are, editable (`ROIProject.add_drawn`)
         for kind, name in (("line", "line"), ("rect", "rectangle"), ("circle", "circle"),
-                           ("polygon", "polygon")):
+                           ("ellipse", "ellipse"), ("polygon", "polygon"),
+                           ("freehand", "freehand")):
             action = self.roi_menu.addAction(name)
             action.setCheckable(True)
             action.setChecked(kind == "line")
@@ -1232,7 +1330,7 @@ class RenderToolBar(QToolBar):
         # The size of a screen pixel, as SMAP shows it: the zoom, written as a
         # number, its unit after it.  Typing one zooms to it; its right-click
         # menu goes to DEFAULT_PIXEL, which was a button of its own
-        self.pixel = CompactSpinBox(minimum=0.1, maximum=1e6, decimals=1)
+        self.pixel = PixelSizeBox(minimum=0.01, maximum=1e6, decimals=4)
         self.pixel.setKeyboardTracking(False)
         self.pixel.setMaximumWidth(FIELD_WIDTH + 40)
         self.pixel.valueChanged.connect(view.set_pixel_size)
@@ -1268,7 +1366,7 @@ class RenderToolBar(QToolBar):
         self.colour_bar_action.setCheckable(True)
         self.colour_bar_action.setChecked(view.colour_bar_shown)
         self.colour_bar_action.setToolTip("the colour scale of a layer coloured "
-                                          "by a column, top right")
+                                          "by an attribute, top right")
         self.colour_bar_action.toggled.connect(view.show_colour_bars)
         more.addSeparator()
         more.addAction("Mouse and keys...",
@@ -1284,12 +1382,14 @@ class RenderToolBar(QToolBar):
         # picture answers a question nobody asked.  Made here, shown in the
         # window's status bar (`RenderWindow`)
         self.counts = QLabel("")
+        self._count_text = ""
         self.counts.setToolTip("localizations each layer draws in the view "
-                               "(in the ROI when one is drawn)")
+                               "(in the ROI when one is drawn), and the ROI's size")
         self._count_timer = QTimer(self, singleShot=True, interval=150)
         self._count_timer.timeout.connect(lambda: self._update_counts("view"))
         view.view.sigRangeChanged.connect(lambda *_: self._count_timer.start())
         view.session.on_change(self._update_counts)
+        view.roi_dragged.connect(self._show_counts)
         self._update_counts("locs")
         view.session.on_change(self._show_layout_choice)
         self._show_layout_choice()
@@ -1338,8 +1438,9 @@ class RenderToolBar(QToolBar):
         size = (font.pointSizeF() if font.pointSizeF() > 0 else 12) * 1.5
         self.setStyleSheet(sheet + f" QToolButton#reset_view {{ font-size: {size:.0f}pt; "
                            "padding-top: 0px; padding-bottom: 0px; }")
-        self.counts.setStyleSheet(f"font-size: {small}; color: gray;"
-                                  " padding-left: 8px")
+        # the window's own text colour, not a fixed grey: the counts and the ROI's size are read
+        # (a line drawn to measure a distance), and grey was too faint on light and dark alike
+        self.counts.setStyleSheet(f"font-size: {small}; padding-left: 8px")
 
     def set_border(self, colour: str) -> None:
         """The session's colour along the bottom (`gui.identity`), or none."""
@@ -1373,8 +1474,18 @@ class RenderToolBar(QToolBar):
             # the layer's number, as its button in the Render tab shows it
             parts.append(f"layer {i + 1}: {n}" if len(session.layers) > 1 else n)
         where = "" if session.roi is not None else " in the view"
-        self.counts.setText(("   ".join(parts) + f" shown{where}")
+        self._count_text = (("   ".join(parts) + f" shown{where}")
                             if parts and len(session.locs) else "")
+        self._show_counts(session.roi)
+
+    def _show_counts(self, roi) -> None:
+        """The counts, and the ROI's size after them: a line's length is
+        what SMAP's users drew it for."""
+        text = self._count_text
+        if roi is not None:
+            size = f"{roi.kind} ROI: {roi.size_text()}"
+            text = f"{text}   ·   {size}" if text else size
+        self.counts.setText(text)
 
     def set_layout(self, mode: str) -> None:
         """Overlay, side by side, or both: `LAYOUTS`."""
@@ -1388,7 +1499,8 @@ class RenderToolBar(QToolBar):
     def _show_pixel(self, *_) -> None:
         """The pixel size after a zoom, written without zooming again."""
         blocked = self.pixel.blockSignals(True)
-        self.pixel.setValue(self.view.pixel_size())
+        # the value as written, so leaving the field unedited zooms nowhere
+        self.pixel.setValue(float(readable(self.view.pixel_size())))
         self.pixel.blockSignals(blocked)
 
     def _set_kind(self, kind: str, name: str) -> None:

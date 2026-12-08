@@ -4,7 +4,11 @@ uipsf's only output.  SMAPpy loads it with `load_model`, samples it with
 `LearnedPSF.psf` on a grid of its choosing and makes its spline from that
 (plan §6), so the spline's format and normalisation have one owner.
 
-**Layout** (``format = "uipsf-model"``, ``version`` = `VERSION`):
+**Where.**  A file of its own, or a group of another file: SMAPpy writes the model into its spline
+calibration (`save_model`'s ``group``, `EMBEDDED`), so that the spline and what it was drawn from travel as
+one file.  `load_model` finds it in either.
+
+**Layout** (``format = "uipsf-model"``, ``version`` = `VERSION`), from the file's or the group's root:
 
 - ``/model``: the components as a JSON description (`describe`; `build`
   makes the same model again), and every shared parameter in physical
@@ -20,9 +24,9 @@ uipsf's only output.  SMAPpy loads it with `load_model`, samples it with
 
 For channels split on one chip, ``/model`` also holds the split's
 geometry (attribute ``geometry``, JSON) as SMAPpy records it with a dual
-calibration (`DualColorCalibration.geometry`: layout, main channel, split
-position, mirror axis, image shape, coordinate system, the stacks' camera
-ROIs).  With it, SMAPpy turns the file into one of its own dual
+calibration (`DualColorCalibration.geometry`: layout, main channel, the two
+channels' rectangles and flips on the chip, image shape, coordinate system,
+the stacks' camera ROIs).  With it, SMAPpy turns the file into one of its own dual
 calibrations, which its global fitter reads: each channel sampled with
 `LearnedPSF.psf(…, channel=c)` on one z grid and normalised jointly as
 `positive_pair_models` does (its ``photon_normalization`` is then each
@@ -82,7 +86,7 @@ from ..model import (
     ZernikePupil,
 )
 from ..model.channels import Channel, prefix, unpack_transform, view
-from ..model.geometry import TILT_PRIOR_RAD, BeadStackGeometry, InSituGeometry
+from ..model.geometry import TILT_PRIOR_RAD, BeadStackGeometry, CoverslipStackGeometry, InSituGeometry
 from ..model.mask import config as mask_config
 from ..model.mask import make_mask
 from ..optics import Optics, PupilGrid
@@ -110,6 +114,8 @@ def _describe_channel(ch: Channel) -> dict:
             pup["held_phase"] = {str(j): v for j, v in pupil.held_phase.items()}
         if pupil.held_magnitude:
             pup["held_magnitude"] = {str(j): v for j, v in pupil.held_magnitude.items()}
+        if pupil.saf_damping:                            # absent in older files: no ring
+            pup.update(saf_damping=True, held_ring_h=pupil.held_ring_h)
     elif isinstance(pupil, PixelPupil):
         pup = dict(kind="pixel")
     else:
@@ -121,7 +127,9 @@ def _describe_channel(ch: Channel) -> dict:
                 psf=dict(kind=psf.kind, analyser=psf.analyser, roi_shape=list(psf.roi_shape),
                          upsample=psf.upsample, bead_radius_nm=psf.bead_radius_nm,
                          sigma_init_nm=list(psf.sigma_init), fit_sigma=psf.fit_sigma,
-                         round_sigma=psf.round_sigma, pixel_blur=psf.pixel_blur, learn_n_med=psf.learn_n_med),
+                         round_sigma=psf.round_sigma, pixel_blur=psf.pixel_blur, learn_n_med=psf.learn_n_med,
+                         **(dict(saf_only_depth=True) if psf.saf_only_depth else {}),
+                         **(dict(phase_reference_nm=psf.phase_reference_nm) if psf.phase_reference_nm else {})),
                 transform=ch.transform.tolist(), share=ch.share, dz_nm=ch.dz_nm, fit_transform=ch.fit_transform,
                 **({} if getattr(ch, "field", None) is None else dict(field=ch.field.config())))
 
@@ -131,6 +139,11 @@ def describe(model: ForwardModel) -> dict:
     g = model.geometry
     if isinstance(g, InSituGeometry):
         geometry = dict(kind="in situ", focus_nm=g.focus_nm, focus_prior_nm=g.focus_prior_nm, fit_focus=g.fit_focus)
+    elif isinstance(g, CoverslipStackGeometry):
+        geometry = dict(kind="coverslip stack", sweeps=g.sweeps, focus_nm=g.focus_nm.tolist(),
+                        centre_px=list(g.centre_px), pixel_nm=list(g.pixel_nm), height_nm=g.height_nm,
+                        fit_plane=g.fit_plane, focus_prior_nm=g.focus_prior_nm, plane_prior=g.plane_prior,
+                        curvature=g.curvature)
     else:
         geometry = dict(kind="bead stack", drift=g.drift, drift_axes=g.drift_axes, drift_prior_nm=g.drift_prior_nm,
                         z_scale=g.z_scale, z_scale_prior=g.z_scale_prior)
@@ -162,7 +175,8 @@ def _build_channel(config: dict, device, dtype) -> Channel:
     elif pup["kind"] == "zernike":
         pupil = ZernikePupil(grid, phase_modes=pup["phase_modes"], magnitude_modes=pup["magnitude_modes"],
                              high_na=pup["high_na"], held_phase=pup.get("held_phase"),
-                             held_magnitude=pup.get("held_magnitude"))
+                             held_magnitude=pup.get("held_magnitude"), saf_damping=pup.get("saf_damping", False),
+                             held_ring_h=pup.get("held_ring_h"))
     else:
         pupil = PixelPupil(grid)
     if pup.get("mask"):
@@ -172,7 +186,9 @@ def _build_channel(config: dict, device, dtype) -> Channel:
     psf = VectorPSF(grid, pupil, tuple(s["roi_shape"]), upsample=s["upsample"], kind=s["kind"],
                     analyser=s["analyser"], bead_radius_nm=s["bead_radius_nm"], sigma_nm=tuple(s["sigma_init_nm"]),
                     fit_sigma=s.get("fit_sigma", True), round_sigma=s.get("round_sigma", False),
-                    pixel_blur=s["pixel_blur"], learn_n_med=s.get("learn_n_med", False))
+                    pixel_blur=s["pixel_blur"], learn_n_med=s.get("learn_n_med", False),
+                    saf_only_depth=s.get("saf_only_depth", False),
+                    phase_reference_nm=s.get("phase_reference_nm", 0.0))
     field = None if config.get("field") is None else FieldPolynomial.from_config(config["field"])
     return Channel(psf, transform=config.get("transform"), share=config.get("share"), dz_nm=config.get("dz_nm"),
                    name=config.get("name"), fit_transform=config.get("fit_transform", True), field=field)
@@ -187,6 +203,10 @@ def build(config: dict, device=None, dtype=torch.float32) -> ForwardModel:
                 tilt_prior_rad=g.get("tilt_prior_rad", TILT_PRIOR_RAD))
     if g.get("kind") == "in situ":
         geometry = InSituGeometry(g["focus_nm"], g["focus_prior_nm"], g["fit_focus"], **tilt)
+    elif g.get("kind") == "coverslip stack":
+        geometry = CoverslipStackGeometry(g["sweeps"], g["focus_nm"], g["centre_px"], g["pixel_nm"], g["height_nm"],
+                                          g["fit_plane"], focus_prior_nm=g["focus_prior_nm"],
+                                          plane_prior=g["plane_prior"], curvature=g.get("curvature", False))
     else:
         geometry = BeadStackGeometry(g["drift"], g["drift_prior_nm"], g["z_scale"], g["z_scale_prior"], **tilt,
                                      drift_axes=g["drift_axes"])
@@ -197,6 +217,65 @@ def build(config: dict, device=None, dtype=torch.float32) -> ForwardModel:
     pixel = channels[0].pixel_size_nm
     background = Planar(pixel) if config["background"]["kind"] == "planar" else Constant()
     return ForwardModel(channels, geometry, intensity, background)
+
+
+def from_description(description: dict, optics: Optics, roi_px: int = 27, upsample: int = 1,
+                     z_max_nm: float = 2000.0, pupil_size: int | None = None, device=None,
+                     dtype=torch.float64) -> LearnedPSF:
+    """The one-channel model a PSF's description (`VectorPSF.describe`) stands for, with ``optics``: what a
+    pupil kept with a microscope (SMAPpy's `microscope_db.keep_pupil`) is drawn as, without its model file.
+
+    The description holds what a bead model learnt that belongs to the objective -- every phase mode in nm of
+    wavefront, γ and the learnt NA of a minimal pupil or a Zernike pupil's magnitude modes, the blur -- and
+    ``optics`` the rest: the emission it is drawn at (the phase goes through nm, so a pupil learnt at 676 nm
+    draws at 700), the immersion, the sample's index and the pixel.  ``optics.NA`` is the objective's: a
+    minimal pupil's grid reaches beyond it, and its learnt NA, where it has one, cuts it.  Every parameter is
+    the description's, none learnt: a model to draw, as `sample_psf` draws a loaded one.  The pupil grid keeps
+    defocus up to ``z_max_nm`` from aliasing (`choose_pupil_size`), the depths a focus in the sample reaches,
+    unless ``pupil_size`` is given; on the CPU by default.
+
+    A field-dependent model has one pupil per place on the chip; its description is its centre's, and so is
+    the model made here."""
+    from ..model.build import start_from
+    from ..model.geometry import InSituGeometry
+    from ..model.pupil import minimal_grid_optics
+    from ..optics import choose_pupil_size
+    from ..optics.zernike import noll_to_nm
+    # on the CPU unless asked: a model to draw a spline from, in float64, which Apple's GPU has not
+    device = torch.device("cpu") if device is None else device
+    kind = description.get("kind")
+    phase = sorted(int(j) for j in (description.get("phase_nm") or {}))
+    if kind == "minimal":
+        g = minimal_grid_optics(optics)
+        grid = PupilGrid.build(g, pupil_size or choose_pupil_size(g, z_max_nm), device=device, dtype=dtype)
+        pupil = MinimalPupil(grid, phase_modes=phase, na=optics.NA)
+    elif kind == "zernike":
+        grid = PupilGrid.build(optics, pupil_size or choose_pupil_size(optics, z_max_nm), device=device,
+                               dtype=dtype)
+        magnitude = sorted(int(j) for j in (description.get("magnitude") or {}))
+        pupil = ZernikePupil(grid, phase_modes=phase, magnitude_modes=magnitude)
+    else:
+        raise ValueError(f"a description of kind {kind!r} cannot be drawn: a minimal or a Zernike pupil, "
+                         f"kept from a bead model since November 2026")
+    sigma = [float(v) for v in (description.get("sigma_nm") or [0.0])]
+    # a round blur is described as its value on both axes (`VectorPSF.describe`)
+    round_sigma = sigma[0] == sigma[-1]
+    sigma = sigma[:1] if round_sigma else sigma[:2]
+    psf = VectorPSF(grid, pupil, (int(roi_px), int(roi_px)), upsample=int(upsample),
+                    sigma_nm=(sigma[0], sigma[-1]), round_sigma=round_sigma,
+                    pixel_blur=bool(description.get("pixel_blur", True)))
+    model = ForwardModel([Channel(psf)], InSituGeometry(0.0, None, False), PerObservation(), Constant())
+    shared = {spec.name: torch.as_tensor(spec.init, dtype=dtype, device=device).expand(spec.shape).clone()
+              for spec in psf.specs()}
+    shared.update(start_from(pupil, description, optics.wavelength_nm))
+    shared["psf.sigma"] = torch.tensor(sigma, dtype=dtype, device=device)
+    order = max([noll_to_nm(j)[0] for j in phase] + [2])
+    magnitude_kind = ("minimal" if kind == "minimal" else
+                      "symmetric" if all(noll_to_nm(j)[1] == 0 for j in pupil.magnitude_modes) else "free")
+    # what a run that starts from this model (in situ, `BeadSettings.from_options`) reads it as
+    options = {"psf": {"magnitude": magnitude_kind, "zernike_order": order,
+                       "blur": "round" if round_sigma else "free"}}
+    return LearnedPSF(model, shared, {}, describe(model), options=options)
 
 
 #: positions `sample_psf` draws at once
@@ -217,8 +296,8 @@ def sample_psf(model: ForwardModel, shared: dict, xyz_nm, roi_px=None, depth_nm=
 
     The blur is the learned one (with the pixel's under it where the model has it); the bead's size, part of
     the bead stacks and not of a point emitter, is left out unless ``include_bead`` (then ``xyz_nm`` must be
-    one stack of equal z steps), and so is a minimal pupil's ring damping (`MinimalPupil`: the beads' dye
-    above the glass): `VectorPSF.for_emitters`.  The stage's z scale is not applied: z is the emitter's, not an
+    one stack of equal z steps), and so is the pupil's ring damping (``saf_damping``: the beads' dye above
+    the glass): `VectorPSF.for_emitters`.  The stage's z scale is not applied: z is the emitter's, not an
     objective position.  Pixels are
     integrated by summing ``upsample``² sub-samples (default the model's); sample the light at more
     of them for a spline that must not inherit the sampling's error.  ``roi_px`` is the region,
@@ -230,7 +309,8 @@ def sample_psf(model: ForwardModel, shared: dict, xyz_nm, roi_px=None, depth_nm=
     roi = base.roi_shape if roi_px is None else (roi_px, roi_px) if np.isscalar(roi_px) else tuple(roi_px)
     up = base.upsample if upsample is None else int(upsample)
     # the point-emitter view (`VectorPSF.for_emitters`), or with ``include_bead`` the beads' own
-    psf = base.resized(roi, up) if include_bead else base.for_emitters(roi, up)
+    height = shared.get("geometry.height") if base.saf_only_depth else None    # molecules on the coverslip
+    psf = base.resized(roi, up) if include_bead else base.for_emitters(roi, up, height_nm=height)
     dev, dt = base.grid.rho.device, base.grid.rho.dtype
     xyz = torch.as_tensor(xyz_nm, dtype=dt, device=dev).reshape(1, -1, 3)
     shared = {k: torch.as_tensor(v, device=dev) for k, v in shared.items()}
@@ -268,16 +348,16 @@ def sample_psf(model: ForwardModel, shared: dict, xyz_nm, roi_px=None, depth_nm=
 
 
 def sample_heights(model: ForwardModel, shared: dict, heights_nm, roi_px=None, upsample: int | None = None,
-                   focus_nm: float | None = None) -> torch.Tensor:
+                   focus_nm: float | None = None, field_xy=None) -> torch.Tensor:
     """An in situ model's PSF for emitters on the region's centre at ``heights_nm`` above the coverslip,
     seen through its focus (``focus_nm``, default the learnt ``geometry.focus``): [N, Y, X] on the CPU, as
     `sample_psf`.  The focus enters as the stage defocus z = −f, the height as the depth in the sample
-    (`InSituGeometry`)."""
+    (`InSituGeometry`).  ``field_xy`` as `sample_psf`'s."""
     h = torch.as_tensor(heights_nm, dtype=torch.float64).reshape(-1)
     f = float(shared["geometry.focus"] if focus_nm is None else focus_nm)
     xyz = torch.zeros(len(h), 3, dtype=torch.float64)
     xyz[:, 2] = -f
-    return sample_psf(model, shared, xyz, roi_px, h, upsample=upsample)
+    return sample_psf(model, shared, xyz, roi_px, h, upsample=upsample, field_xy=field_xy)
 
 
 @dataclass
@@ -360,53 +440,70 @@ def _np(t: torch.Tensor) -> np.ndarray:
     return t.detach().cpu().double().numpy()        # copy, then cast: MPS has no float64
 
 
-def save_model(cal, path) -> None:
-    """Write the `Calibration` ``cal`` to ``path`` (module docstring for the layout)."""
+#: The group of a SMAPpy calibration file its model is written into (`save_model`'s ``group``).
+EMBEDDED = "uipsf"
+
+
+def save_model(cal, path, group: str | None = None) -> None:
+    """Write the `Calibration` ``cal`` to ``path`` (module docstring for the layout): the whole file, or
+    with ``group`` a group of that name in an existing HDF5 file, replaced if there, the rest of the file
+    kept.  SMAPpy writes its spline calibration's model so (`EMBEDDED`), one file that cannot lose it."""
+    if group is None:
+        with h5py.File(path, "w") as f:
+            _write(f, cal)
+        return
+    with h5py.File(path, "a") as f:
+        if group in f:
+            del f[group]
+        _write(f.create_group(group), cal)
+
+
+def _write(f, cal) -> None:
+    """The layout into ``f``, a file or a group."""
     from .. import __version__
     res = cal.result
     params = res.params
-    with h5py.File(path, "w") as f:
-        version = VERSION
-        f.attrs.update(format=FORMAT, version=version, conventions=CONVENTIONS,
-                       uipsf=__version__)
-        m = f.create_group("model")
-        m.attrs["config"] = _json(describe(cal.model))
-        if getattr(cal, "geometry", None) is not None:
-            m.attrs["geometry"] = _json(cal.geometry)
-        if getattr(cal, "options", None) is not None:
-            m.attrs["options"] = _json(cal.options)
-        pg, cg = m.create_group("params"), m.create_group("crlb")
-        for n, v in cal.shared().items():
-            pg[n] = _np(v)
+    version = VERSION
+    f.attrs.update(format=FORMAT, version=version, conventions=CONVENTIONS,
+                   uipsf=__version__)
+    m = f.create_group("model")
+    m.attrs["config"] = _json(describe(cal.model))
+    if getattr(cal, "geometry", None) is not None:
+        m.attrs["geometry"] = _json(cal.geometry)
+    if getattr(cal, "options", None) is not None:
+        m.attrs["options"] = _json(cal.options)
+    pg, cg = m.create_group("params"), m.create_group("crlb")
+    for n, v in cal.shared().items():
+        pg[n] = _np(v)
+        if n in res.std:
+            cg[n] = _np(res.std[n])
+    halves = getattr(cal, "halves", None)
+    if halves is not None:
+        # optional: a file without it is read as before, so the format's version stays
+        hg = m.create_group("halves")
+        hg.attrs.update(splits=_json(halves.splits), seed=int(halves.seed))
+        for n, v in halves.std.items():
+            hg[n] = np.asarray(v, float)
+            hg[n + ".values"] = np.asarray(halves.values[n], float)
+    fg = f.create_group("fit")
+    fg.attrs.update(objective=float(res.objective), stop_reason=res.stop_reason, converged=bool(res.converged),
+                    iterations=res.iterations, condition=float(res.condition), remaining=float(res.remaining),
+                    history=_json(res.history),
+                    covariance_layout=_json([[n, a, b] for n, a, b in params.layout("shared")]))
+    fg["covariance_shared"] = _np(res.covariance_shared)
+    eg = fg.create_group("emitters")
+    for n, v in params.physical().items():
+        if params.specs[n].scope == "emitter":
+            eg[n] = _np(v)
             if n in res.std:
-                cg[n] = _np(res.std[n])
-        halves = getattr(cal, "halves", None)
-        if halves is not None:
-            # optional: a file without it is read as before, so the format's version stays
-            hg = m.create_group("halves")
-            hg.attrs.update(splits=_json(halves.splits), seed=int(halves.seed))
-            for n, v in halves.std.items():
-                hg[n] = np.asarray(v, float)
-                hg[n + ".values"] = np.asarray(halves.values[n], float)
-        fg = f.create_group("fit")
-        fg.attrs.update(objective=float(res.objective), stop_reason=res.stop_reason, converged=bool(res.converged),
-                        iterations=res.iterations, condition=float(res.condition), remaining=float(res.remaining),
-                        history=_json(res.history),
-                        covariance_layout=_json([[n, a, b] for n, a, b in params.layout("shared")]))
-        fg["covariance_shared"] = _np(res.covariance_shared)
-        eg = fg.create_group("emitters")
-        for n, v in params.physical().items():
-            if params.specs[n].scope == "emitter":
-                eg[n] = _np(v)
-                if n in res.std:
-                    eg[n + ".crlb"] = _np(res.std[n])
-        bg = f.create_group("beads")
-        bg.attrs.update(table=_json(cal.beads.as_dicts()), thresholds=_json(cal.beads.thresholds),
-                        settings=_json(cal.settings), used=_json(cal.beads.used), heldout=_json(cal.heldout))
-        dg = f.create_group("diagnostics")
-        dg.attrs["atlas"] = _json(_atlas(cal.atlas))
-        rep = cal.heldout_report
-        dg.attrs["heldout"] = _json(None if rep is None else dict(dataclasses.asdict(rep), summary=rep.summary()))
+                eg[n + ".crlb"] = _np(res.std[n])
+    bg = f.create_group("beads")
+    bg.attrs.update(table=_json(cal.beads.as_dicts()), thresholds=_json(cal.beads.thresholds),
+                    settings=_json(cal.settings), used=_json(cal.beads.used), heldout=_json(cal.heldout))
+    dg = f.create_group("diagnostics")
+    dg.attrs["atlas"] = _json(_atlas(cal.atlas))
+    rep = cal.heldout_report
+    dg.attrs["heldout"] = _json(None if rep is None else dict(dataclasses.asdict(rep), summary=rep.summary()))
 
 
 def _field_dependent(model) -> bool:
@@ -425,11 +522,39 @@ def _read(attr):
     return json.loads(attr if isinstance(attr, str) else attr.decode())
 
 
-def load_model(path, device=None, dtype=torch.float32) -> LearnedPSF:
-    """The model file at ``path``, ready for `LearnedPSF.psf`."""
-    with h5py.File(path, "r") as f:
-        if f.attrs.get("format") != FORMAT:
-            raise ValueError(f"{path} is not a uipsf model file")
+def model_group(f):
+    """Where a model is in the open HDF5 file ``f``: the file itself (a model file), the `EMBEDDED` group
+    (a SMAPpy calibration that carries its model), or None."""
+    if f.attrs.get("format") == FORMAT:
+        return f
+    inner = f.get(EMBEDDED)
+    if isinstance(inner, h5py.Group) and inner.attrs.get("format") == FORMAT:
+        return inner
+    return None
+
+
+def has_model(path) -> bool:
+    """Whether the HDF5 file at ``path`` is a model file or carries a model; False for anything else."""
+    try:
+        with h5py.File(path, "r") as f:
+            return model_group(f) is not None
+    except (OSError, ValueError):
+        return False
+
+
+def load_model(path, device=None, dtype=torch.float32, group: str | None = None) -> LearnedPSF:
+    """The model at ``path``, ready for `LearnedPSF.psf`: a model file, or a SMAPpy calibration carrying one
+    (`EMBEDDED`); with ``group``, the model in that group of the file -- SMAPpy keeps the model a calibration
+    started from beside its own (`smappy.calibrate.saved_run`)."""
+    with h5py.File(path, "r") as root:
+        if group is not None:
+            inner = root.get(group)
+            f = inner if isinstance(inner, h5py.Group) and inner.attrs.get("format") == FORMAT else None
+        else:
+            f = model_group(root)
+        if f is None:
+            raise ValueError(f"{path} is not a uipsf model file and carries no model"
+                             + (f" in {group}" if group is not None else ""))
         if int(f.attrs["version"]) > VERSION:
             raise ValueError(f"{path} is model-file version {int(f.attrs['version'])}; this uipsf reads up to "
                              f"{VERSION}")

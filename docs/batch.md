@@ -25,7 +25,7 @@ objects, so none can run without SMAP open; BatchAnalysis has its per-plugin
 into a MATLAB struct and never into a table (CSV output was a TODO).
 
 Kept: a chain is plugins with their settings, figures are saved per file and
-plugin, and a fit can be the first step.  Not kept: the graph (`NOTES.md`,
+plugin, and a fit can be the first step.  Not kept: the graph (`docs/NOTES.md`,
 "No module chain" -- a chain is linear, every step works on the session's
 table as a person clicking through would), the dependence on a running GUI,
 and the two-file workflow format.
@@ -177,7 +177,19 @@ The shipped `Analysis/Regions/Workflow/NPC Analysis` is such a chain
 (`src/smappy/plugins/npc_analysis.chain.yaml`): group, Segment regions'
 circle template with the NPC preset's ring and *keep*, NPC
 Corners, NPC labelling efficiency, which takes the counts by the plugin that
-made them and its cutoffs from their settings.
+made them and its cutoffs from their settings.  `Analysis/DNA-PAINT/Workflow`
+(`dna_paint.chain.yaml`) is another, over an id column rather than ROIs: RCC,
+Find clusters' local maxima, Fiducials on the sites, the sites again, a block
+of Binding kinetics over `cluster_id`, Molecular mapping; it names four
+settings in its `interface:`.
+
+What a chain's block measured in the ROIs is browsed afterwards in the
+Regions tab, a folded section per chain under the per-region steps: its
+steps' states for the ROI selected in the ROI manager, their figures in the
+ROI results window drawn with the chain's settings, *Measure all* and *Add
+to per-region steps* (`ROIProject.groups`, `docs/regions.md`).  The block
+logs its run as ``"<chain> / <block title>"``, which is how the section is
+named.
 
 An ROI analysis (`plugins.roi.SiteAnalysisPlugin`: `evaluator`, the path of
 what it reads, and a *results from* field) reads the evaluation the chain
@@ -192,13 +204,49 @@ name the evaluation in the chain.
 
 ### Building a chain in the GUI
 
-A chain is always a single collapsed plugin panel.  **New chain** in a tab's
-add menu creates an empty one; the panel's **edit steps** toggle shows a small
-toolbar -- add a plugin from the tree, move up, move down, delete, enable --
-and **Save chain / Save chain as…** writes the `.chain.yaml`.  A chain that has
+A chain is always a single collapsed plugin panel, and its steps are the
+list: each a folded section of its settings with a tick in its title that
+switches it on or off, and rename, move up, move down and remove on a right
+click on that title.  **New chain** in a tab's add menu creates an empty one,
+with **build** open: *add...* (a plugin from the tree), *block...*,
+*interface...* and *check*; a right click on *add...* lists the plugins
+used last (`config.recent_plugins`: run from a panel or added as a step).
+The Regions tab's per-region steps are the same panel on one block without
+*build*: *add...* beside *Measure all*, the steps always over the ROIs
+(`gui/region_steps.py`).  The **⋯** menu in the section's title bar opens
+a saved chain, and **Save chain / Save as…** writes the `.chain.yaml`.  A chain that has
 not been saved lives in the workspace with its steps inline, like any pinned
 plugin's values, so nothing is lost on restart.  There is no separate chain
 tab: building and using are the same widget.
+
+### A chain's interface
+
+Most of a chain's settings are how it is made, not what its user decides.  A
+chain's file may name the few that are (`ChainSpec.interface`, a dotted name
+in the chain's settings and a label each):
+
+```yaml
+interface:
+  rcc.n_timepoints: drift windows
+  localization_statistics.bins: ""      # "": the field's own label
+```
+
+Its form then shows those at the top (`FormState.keys`, the same key
+parameters *Simulate*'s presets use), and its steps start folded in one
+section, *steps* (`gui/chain_panel.py`'s `_fold_steps`; open on a chain
+without an interface, where the steps are all there is).
+A key parameter is hidden or greyed with the field it copies, or with a part
+above it (`SettingsForm._flag_keys`): a step's `describe` decides for both, so
+a chain can name every setting a data set may need and its user sees only
+those the settings as they stand read -- the kinesin chain's *bead movies*
+only when the registration is from bead movies.
+Nothing else changes: every step's settings are still there, saved and run,
+and the batch window shows the chain the same way.  **interface...** in the
+step editor ticks the settings and types their labels
+(`gui/chain_interface.py`, the choices from `chain.interface_choices`).  A name
+is its step's key, so renaming a step renames it (`renamed_interface`); one
+whose step is gone, or that names a part rather than a field, is left out when
+the chain is built (`ChainPlugin.interface`).
 
 ### Where chains live
 
@@ -264,8 +312,9 @@ decided, lowest priority first, by:
 3. **the step** -- `grouping:` in the chain file, the user's choice for that
    plugin, on every layer.
 4. **the plugin** -- `Plugin.grouping = "grouped" | "ungrouped"` for a plugin
-   that can only work one way.  This wins, and the GUI greys the step's choice
-   out.
+   that can only work one way.  This wins, and the GUI does not show the
+   step's choice.  Nor does it in a block, where every layer is read as it is
+   shown.
 
 A plugin reads the result through `ctx.table(layer)`, which returns
 `(locs, selection)` for that layer with the grouping resolved -- the
@@ -284,8 +333,8 @@ chain: ~/.config/smappy/chains/npc_standard.chain.yaml   # or a mapping: an inli
 overrides: {drift.segments: 8}
 inputs:
   - folder: /data/2026-09-20
-    pattern: "**/*.h5"          # default: by the chain's input kind
-    exclude: ["*bead*"]
+    filter: "*640* & !*bead*"   # default: every data set of the chain's input kind
+    exclude: [cell2/cell2.h5]   # data sets left out (unticked in the window)
   - file: /data/extra/cell3.h5
     overrides: {layers.layers: [...]}   # per file
   - file: /data/extra/cell4.h5
@@ -309,12 +358,21 @@ rerun: skip_identical           # skip_identical | always
   A file named twice -- by a folder rule, and again to give it overrides --
   keeps its place and gains the overrides.  The output folder is never
   searched, so a second run does not take its own results for input.
-* A folder rule's default patterns are `*.tif`, `*.tiff` for images and
-  `*.h5`, `*.hdf5`, `*_sml.mat`, `*.csv` for localizations, in every
-  subfolder.  An acquisition written as a multi-file OME series
-  (`..._MMStack_Pos0.ome.tif`, `..._1.ome.tif`, ...) is opened from its first
-  file; exclude the rest (`exclude: ["*_[0-9].ome.tif"]`) or name the first
-  files one by one.
+* A folder rule gives every **data set** of the chain's input kind in the
+  folder and its subfolders (`smappy.datasets.find`, which the PSF and bead
+  calibration windows use too): for images a TIFF file, a Micro-Manager
+  series once however many files it fills (`..._MMStack_Pos0.ome.tif`,
+  `..._1.ome.tif`, ...), an NDTiff folder, a DCIMG or 4Pi quadrant series;
+  for localizations `*.h5`, `*.hdf5`, `*_sml.mat`, `*.csv`.  A file of the
+  other kind is left out -- a file named on its own too, with a warning --
+  so one folder holding raw stacks and their fits serves both kinds of
+  chain.
+* `filter` narrows a folder by name: shell patterns matched, regardless of
+  case, against the path inside the folder and against the name, joined by
+  `,` or `|` (OR), `&` (AND) and `!` (NOT) -- or the words `OR`, `AND`,
+  `NOT` -- and grouped by parentheses, NOT binding tightest, then AND:
+  `(*640* & !*647*), *600*`.  `exclude` lists data sets (or patterns) left
+  out: what is unticked in the window.
 * Overrides, the job's and each file's, use the chain's settings names,
   `<step key>.<field>` (a part may be given as a mapping, `drift: {n_timepoints: 8}`).
   A file's own override wins over the job's.
@@ -441,15 +499,20 @@ to nothing.  `run` validates first.
 ## The batch window
 
 `smappy-batch-gui`, or *Plugins -> Batch…* in SMAPpy: the same window class
-either way.  A table of inputs (add files, add folder with a pattern, drag and
-drop, remove, an include tick, a status column), the chain panel (the same
-widget as in the plugin tabs, so a chain is edited the same way everywhere),
-the output options, and **Run**, which writes the job file and starts
+either way.  A list of inputs (*Add...* -- files and, on a Mac, folders --
+with *Select several folders...* in its menu, drag and drop, remove; a
+folder unfolds into its data sets, each with a tick, with a *filter* and a
+status; the chain's input kind said above it; *watch the folders* beside
+it), the chain panel (the same widget as in the plugin tabs, so a chain is
+edited the same way everywhere), the output options (the ones most batches
+leave alone under *more*), and **Run**, which writes the job file and starts
 `smappy-batch run` as a subprocess -- so a crash or an exhausted memory costs
-the batch and never the GUI -- and reads its progress lines.  With *watch*
-ticked, Run starts `smappy-batch watch` instead; Stop then asks it to end
-after the file in hand, and a second Stop ends it at once.  **open summary**
-opens `index.html` in the browser.
+the batch and never the GUI -- and reads its progress lines.  With *watch
+the folders* ticked, Run starts `smappy-batch watch` instead; Stop then asks
+it to end after the file in hand, and a second Stop ends it at once.
+*results* opens `index.html` in the browser, or the output folder; *job*
+opens and saves the job file.  Overrides per file are the job file's alone:
+the window keeps those it loaded, and has no column for them.
 
 ## Not yet
 

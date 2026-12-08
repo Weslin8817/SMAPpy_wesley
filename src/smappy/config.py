@@ -1,7 +1,7 @@
 """User configuration: a small YAML file, and where it lives.
 
 Kept out of Qt on purpose -- the plugin scanner reads the extra plugin roots
-from here and `smappy.plugins` must stay importable in a script (see GUI.md).
+from here and `smappy.plugins` must stay importable in a script (see docs/GUI.md).
 The GUI's tabs and values are not here: they live in GUI files the user saves
 and loads (`smappy.workspace`), and this file only names the last one.
 """
@@ -125,6 +125,64 @@ def ask_before_quit() -> bool:
 
 def set_ask_before_quit(on: bool) -> None:
     set("ask_before_quit_unsaved", bool(on))
+
+
+# ------------------------------------------------------------- recent files
+
+RECENT_FILES = "recent_files"       # localization files opened or saved, newest first
+RECENT_FILES_MAX = 10
+
+
+def remember_file(path) -> None:
+    """Put ``path`` at the top of *File > Open recent*.  A file opened
+    again moves up rather than appearing twice."""
+    if not path:
+        return
+    resolved = str(Path(str(path)).expanduser().resolve())
+    earlier = [p for p in get(RECENT_FILES) or [] if isinstance(p, str)]
+    listed = [resolved] + [p for p in earlier if p != resolved]
+    if listed[:RECENT_FILES_MAX] != earlier[:RECENT_FILES_MAX]:
+        set(RECENT_FILES, listed[:RECENT_FILES_MAX])
+
+
+def recent_files() -> List[Path]:
+    """The localization files last opened or saved, newest first, that are
+    still there: one gone since (a moved run, an unplugged drive) is left out
+    of the menu rather than offered and refused."""
+    found = []
+    for raw in get(RECENT_FILES) or []:
+        if isinstance(raw, str):
+            path = Path(raw).expanduser()
+            if path.is_file():
+                found.append(path)
+    return found
+
+
+def forget_recent_files() -> None:
+    set(RECENT_FILES, [])
+
+
+# ----------------------------------------------------------- recent plugins
+
+RECENT_PLUGINS = "recent_plugins"   # plugin paths run or added as steps, newest first
+RECENT_PLUGINS_MAX = 12
+
+
+def remember_plugin(path: str) -> None:
+    """Put the plugin at ``path`` at the top of the recently used: what a
+    right-click on a step list's *add...* offers, so the plugin one just
+    tried on the view is a click away as a step."""
+    if not path:
+        return
+    earlier = [p for p in get(RECENT_PLUGINS) or [] if isinstance(p, str)]
+    listed = [path] + [p for p in earlier if p != path]
+    if listed[:RECENT_PLUGINS_MAX] != earlier[:RECENT_PLUGINS_MAX]:
+        set(RECENT_PLUGINS, listed[:RECENT_PLUGINS_MAX])
+
+
+def recent_plugins() -> List[str]:
+    """The plugin paths last run or added as a step, newest first."""
+    return [p for p in get(RECENT_PLUGINS) or [] if isinstance(p, str)]
 
 
 # -------------------------------------------------------------- last folder

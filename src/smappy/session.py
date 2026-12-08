@@ -6,6 +6,7 @@ it the same way without subscribing to anything.
 from __future__ import annotations
 
 import dataclasses
+import weakref
 from dataclasses import asdict, is_dataclass
 from datetime import datetime
 from pathlib import Path
@@ -38,6 +39,7 @@ DEFAULT_BOUNDS: Dict[str, Tuple[Optional[float], Optional[float]]] = {
 # only for a 2D table: a 3D fit's PSF size varies with z by design
 DEFAULT_BOUNDS_2D = {"sigma_nm": (None, 180.0)}
 PRECISION_FACTOR = 0.5           # rendering sigma = factor * localization precision
+MIN_SIGMA_NM = 1.5               # ... but never below this, whatever the zoom
 GROUPED_BY_DEFAULT = True
 # grouping in the GUI: 50 nm / 1 frame (SMAP's File tab opens at 35 nm), xy only.  Two emitters within
 # that box in consecutive frames have overlapping PSFs and could not have been
@@ -100,8 +102,12 @@ class Layer:
         self.image: Optional[ImageData] = None
         self.name = name
         self.visible = True
+        # set when a tracking file opens as tracks: the Render tab colours
+        # each track its own when it first shows the layer, then clears it
+        self.colour_tracks = False
         if settings is None:
-            settings = RenderSettings(sigma_settings=SigmaSettings(factor=PRECISION_FACTOR))
+            settings = RenderSettings(sigma_settings=SigmaSettings(factor=PRECISION_FACTOR,
+                                                                   min_sigma=MIN_SIGMA_NM))
         self.state = ViewState(settings=settings, display=display, tables=tables)
         if defaults:
             self.apply_defaults(base)
@@ -193,17 +199,28 @@ class Layer:
         layer, applied to whichever table it shows."""
         return self.state.ranges
 
-    def set_bound(self, field: str, lo: Optional[float], hi: Optional[float]) -> None:
+    def set_bound(self, field: str, lo: Optional[float], hi: Optional[float],
+                  invert: Optional[bool] = None) -> None:
         """One bound, applied to the table the layer shows -- the grouped
-        one's combined values when it is grouped (`layer_state`)."""
-        self.state.set_bound(field, lo, hi)
+        one's combined values when it is grouped (`layer_state`).
+        ``invert`` turns it around (None: as it was)."""
+        self.state.set_bound(field, lo, hi, invert)
+
+    @property
+    def inverted(self) -> frozenset:
+        """The bounds turned around: the layer shows what each of them
+        throws away, under the others (`ViewState.inverted`)."""
+        return frozenset() if self.is_image else self.state.inverted
+
+    def invert_bound(self, field: str, on: bool) -> None:
+        self.state.invert_bound(field, on)
 
     def remove_bound(self, field: str) -> None:
         self.state.remove_bound(field)
 
-    def set_ranges(self, ranges) -> None:
-        """Replace every bound at once."""
-        self.state.set_ranges(ranges)
+    def set_ranges(self, ranges, inverted=()) -> None:
+        """Replace every bound at once, and which are inverted."""
+        self.state.set_ranges(ranges, inverted)
 
     @property
     def locs(self) -> Localizations:
@@ -329,9 +346,10 @@ def _saved_files(locs: Localizations, info: FileInfo) -> Optional[List[FileInfo]
     `filenumber` of every row.  Opened again, they are three files again --
     the rows numbered as they were, each with its name, frame time and
     metadata -- and no longer one file whose second and third had lost what
-    they were.
+    they were.  A SMAP `_sml.mat` of several files comes the same way
+    (`formats._load_sml`).
     """
-    if info.format != "smappy" or "filenumber" not in locs:
+    if info.format not in ("smappy", "SMAP") or "filenumber" not in locs:
         return None
     entries = locs.metadata.get("files")
     if not isinstance(entries, list) or len(entries) < 2 \
@@ -459,14 +477,33 @@ class Session:
                     **kwargs) -> Tables:
         """`Tables` over ``locs``, deferring its linking as the session does
         (`defer_merge_from`)."""
-        return Tables(locs, settings, defer_from=self.defer_merge_from, **kwargs)
+        return self._give_columns(
+            Tables(locs, settings, defer_from=self.defer_merge_from, **kwargs))
+
+    def _give_columns(self, tables: Tables) -> Tables:
+        """Let the layers over ``tables`` draw the regions' values
+        (`region_column`); weakly, as a bound method would be a cycle."""
+        tables.column_source = weakref.WeakMethod(self.region_column)
+        return tables
+
+    def region_column(self, table: Localizations, field: str) -> Optional[np.ndarray]:
+        """A region's value as a column of ``table`` (the session's table or
+        its grouped form), for a layer coloured by it (`region_colour`); None
+        when ``field`` is no region value."""
+        from .region_colour import onto_table
+        cache = self.__dict__.setdefault("_region_columns", {})
+        try:
+            return onto_table(self, table, field, cache)
+        except Exception as e:          # a drawing must not fail on it
+            print(f"region colour {field!r}: {e}")
+            return None
 
     def _take_tables(self, tables: Tables) -> None:
         """Make ``tables`` the session's and every layer's.  Its grouped table
         is linked when a layer showing blinks reads it (`ViewState.current`;
         render threads are handed snapshots taken on the GUI thread, so none
         meets one being linked)."""
-        self.tables = tables
+        self.tables = self._give_columns(tables)
         for layer in self.layers:
             layer.rebind(tables)
 
@@ -630,6 +667,8 @@ class Session:
                                     else np.asarray(grouped["filenumber"], np.int32))
                 grouped = Localizations(gc, dict(grouped.metadata))
             self.set_locs(locs, undoable=False, grouped=grouped)
+            if not saved:                # a saved session keeps how it was shown
+                self._open_as_tracks_if_tracking(info)
             # the file's own log continues rather than starting again: what
             # was done to these localizations before they were saved is the
             # part of the record that cannot be reconstructed from anything
@@ -655,7 +694,15 @@ class Session:
                 # a session of several files opens on the first (below)
                 self._on_files(range(1))
         else:
-            merged = concat([self.locs, locs])
+            # the ids the file brings (`tid`, a saved `track_id`) moved past
+            # the table's where they overlap, so a region of an id column
+            # is one file's; the file's own numbers stay in `tid_file`
+            from .file_ids import keep_apart
+            old, locs, offsets = keep_apart(self.locs, locs)
+            if offsets:
+                for each in infos:
+                    each.metadata = {**(each.metadata or {}), "id_offsets": offsets}
+            merged = concat([old, locs])
             merged.metadata = dict(self.locs.metadata)
             # the linking of the first file says nothing about the merged
             # table, so its group columns go rather than being carried over
@@ -861,6 +908,22 @@ class Session:
             self.changed("images")
         return image
 
+    def _replace_shown_images(self, pairs) -> None:
+        """Every image layer showing an ``original`` of ``pairs`` shows its
+        ``new`` image instead, at the same plane and projection: the images
+        are of one shape, a moved copy (`Result.images_replaced`)."""
+        switched = False
+        for original, new in pairs:
+            self.add_source(new)
+            for layer in self.layers:
+                if layer.is_image and layer.image is original:
+                    frame, planes = layer.frame, layer.image_planes
+                    layer.show_image(new, frame)
+                    layer.image_planes = planes
+                    switched = True
+        if switched:
+            self.changed("layer")
+
     def open_image(self, path, pixelsize: Optional[float] = None,
                    x0: float = 0.0, y0: float = 0.0) -> Layer:
         """A file's images, a layer each (`open_images`); the first layer."""
@@ -942,7 +1005,8 @@ class Session:
         rois = self.roi_state()
         # a tile grid alone is worth keeping: it is where a systematic walk
         # through the file was left off
-        if rois and (rois["rois"] or rois["runs"] or rois.get("tile_nm")):
+        if rois and (rois["rois"] or rois["runs"] or rois.get("tables")
+                     or rois.get("tile_nm")):
             metadata["roi_project"] = rois
         if self._id_regions is not None:
             kept = {column: [t.to_dict() for t in tables.values() if len(t)]
@@ -1072,6 +1136,23 @@ class Session:
             self.layers.insert(0, Layer(self.tables, base=carried))
         self.changed("locs")
 
+    def _open_as_tracks_if_tracking(self, info: FileInfo) -> None:
+        """A MINFLUX tracking measurement opens as its tracks: the first
+        layer drawn in the *tracks* mode, ungrouped (merged blinks would join
+        a slow particle's steps into one point), and coloured by track when
+        the Render tab first shows it (`Layer.colour_tracks`), as choosing
+        the mode there does.  Told by the sequence's name
+        (`minflux.is_tracking`): an imaging sequence opens as a picture."""
+        from .io.minflux import is_tracking
+        layer = self._locs_layer()
+        if layer is None or not is_tracking(info.metadata):
+            return
+        layer.state.settings = dataclasses.replace(layer.state.settings, mode="tracks")
+        if layer.grouped:
+            layer.show_grouped(False)
+        layer.colour_tracks = True
+        self.changed("layer")
+
     def carried_bounds(self, base: Optional[Dict[str, Tuple]] = None
                        ) -> Dict[str, Tuple]:
         """The filters to keep: what a GUI file saves and a new file starts with.
@@ -1165,7 +1246,7 @@ class Session:
             if "filenumber" in self.locs:
                 layer.set_files([])        # starts empty: pick the file(s) it shows
         else:
-            layer.set_ranges(template.ranges)
+            layer.set_ranges(template.ranges, template.inverted)
             layer.set_files(template.files)
         self.layers.append(layer)
         self.changed("layers")
@@ -1194,12 +1275,63 @@ class Session:
             dst.state.settings = dataclasses.replace(src.state.settings)
             dst.set_display(dataclasses.replace(src.get_display()))
         if bounds:
-            dst.set_ranges(src.ranges)
+            dst.set_ranges(src.ranges, src.inverted)
         if files:
             dst.set_files(src.files)
         if grouping and dst.grouped != src.grouped:
             dst.show_grouped(src.grouped)
         self.changed("layer")
+
+    # Every layer at once, in one go rather than as a link between layers.
+    # A link would be state to save, restore and hand off, and would need
+    # rules for a new layer, for the ROI manager putting the layers on a
+    # file and for one layer meant to differ; a copy needs none, and the
+    # ROI manager already moves every layer at once (`roi_tab`).
+    def bound_to_every_layer(self, source: int, column: str) -> int:
+        """Give every other layer of localizations the bound ``column`` has
+        on layer ``source`` -- the same range and inversion, or none if it
+        has none -- and, for `filenumber`, the same files.  The layers'
+        other bounds stay.  How many layers changed."""
+        layers = self.layers
+        if not 0 <= source < len(layers) or layers[source].is_image:
+            return 0
+        src = layers[source]
+        bound = src.ranges.get(column)
+        changed = 0
+        for i, dst in enumerate(layers):
+            if i == source or dst.is_image:
+                continue
+            if column == "filenumber":
+                if dst.files == src.files:
+                    continue
+                dst.set_files(src.files)
+            elif bound is None:
+                if column not in dst.ranges:
+                    continue
+                dst.remove_bound(column)
+            else:
+                if dst.ranges.get(column) == bound \
+                        and (column in dst.inverted) == (column in src.inverted):
+                    continue
+                dst.set_bound(column, *bound, invert=column in src.inverted)
+            changed += 1
+        if changed:
+            self.changed("layer")
+        return changed
+
+    def files_in_every_layer(self, files: Optional[Sequence[int]]) -> int:
+        """Every layer of localizations shows ``files`` (None: every file),
+        as the ROI manager does on a selected ROI's file.  How many layers
+        changed."""
+        wanted = None if files is None else sorted(int(n) for n in files)
+        changed = 0
+        for layer in self.layers:
+            if not layer.is_image and layer.files != wanted:
+                layer.set_files(wanted)
+                changed += 1
+        if changed:
+            self.changed("layer")
+        return changed
 
     def layer_configs(self) -> List[Dict]:
         """What each localization layer keeps and shows: bounds, grouping,
@@ -1212,6 +1344,7 @@ class Session:
             ranges = layer.ranges
             out.append({"grouped": bool(layer.grouped),
                         "bounds": {f: [lo, hi] for f, (lo, hi) in ranges.items()},
+                        "inverted": sorted(layer.inverted),
                         "files": None if layer.files is None else list(layer.files)})
         return out
 
@@ -1227,7 +1360,7 @@ class Session:
 
     def _follow_renames(self, renamed: Dict[str, str],
                         bounds: List[Dict[str, Tuple]]) -> None:
-        """Columns renamed (*Edit columns*): each layer's bounds, read before
+        """Columns renamed (*Edit attributes*): each layer's bounds, read before
         the table changed (`_renamed_bounds`), and the columns it colours and
         weighs by follow the column.  An undo brings the old name back
         without its bound: a layer keeps no bound on a column its table does
@@ -1265,7 +1398,8 @@ class Session:
             if "bounds" in config:
                 layer.set_ranges({name: (lo, hi) for name, (lo, hi)
                                   in (config.get("bounds") or {}).items()
-                                  if name in self.locs})
+                                  if name in self.locs},
+                                 config.get("inverted") or ())
             if "files" in config:
                 layer.set_files(config["files"])
             if "grouped" in config and bool(config["grouped"]) != layer.grouped:
@@ -1307,7 +1441,7 @@ class Session:
             tables = Tables(locs, self._group_settings,
                             grouped=grouped.locs if take else None)
         copy._group_settings = self._group_settings
-        copy.tables = tables
+        copy.tables = copy._give_columns(tables)
         copy.path = self.path
         copy.files = list(self.files)
         copy.images = list(self.images)
@@ -1326,7 +1460,7 @@ class Session:
                          settings=dataclasses.replace(layer.state.settings),
                          display=dataclasses.replace(layer.get_display()),
                          grouped=layer.grouped)
-            made.set_ranges(layer.ranges)
+            made.set_ranges(layer.ranges, layer.inverted)
             made.set_files(layer.files)
             copy.layers.append(made)
         if not any(not l.is_image for l in copy.layers):
@@ -1472,7 +1606,7 @@ class Session:
     def set_live_metadata(self, key: str, value) -> None:
         """Put ``value`` in the live table's metadata under ``key``, as the
         finished table will have it: a fit's image tags so far, which it
-        hands on every few seconds, so *Plot image tags* works on a fit
+        hands on every few seconds, so *Time Course* draws them on a fit
         still running.  Ignored once the fit has ended -- the finished
         table carries its own."""
         if self._live:
@@ -1520,18 +1654,7 @@ class Session:
 
     def _here(self, label: str, text: str = "") -> Edit:
         """The current state as a step, for the other side of the stack."""
-        return Edit(label=label, locs=self.locs, text=text,
-                    placements=self._placements())
-
-    def _placements(self) -> tuple:
-        """Every image there is with where it is: a few numbers each."""
-        images = list(self.images)
-        for layer in self.layers:
-            image = layer.image if layer.is_image else None
-            if image is not None and all(image is not im for im in images):
-                images.append(image)
-        return tuple((im, None if im.placement is None else np.array(im.placement))
-                     for im in images)
+        return Edit(label=label, locs=self.locs, text=text)
 
     def _restore(self, edit: Edit) -> None:
         """Put a remembered table back, rebinding every layer onto it.
@@ -1543,10 +1666,6 @@ class Session:
         self._take_tables(self._new_tables(edit.locs, self._group_settings))
         self.files = [FileInfo.from_dict(f)
                       for f in self.locs.metadata.get("files", [])] or self.files
-        for image, placement in edit.placements:
-            image.placement = None if placement is None else np.array(placement)
-        if edit.placements:
-            self.changed("layer")
 
     @property
     def can_undo(self) -> bool:
@@ -1716,7 +1835,7 @@ class Session:
                 table = project.tables.get(c.label)
                 parts.append(("rois", c.label, id(table),
                               None if table is None else tuple(table.signatures),
-                              tuple((r.id, r.use, tuple(r.center), id(r.polygon), r.file_id)
+                              tuple((r.id, r.use, tuple(r.center), id(r.polygon), id(r.ellipse), r.file_id)
                                     for r in project.rois.values())))
             else:
                 table = (self.id_regions.get(c.source) or {}).get(c.label)
@@ -2076,6 +2195,11 @@ class Session:
         The plugin runs on whatever thread calls this; only `apply` touches
         the session, so a GUI can run the plugin in a worker and apply here.
         """
+        from .plugins import LAYER_FIELD
+        if layer and hasattr(settings, LAYER_FIELD):
+            # a layer named by the caller -- a script, the assistant's
+            # run_plugin -- is the layer it reads, over the *layer* setting
+            settings = dataclasses.replace(settings, **{LAYER_FIELD: str(layer + 1)})
         ctx = self.context(layer, progress, stream, grouping=plugin.grouping)
         result = plugin.run(ctx, settings)
         refuse_grouped_table(ctx, result, plugin, plugin.path.rsplit("/", 1)[-1])
@@ -2111,8 +2235,7 @@ class Session:
         # is what changed them -- a measurement can be repeated from the file
         # and would only record that somebody looked.  `Plugin.logged`
         # overrides the rule either way; see it for when that is right.
-        changed = (result.locs is not None or bool(result.files)
-                   or bool(result.placements))
+        changed = result.locs is not None or bool(result.files)
         # read before the table changes: a layer drops a bound on a column
         # the new table does not have the moment it is set
         renamed = self._renamed_bounds(result.renamed_columns)
@@ -2145,12 +2268,12 @@ class Session:
         if result.locs is not None:
             # a correction is in no file yet; a fit that wrote its table is
             self.set_unsaved(not result.saved)
-        if result.placements:
-            self._place_images(plugin, result)
         for image in result.image_layers or ():
             self.add_image(image)
         for image in result.image_sources or ():
             self.add_source(image)
+        if result.images_replaced:
+            self._replace_shown_images(result.images_replaced)
         for name, transformation in (result.transformations or {}).items():
             self.add_transformation(name, transformation)
         # The camera frames a fit kept (`smappy.rawframes`), with the table it
@@ -2216,25 +2339,6 @@ class Session:
         # last: a plugin that opened a file has just cleared the session, this
         # one included, and what it worked out belongs to the file it opened
         self.remember(plugin, result)
-
-    def _place_images(self, plugin: Plugin, result: Result) -> None:
-        """Move the image layers a result moved, as one undo step -- with the
-        table change, when the same result made one (`set_locs` pushed the
-        step already, with the placements as they were)."""
-        images = []
-        for index in result.placements:
-            layer = (self.layers[int(index)]
-                     if 0 <= int(index) < len(self.layers) else None)
-            if layer is None or not layer.is_image or layer.image.is_empty:
-                raise ValueError(f"layer {int(index) + 1} shows no image")
-            images.append(layer.image)
-        if result.locs is None:
-            self._push_undo(plugin.path.rsplit("/", 1)[-1], result.text or "")
-        for image, placement in zip(images, result.placements.values()):
-            image.placement = (None if placement is None
-                               else np.array(placement, np.float64))
-        self.changed("layer")
-        self.set_unsaved(True)
 
     def show_preview(self, plugin: Plugin, result: Result) -> None:
         """What a preview has to show beyond its figures, put in place here,

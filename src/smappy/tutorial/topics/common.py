@@ -10,17 +10,16 @@ from contextlib import contextmanager
 
 
 def tab(d, name: str):
-    tabs = d.control.tabs
-    for i in range(tabs.count()):
-        if tabs.tabText(i) == name:
-            return i, tabs.widget(i)
-    raise LookupError(f"no {name!r} tab; there are "
-                      + ", ".join(tabs.tabText(i) for i in range(tabs.count())))
+    names = [t.name for t in d.control.workspace.tabs]
+    if name in names:
+        i = names.index(name)
+        return i, d.control.tab_page(i)
+    raise LookupError(f"no {name!r} tab; there are " + ", ".join(names))
 
 
 def show_tab(d, name: str):
     i, widget = tab(d, name)
-    d.control.tabs.setCurrentIndex(i)
+    d.control.show_tab(i)
     return widget
 
 
@@ -60,9 +59,10 @@ def pin(d, plugin_tab, path: str, title: str) -> None:
 
 
 def open_section(d, plugin_tab, title: str):
-    """Expand a plugin's section and return it and its panel."""
+    """Expand a plugin's section and return it and its panel.  A launcher's
+    has nothing to expand: its buttons are in the title bar."""
     found = section(plugin_tab, title)
-    if not found.button.isChecked():
+    if found.button.isCheckable() and not found.button.isChecked():
         found.button.click()
     d.settle()
     panel = next(p for p in plugin_tab.panels()
@@ -119,6 +119,30 @@ def menu(d, title: str):
     geometry = bar.actionGeometry(action)
     menu = action.menu()
     menu.popup(bar.mapToGlobal(QPoint(geometry.x(), geometry.bottom() + 1)))
+    d.settle()
+    return menu
+
+
+def submenu(d, menu, text: str):
+    """The submenu ``text`` of an open menu, opened beside it as a person
+    opens it, its item highlighted."""
+    from PySide6.QtCore import QPoint
+    action = next(a for a in menu.actions() if a.text().replace("&", "") == text)
+    r = menu.actionGeometry(action)
+    sub = action.menu()
+    menu.setActiveAction(action)
+    sub.popup(menu.mapToGlobal(QPoint(r.right(), r.top())))
+    d.settle()
+    return sub
+
+
+def tab_menu(d, name: str):
+    """A tab's right-click menu (`ControlWindow.tab_menu`), open on its tab."""
+    from PySide6.QtCore import QPoint
+    i, _ = tab(d, name)
+    bar = d.control.tabs.tabBar()
+    menu = d.control.tab_menu(i)
+    menu.popup(bar.mapToGlobal(bar.tabRect(i).center() + QPoint(0, 6)))
     d.settle()
     return menu
 
@@ -183,15 +207,18 @@ def answering(save: str = "", folder: str = ""):
     click run the window's own code, where the path goes on to matter.
     """
     from PySide6.QtWidgets import QFileDialog, QInputDialog
+    from ...gui import folders
     answers = {
         (QFileDialog, "getSaveFileName"): lambda *a, **k: (save, ""),
         (QFileDialog, "getExistingDirectory"): lambda *a, **k: folder,
         (QInputDialog, "getText"): lambda *a, **k: (k.get("text", ""), True),
+        # *Select several folders...*, Qt's own dialog (`gui.add_button`)
+        (folders, "choose_folders"): lambda *a, **k: [folder] if folder else [],
     }
     kept = {key: getattr(*key) for key in answers}
     try:
         for (cls, name), answer in answers.items():
-            setattr(cls, name, staticmethod(answer))
+            setattr(cls, name, staticmethod(answer) if isinstance(cls, type) else answer)
         yield
     finally:
         for (cls, name), original in kept.items():

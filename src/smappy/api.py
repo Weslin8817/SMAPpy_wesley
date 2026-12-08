@@ -107,7 +107,7 @@ def fit(data, out=None, camera: CameraLike = None, calibration=None, *,
 
     try:
         _, engine = fit_stack(blocks, cam, finder, model, settings, sink=sink,
-                              progress=progress, read_ahead=read_ahead)
+                              progress=progress, read_ahead=read_ahead, overlap=True)
         extra = _acquisition(source)
         if writer is not None:
             # what the run actually did, beside how it was set up
@@ -231,10 +231,9 @@ def _model(calibration, sigma: float, cam: CameraMetadata) -> PSFModel:
     if isinstance(calibration, PSFModel):
         return calibration
     if isinstance(calibration, (str, Path)):
-        from .io.calibration import (load_spline_calibration, warn_on_em_mismatch,
+        from .io.calibration import (load_spline_calibration, matched_to_em,
                                      warn_on_microscope_mismatch)
-        calibration = load_spline_calibration(calibration)
-        warn_on_em_mismatch(calibration, cam.em_on)
+        calibration = matched_to_em(load_spline_calibration(calibration), cam.em_on)
         warn_on_microscope_mismatch(calibration, cam.microscope)
     return SplinePSF(calibration)
 

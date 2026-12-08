@@ -37,7 +37,7 @@ what was measured per region, one row per region, and the result goes into
 the source's ``maths`` region table as a recipe computed again when its
 inputs are measured again (`smappy.region_maths`, which has the names: an
 evaluation by its alias, ``npc_corners.n_corners``); *also onto the
-localizations* writes it onto each region's rows as *Regions to column*
+localizations* writes it onto each region's rows as *Write results* (to the localizations)
 does.  SMAP had no such thing.
 """
 from __future__ import annotations
@@ -55,7 +55,7 @@ from ..mathparse import (CONSTANTS, FUNCTIONS, GROUPED_CHOICES, RECOMPUTE,
                          remember)
 from ..region_runs import VALUE_RULES
 from ..render import LATERAL_FIELDS
-from . import Context, ColumnRecipe, FormState, Notice, Plugin, Result, param, register
+from . import layer_param, Context, ColumnRecipe, FormState, Notice, Plugin, Result, param, register
 
 #: *on*: the localizations
 LOCS = ""
@@ -170,8 +170,8 @@ def check_field(field: str, locs: Localizations) -> str:
         raise ValueError(f"{name!r} is the name of a function an expression "
                          "can call; choose another")
     if name in CONSTANTS:
-        raise ValueError(f"{name!r} is a constant in an expression, and a "
-                         "column of that name would change what it means; "
+        raise ValueError(f"{name!r} is a constant in an expression, and an "
+                         "attribute of that name would change what it means; "
                          "choose another")
     if name in ("group_id", "n_in_group"):
         raise ValueError(f"{name!r} is written by merge blinks itself and "
@@ -196,14 +196,15 @@ def _source_choices():
 
 @dataclass
 class MathSettings:
+    use_layer: str = layer_param("together")
     source: str = param(LOCS, label="on", choices=_source_choices,
                         help="the localizations, or the regions -- ROIs or an id "
-                             "column -- whose measured values the expression reads")
-    field: str = param("within", label="new field",
-                       help="the column the result is written to")
+                             "attribute -- whose measured values the expression reads")
+    field: str = param("within", label="new attribute",
+                       help="the attribute the result is written to")
     expression: str = param("(xy_err_nm < 25) & (sigma_nm > 100)",
                             label="=", kind="text",
-                            help="an expression in the column names; `&` and "
+                            help="an expression in the attribute names; `&` and "
                                  "`|` combine comparisons, each in brackets")
     where: str = param("all", label="apply to",
                        choices=[("all", "all localizations"),
@@ -241,7 +242,8 @@ class MathParser(Plugin):
     changes_locs = True
     # a column per localization; the grouped table takes it by the recipe's rule
     grouping = "ungrouped"
-    version = "1"
+    version = "2"
+    # 2: from all visible layers together, or the one *layer* names, where it read layer 1
 
     def react(self, changed: str, settings: MathSettings):
         """Picking from the history fills the field and the expression."""
@@ -308,7 +310,7 @@ class MathParser(Plugin):
                 hint = ("; on-time and group id are written by merge blinks -- "
                         "tick merge blinks on a layer once and they are there")
             raise ExpressionError(
-                f"no column {', '.join(missing)}; the table has: "
+                f"no attribute {', '.join(missing)}; the table has: "
                 f"{', '.join(sorted(locs.keys()))}{hint}")
         mask = None
         if settings.where == "selection":

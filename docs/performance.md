@@ -1,6 +1,6 @@
 # Performance
 
-Measurements and the investigations behind them, moved out of `NOTES.md`
+Measurements and the investigations behind them, moved out of `docs/NOTES.md`
 (which keeps the decisions).  Each number is for the machine named with it.
 
 ## Detection and fitting
@@ -11,7 +11,10 @@ M1 Pro, 46,005 frames of 200x200, spline fit, ROI 13: **35.9 s** (1283 frames/s,
 Findings worth keeping:
 
 * the C++ single-pass maximum search beats `scipy.ndimage.maximum_filter` 5.2x
-  (short-circuit evaluation rejects most pixels after one comparison)
+  (short-circuit evaluation rejects most pixels after one comparison) -- with
+  a threshold.  Without one (the dynamic cutoff needs every maximum) its early
+  exits mispredict on noise; eight pixels at a time without branches is 3x
+  faster (2026-11-25, "Peak finding without the detours" below)
 * the 2-D DoG kernel has **rank 2**, so it is not separable -- subtracting the
   1-D kernels is wrong.  Subtracting the 2-D kernels and doing one convolution
   is exact and, below radius 4, faster than the fused separable passes
@@ -29,6 +32,247 @@ Findings worth keeping:
   threshold.  Note that clang fuses `a * b - c` into an FMA by default, so a
   kernel that has to match a reference bit for bit must prevent it
   (`cutoff.hpp`).
+
+### The spline's sums (2026-11-25)
+
+`CSpline::value` (Spline 3D, Spline 3D 2C, and `CSplineField` for field-dependent
+calibrations) sums 64 products for each of four quantities per pixel: the
+spline's value and its x, y and z derivatives.  As four scalar loops over i they
+were four dependent chains of 64 multiply-adds, each waiting on the latency of
+the one before -- the arithmetic, not memory, was the cost, as `CSpline4Pi`'s
+was (`docs/4pi.md` section 28).  The four monomial arrays are now interleaved in
+`prepare` (`delta4[4 i + j]`) and summed as one 4-wide vector, split into two
+halves of 32 added at the end (`spline_sums` in `csrc/models.hpp`; GCC and
+Clang's vector type, the same sums in the same order in plain loops for MSVC).
+
+Measured on the M1 Max with a real calibration (`spline_calibration_3dcal.mat`,
+197 planes of 26 x 26), 2000 simulated ROIs of 13 px at 1000-5000 photons,
+CPU time per fit, the old and new builds alternating, the Mac otherwise loaded:
+
+| | before | after | |
+| --- | --- | --- | --- |
+| Spline 3D, one thread | 9 300 fits/s | 18 500 fits/s | 2.0x |
+| Spline 3D 2C (global, two channels), one thread | 3 650 fits/s | 6 200 fits/s | 1.7x |
+| field splines (four nodes blended), one thread | 2 550 fits/s | 2 690 fits/s | 1.06x |
+| Spline 3D, all ten cores (per CPU second) | 7 900 fits/s | 14 400 fits/s | 1.8x |
+
+The halves change the order of the sums, so the numbers move in the last bits
+of a float.  Against the old fit on the same ROIs: x and y differ by at most
+0.005 px (99th percentile 1e-4), z by at most 0.04 planes (0.4 nm here;
+99th percentile 0.004), photons by at most 1.8 of thousands, logL by at most
+1e-5 of itself; no fit ended in another optimum.
+
+**A voxel-major copy of the coefficients** -- (nz, ny, nx, 64), each voxel's
+64 floats in a row, as `FourPiCalibration.fit_coeff` keeps 4Pi's -- was tried
+and not kept.  For one spline it gained nothing on one thread and 7 % on all
+cores: a 13-px ROI's voxels at one z plane are 169 x 64 floats, which the
+cache holds whatever their layout.  For field splines it gained **1.8x**
+(2 690 -> 4 800 fits/s, one thread; 2 250 -> 4 170 on all cores): four nodes'
+coefficients, each a stride of nz ny nx floats from the last, are 256 lines
+and as many pages per pixel.  It would need a second copy of every node's
+coefficients kept for the fit (a 9-node grid of this calibration is 300 MB),
+so it is left for when field-dependent fits are slow enough to matter.
+
+### The fitters' speed on a quiet machine (2026-11-25)
+
+The reference for the next speed work (peak finding, overlapping detection with
+the fit) and for the GPU-fitter decision.  M1 Max (8 performance and 2
+efficiency cores, 32 GB), main at `b605a3a9` (after the spline's sums),
+`benchmarks/fitters/speed.py`, niced, nothing else of ours running: the 1-min
+load was below 3 before each step (2.6-2.9); Word and macOS's
+`ANECompilerService` (one core) ran throughout, Zoom (about one core) during the
+first table only.  Each number is the median of three runs (range).  Spline
+4Pi's numbers, on the same day, are in `docs/4pi.md` section 28.
+
+The data are simulated (the script's docstring): 2000 frames of 256 x 256 at 10
+and 30 molecules a frame, 1000-5000 photons, 30 photons of background, z within
++-500 nm, spots drawn with a real astigmatic bead calibration (197 planes of
+26 x 26) for Spline 3D and the elliptical Gaussian, round Gaussians (sigma 1.3
+px) for Gaussian 2D, and for Spline 3D 2C a 512 x 256 chip split left / right,
+30 % of the photons in the second half, the channel move off.
+
+**The C++ fit alone**, on the 13-px boxes each fitter's own detection cut from
+the first 1000 frames of the 30-a-frame movie (about 30 000):
+
+| | one thread | ten cores | |
+| --- | --- | --- | --- |
+| Gaussian 2D | 20 700 (20 600-20 700) fits/s | 140 400 (134 100-143 300) fits/s | 6.8x |
+| Gaussian 2D elliptical | 11 900 (11 900-11 900) fits/s | 81 400 (79 600-81 900) fits/s | 6.8x |
+| Spline 3D | 16 400 (16 300-16 400) fits/s | 111 600 (110 400-113 600) fits/s | 6.8x |
+| Spline 3D 2C (both channels, one fit) | 5 480 (5 470-5 490) fits/s | 37 100 (37 000-37 200) fits/s | 6.8x |
+
+(Spline 3D's 16 400 against the 18 500 of the section before: these boxes are
+the detection's, dim and off-centre ones among them, which take more
+iterations.)  Ten cores give 6.8x: eight of them are performance cores.
+
+**The whole plugin** (`run`, written to HDF5, everything after the fit at its
+default), frames/s; "loop" is `pipeline.drive` alone, without opening the
+calibration and the file (Spline 3D's 0.36 s, Spline 3D 2C's 0.41-0.44 s,
+Gaussian's 0.03 s, which a long movie makes nothing of).  The shares are of the
+loop's time; *rest* is turning fits into localizations and the loop itself.
+Reading runs in its own thread and is 12 000 frames/s for 256 x 256 (6 800 for
+the 2C chip), never the limit:
+
+| | whole | loop | photons | filter | maxima + cutoff | boxes | fit | writing | rest |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Gaussian 2D, 10/frame | 2 770 (2 770-2 780) | 2 880 | 15 % | 17 % | 32 % | 3 % | 18 % | 1 % | 14 % |
+| Gaussian 2D, 30/frame | 1 860 (1 800-1 900) | 1 920 | 10 % | 11 % | 22 % | 6 % | 39 % | 2 % | 10 % |
+| elliptical, 10/frame | 2 400 (2 390-2 430) | 2 490 | 13 % | 15 % | 28 % | 3 % | 28 % | 1 % | 12 % |
+| elliptical, 30/frame | 1 400 (1 330-1 460) | 1 430 | 8 % | 8 % | 16 % | 5 % | 53 % | 2 % | 8 % |
+| Spline 3D, 10/frame | 1 780 (1 760-1 800) | 2 660 | 13 % | 16 % | 30 % | 3 % | 24 % | 1 % | 13 % |
+| Spline 3D, 30/frame | 1 310 (1 280-1 310) | 1 710 | 8 % | 10 % | 19 % | 5 % | 46 % | 2 % | 9 % |
+| Spline 3D 2C, 10/frame | 825 (821-831) | 993 | 10 % | 11 % | 23 % | 3 % | 25 % | 1 % | 27 % |
+| Spline 3D 2C, 30/frame | 532 (525-545) | 602 | 6 % | 7 % | 14 % | 5 % | 47 % | 2 % | 19 % |
+
+What overlapping detection with the fit would give -- the fit of a block in a
+worker while the next is found, as `MultiChannelEngine.overlap` does for 4Pi,
+which `LocalizationEngine` did not then (it does now: "After" below) -- is rest + writing + max(detection, fit)
+of the loop: **1.2-1.4x at 10 a frame, 1.5-1.7x at 30** (Gaussian 2D 1.22 /
+1.63, elliptical 1.40 / 1.59, Spline 3D 1.31 / 1.74, Spline 3D 2C 1.34 / 1.46).
+An upper bound: detection's filter and maxima are themselves threaded and would
+share the cores with the fit.  A GPU fit, the fit's share taken to nothing,
+would gain at most the same 1.2-2x on these frames: at 256 x 256 the fitters
+are detection's, and the fit is under half the loop even at 30 a frame.
+
+**Peak finding alone**, ms per frame by step (`detect`): *photons* is the
+camera conversion (then numpy, one thread whatever the setting), *filter* the
+difference of Gaussians, *maxima + cutoff* the local maxima and the dynamic
+cutoff, *boxes* cutting the 13-px boxes.  The 2048 x 2048 frames are the 256
+frames tiled 8 x 8 (1920 molecules); the 4Pi strip is the 2017-11-28 tubulin
+(four channels of 168 x 168, 88 candidates a frame), where *photons* is the four
+channels converted and summed onto channel 0 (Spline 4Pi's detection image) and
+*boxes* is cut from the sum alone (the engine cuts all four):
+
+| | | in all | photons | filter | maxima + cutoff | boxes |
+| --- | --- | --- | --- | --- | --- | --- |
+| 256 x 256 | one thread | 0.82 (0.80-0.83) | 0.082 | 0.276 | 0.419 | 0.033 |
+| | ten cores | 0.27 (0.26-0.28) | 0.072 | 0.053 | 0.110 | 0.033 |
+| 2048 x 2048 | one thread | 53.6 (50.8-53.7) | 6.3 | 18.1 | 27.1 | 2.0 |
+| | ten cores | 16.6 (16.3-16.9) | 4.6 | 3.5 | 6.5 | 2.0 |
+| 4Pi tubulin | one thread | 0.69 (0.69-0.70) | 0.318 | 0.133 | 0.173 | 0.063 |
+| | ten cores | 0.47 (0.46-0.48) | 0.322 | 0.027 | 0.050 | 0.064 |
+
+The steps vary between runs by a few per cent, the photon conversion by up to
+30 % (2048 x 2048 on one thread: 4.6-6.4 ms).  On all cores what is left is what runs on one thread: the photon
+conversion (a quarter of 2048 x 2048's time, two thirds of 4Pi's) and cutting
+the boxes; maxima + cutoff is still the largest threaded step, 0.11 ms of 0.27
+at 256 x 256.  In the whole plugin detection costs what it costs here on all
+cores: 0.23-0.25 ms a frame at 256 x 256 (Gaussian 2D at 10 a frame: 67 % of
+the loop's 0.35 ms).
+
+**After: detection overlapped with the fit, the photons threaded** (2026-11-25,
+`d60301c8`).  Every fitter now fits a block in a worker while the next is
+converted, searched and cut (`LocalizationEngine.overlap`, as
+`MultiChannelEngine.overlap` did for 4Pi alone), on for a whole file, off for a
+live fit and a preview; the photon conversion and the 4Pi channel sum are
+threaded C++ (`csrc/photons.hpp`).  Not a number moved: the whole-plugin tables
+of all four fitters on both movies are bit-identical to before, every column in
+the same order.  Measured the same afternoon, before (`3363cece`) and after one
+right after the other, each step started at a 1-min load below 3 (2.6-3.0; it
+rose to 4-7 during the 2C and part of the elliptical runs, alike in both):
+
+| | whole, before | whole, after | | loop, before | loop, after | |
+| --- | --- | --- | --- | --- | --- | --- |
+| Gaussian 2D, 10/frame | 2 740 (2 740-2 750) | 3 370 (3 360-3 420) | 1.23x | 2 850 | 3 540 | 1.24x |
+| Gaussian 2D, 30/frame | 1 800 (1 760-1 840) | 2 120 (1 970-2 190) | 1.18x | 1 840 | 2 260 | 1.23x |
+| elliptical, 10/frame | 2 380 (2 370-2 380) | 2 890 (2 590-2 920) | 1.22x | 2 460 | 3 010 | 1.23x |
+| elliptical, 30/frame | 1 380 (1 360-1 430) | 1 810 (1 800-1 890) | 1.31x | 1 410 | 1 860 | 1.32x |
+| Spline 3D, 10/frame | 1 740 (1 680-1 780) | 2 060 (2 040-2 060) | 1.19x | 2 530 | 3 280 | 1.30x |
+| Spline 3D, 30/frame | 1 300 (1 270-1 300) | 1 500 (1 480-1 530) | 1.15x | 1 690 | 2 090 | 1.24x |
+| Spline 3D 2C, 10/frame | 838 (838-857) | 989 (989-989) | 1.18x | 1 020 | 1 240 | 1.22x |
+| Spline 3D 2C, 30/frame | 510 (507-541) | 675 (659-680) | 1.32x | 577 | 791 | 1.37x |
+
+frames/s, median of three (range).  **1.2-1.4x on the loop**, the lower half of
+what the table above predicted (1.2-1.7x): the prediction was an upper bound,
+and so it turned out -- the filter and the maxima are themselves threaded, and
+while the fit runs they share the cores with it.  Spline 3D's whole plugin gains
+less than its loop because opening its calibration (0.37 s) is a fifth of a
+2000-frame run; on a long movie the loop is what counts.
+
+Peak finding alone after (`detect`, ms per frame, the photons now on the
+threads the finder is given):
+
+| | | in all, before | in all, after | photons, before | photons, after |
+| --- | --- | --- | --- | --- | --- |
+| 256 x 256 | one thread | 0.82 (0.80-0.83) | 0.76 (0.76-0.77) | 0.075 | 0.028 |
+| | ten cores | 0.26 (0.26-0.27) | 0.20 (0.20-0.22) | 0.071 | 0.011 |
+| 2048 x 2048 | one thread | 51.3 (51.3-52.8) | 48.5 (47.7-49.0) | 5.2 | 1.6 |
+| | ten cores | 16.2 (16.1-17.1) | 12.6 (12.2-12.9) | 4.6 | 0.6 |
+| 4Pi tubulin | one thread | 0.70 (0.68-0.72) | 0.48 (0.47-0.48) | 0.327 | 0.103 |
+| | ten cores | 0.46 (0.45-0.48) | 0.17 (0.17-0.17) | 0.326 | 0.032 |
+
+The conversion is 3x faster even on one thread (one pass in C++ where numpy
+made three) and 7-10x on all cores; the 4Pi channel sum, conversion and the
+four channels' gather together, is 10x.  What is left on all cores is the
+maxima and cutoff (half of it), the filter, and cutting the boxes, which is
+still one thread.
+
+### Peak finding without the detours (2026-11-25)
+
+Four changes to peak finding, each keeping the candidates: the 3x3 maxima
+eight pixels at a time without branches (`csrc/maxima.hpp`); the maxima, the
+dynamic cutoff and the selection in one C++ pass per block, each frame's maxima
+kept in its thread's buffer and only the candidates returned
+(`csrc/detect.hpp`, `detect._fused`; a half with fewer than ten maxima goes to
+Python for the mean rule); the raw counts filtered as they are, only the boxes
+converted to photons (`detect.Counts`: the DoG's kernel sums to zero, so the
+offset cancels, the gain scales; the single-channel and the paired two-colour
+engines, not a noise map's per-pixel offsets nor the 4Pi channel sum); and the
+boxes cut in threaded C++ (`fit_rois.cut_boxes`).  The candidates on the
+speed-bench movies are the photons' but one in 117 000 (`dual_30`), a maximum
+whose neighbour came level within an ulp in the filter of the counts; the
+fitted tables are the same (`tests/test_detect_counts.py`).
+
+`benchmarks/fitters/speed.py detect`, ms per frame, median of three, main at
+`d60301c8` against this branch run back to back, 1-min load 2.5-2.7 (Word,
+`mediaanalysisd` running).  *before* is main after the overlap (the table
+above's *after*, measured again); *photons route* this branch searching photons,
+as the 4Pi channel sum still does; *raw counts* the route the single-channel and
+the paired two-colour engines take now:
+
+| | | before | photons route | raw counts |
+| --- | --- | --- | --- | --- |
+| 256 x 256 | one thread | 0.75 | 0.45 | 0.42 |
+| | ten cores | 0.21 | 0.09 | 0.08 |
+| 2048 x 2048 | one thread | 47.9 | 27.9 | 25.4 |
+| | ten cores | 12.5 | 5.8 | 5.3-6.0 |
+| 4Pi tubulin (sum) | one thread | 0.47 | 0.30 | -- |
+| | ten cores | 0.18 | 0.07-0.085 | -- |
+
+By step on ten cores at 256 x 256: maxima + cutoff 0.110 -> 0.023 ms, boxes
+0.033 -> 0.004, photons 0.010 -> none; the filter, 0.052, is now two thirds of
+what is left, so a cheaper estimate of the cutoff would not pay.
+
+**The whole plugin** (`speed.py plugin`), frames/s, median of three (range),
+`632dcf5a` (after the overlap) against `5e16c791`, one right after the other,
+each started at a 1-min load below 3 (2.6-2.7; the runs themselves raise it to
+4-7, alike in both), Word running:
+
+| | whole, before | whole, after | | loop, before | loop, after | |
+| --- | --- | --- | --- | --- | --- | --- |
+| Gaussian 2D, 10/frame | 3 420 (3 340-3 530) | 5 090 (4 930-5 160) | 1.49x | 3 580 | 5 460 | 1.52x |
+| Gaussian 2D, 30/frame | 2 350 (2 310-2 370) | 3 110 (3 030-3 130) | 1.32x | 2 430 | 3 240 | 1.34x |
+| elliptical, 10/frame | 2 870 (2 830-2 900) | 3 920 (3 870-4 100) | 1.37x | 3 020 | 4 140 | 1.37x |
+| elliptical, 30/frame | 1 800 (1 790-1 840) | 2 010 (2 000-2 040) | 1.11x | 1 850 | 2 060 | 1.11x |
+| Spline 3D, 10/frame | 2 060 (2 060-2 100) | 2 600 (2 570-2 640) | 1.26x | 3 280 | 4 760 | 1.45x |
+| Spline 3D, 30/frame | 1 610 (1 560-1 610) | 1 900 (1 870-1 900) | 1.18x | 2 220 | 2 830 | 1.27x |
+| Spline 3D 2C, 10/frame | 1 000 (983-1 010) | 1 270 (1 260-1 280) | 1.27x | 1 250 | 1 700 | 1.36x |
+| Spline 3D 2C, 30/frame | 687 (676-695) | 807 (805-821) | 1.17x | 813 | 975 | 1.20x |
+
+(The before column is faster than the overlap's own *after* above: that table
+was measured earlier in the day on a busier machine.)  1.3-1.5x at 10 a frame,
+1.1-1.3x at 30, where the fit in its worker is now what the loop waits for:
+the fit is 83-90 % of the loop's time at 30 a frame, so with detection
+overlapped, only a faster fit would help there.  At 10 a frame the filter is
+the largest part of detection (35-40 % of the loop).
+
+**4Pi** (`benchmarks/fourpi/speed.py --repeat 3`, `--save` before and
+`--compare` after): the engine's detection 0.77 -> 0.33 ms a frame on the
+tubulin and 0.44 -> 0.33 on Nup96; the whole plugin does not move (87 and 649
+frames/s), its fit being 99 % (tubulin) and half (Nup96) of the loop with
+detection overlapped.  Every localization is the same: 129 478 of the tubulin
+and 13 591 of Nup96 matched by frame and peak, x, y, z, phase, photons and logL
+all identical to the last bit.
 
 ## Rendering
 
@@ -375,7 +619,7 @@ What would help, in order -- the first two are done, below:
 **Done (2026-10): filters over the files shown, linking file by file.**
 `LocFilter.restrict` tests a layer's bounds on the spans of the files it
 shows (`LocSet.file_rows`), and `Tables` links a table of several files one
-file at a time, only the files the layers showing blinks show (NOTES.md,
+file at a time, only the files the layers showing blinks show (docs/NOTES.md,
 "Several files in one table").  The same run again, 10 files of 10 M:
 
 | | before | after |

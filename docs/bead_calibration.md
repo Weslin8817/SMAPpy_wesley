@@ -1,5 +1,10 @@
 # Bead spline calibration
 
+> **2026-11:** the *Bead calibration* window this page describes was retired.  Its method is the
+> *bead average* of the *PSF calibration* window (`calibrate/psf_window.py`), explained for users on the
+> help page *Bead average*; `smappy-calibrate --out` still runs it headless, and `smappy-calibrate` alone
+> opens the PSF calibration window.  The window's controls below are history.
+
 Build one single-channel PSF (point spread function: the image one emitter
 makes on the camera, at every height) from all selected bead stacks, as a
 spline calibration (also called a bead calibration, cspline or experimental
@@ -51,9 +56,11 @@ The upper-limit factor adjusts display contrast without modifying data: a factor
 of 0.5 saturates brighter pixels to reveal dimmer structure. The same calibration
 window now offers a Single channel / Dual color mode selector; switching retains
 the acquisitions and common settings and requires recalculation. Dual color
-adds a *registration* section -- the movie registration's `RegisterSettings`
-with a bead slide's defaults, the layout detected from the beads unless one is
-chosen -- and Transformation and Field diagnostics tabs; see
+adds a *channels* section -- where the two channels lie, the microscope's
+entry or chosen by hand, as the two-colour fitters' *channels* part asks it
+(`ArrangementSettings`) -- and a *registration* section -- how the beads are
+paired, the movie registration's `RegisterSettings` with a bead slide's
+defaults -- and Transformation and Field diagnostics tabs; see
 [dual-color calibration](dual_color_calibration.md).
 
 **Calculate fit quality** runs the production fitter on bead planes within the model's

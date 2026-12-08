@@ -15,16 +15,29 @@ expandable section.
 from __future__ import annotations
 
 import time
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import MISSING, asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import numpy as np
 
+# the region's shapes, the test and the copies onto a split chip's other channels are one module's,
+# the PSF calibration's region too (`drawn_region`); kept importable from here
+from ..drawn_region import (REGION_STYLE, RegionSettings, _clip_to_rectangle,  # noqa: F401
+                            channel_masks, channel_region, in_region, outline, region_copies)
+from ..drawn_region import draw as draw_region  # noqa: F401
+from ..figure_layout import arrange, best_grid
 from ..detect import AbsoluteCutoff, DoGFilter, DynamicCutoff, GaussFilter, PeakFinder
+from ..io import embedded
 from ..locs import Localizations
 from ..metadata import DEFAULT_PIXELSIZE_NM, CameraMetadata
-from ..calibrate.transform import RegisterSettings
+from ..calibrate.dual import (RegisterSettings, layout_param, main_channel_param,
+                              split_position_param)
+from ..calibrate.depth import (FOCUS_HELP, LEARN_CHOICES, LEARN_HELP, LEARN_WORDS, SAMPLE_FOCUS_CHOICES,
+                               SampleSettings, focus_mode, holds_focus, learn_order_field, learn_word, learns_pupil,
+                               settled_focus)
+from ..calibrate.medium import (cleared, differs, for_drawing, index_field, medium_field, mismatch_text, resolve,
+                               settle)
 from ..pipeline import FitSettings, fit_stack, provenance
 from ..psf import GaussianPSF, SplinePSF
 from . import (Context, FormState, Notice, ParamInfo, Plot, Plugin, PreflightChoice,
@@ -35,9 +48,8 @@ from .after_fit import AfterFitSettings, Finished, finish_localizations  # noqa:
 TIFF_FILTER = ("Image stacks (*.tif *.tiff *.ome.tif *.nd2 *.ND2 *.nD2 *.Nd2 *.sim.yaml);;"
                "Simulations (*.sim.yaml);;All files (*)")
 #: Spline 3D's *focus*: where the focus is in the sample, and how it is known -- the pupil model drawn
-#: for it (`smappy.calibrate.depth`) -- or the beads' spline as it was calibrated, at the coverslip
-FOCUS_CHOICES = (("auto", "auto"), ("insitu", "in situ"), ("typed", "typed"),
-                 ("calibrated", "as calibrated"))
+#: for it (`smappy.calibrate.depth`) -- or the beads' spline as it was calibrated; the sample part's
+FOCUS_CHOICES = SAMPLE_FOCUS_CHOICES
 #: frames the auto focus reads, in blocks spread over the movie, before the fit
 AUTO_FOCUS_BLOCKS, AUTO_FOCUS_BLOCK_FRAMES = 10, 50
 
@@ -181,26 +193,35 @@ class DetectionSettings:
         return PeakFinder(image_filter, cutoff, n_threads=n_threads)
 
 
-def in_region(x, y, shapes) -> np.ndarray:
-    """Which of the points ``x``, ``y`` the drawn region keeps: inside an
-    *include* shape if there is any, and inside no *exclude* shape.
+def region_problem(shapes, layout) -> Optional[str]:
+    """A line when the region leaves a channel nothing to fit, else None: a grid over each channel
+    judged as its candidates are.  With the shapes copied through the channels it takes a *fit in*
+    shape off every channel, or a *leave out* over a whole one -- seldom what was meant, and the
+    fit's only sign of it otherwise is a channel with no localizations."""
+    if not shapes or layout is None or layout.n_channels < 2:
+        return None
+    judged = channel_region(shapes, layout)
+    empty = []
+    for c, (x, y, w, h) in enumerate(layout.regions):
+        gx, gy = np.meshgrid(np.linspace(x, x + w - 1, 24), np.linspace(y, y + h - 1, 24))
+        if not in_region(gx.ravel(), gy.ravel(), judged).any():
+            empty.append(str(c + 1))
+    if not empty:
+        return None
+    which = " and ".join(empty)
+    return (f"the fit region leaves nothing of channel{'s' * (len(empty) > 1)} {which} to fit: "
+            f"draw a *fit in* shape over the sample, or clear the region")
 
-    SMAP's ``RoiAdder``, as shapes rather than a pixel mask: a shape is a
-    polygon (a rectangle is four corners) in the frame's pixels, so it is
-    kept in the settings, saved with a workspace or a chain, and means the
-    same on a stack of any size.  The edge counts as inside
-    (`regions.inside_polygon`), as for the ROIs.
-    """
-    from ..regions import inside_polygon
-    x, y = np.asarray(x, float), np.asarray(y, float)
-    included = [s["points"] for s in shapes or () if s.get("kind") == "include"]
-    excluded = [s["points"] for s in shapes or () if s.get("kind") == "exclude"]
-    keep = np.ones(x.shape, bool) if not included else np.zeros(x.shape, bool)
-    for points in included:
-        keep |= inside_polygon(x, y, points)
-    for points in excluded:
-        keep &= ~inside_polygon(x, y, points)
-    return keep
+
+class _Points:
+    """Positions as a Preview draws candidates: ``x``, ``y`` and a length."""
+
+    def __init__(self, xy):
+        xy = np.asarray(xy, float).reshape(-1, 2)
+        self.x, self.y = xy[:, 0], xy[:, 1]
+
+    def __len__(self) -> int:
+        return len(self.x)
 
 
 class RegionFinder:
@@ -209,17 +230,29 @@ class RegionFinder:
     The region acts on the candidates, not on the image: the frame is
     filtered whole -- a dynamic cutoff is set from the noise of the whole
     frame, as without a region -- and only which peaks go on to be fitted
-    changes.  Everything else is the finder's (`__getattr__`), so a preview
-    still reads its cutoff.
+    changes.  Candidates are whole pixels, so the region is made a pixel mask
+    once per frame size (`drawn_region.mask`) and each candidate looked up.
+    Everything else is the finder's (`__getattr__`), so a preview still reads
+    its cutoff.
     """
 
     def __init__(self, finder, shapes):
         self._finder = finder
         self.shapes = list(shapes)
+        self._mask = None
+
+    def mask_for(self, shape) -> np.ndarray:
+        """The region over frames of ``shape`` (..., h, w), made once per size."""
+        from ..drawn_region import mask
+        shape = tuple(int(v) for v in shape[-2:])
+        if self._mask is None or self._mask.shape != shape:
+            self._mask = mask(self.shapes, shape)
+        return self._mask
 
     def __call__(self, photons, first_frame: int = 0, **kwargs):
+        from ..drawn_region import keep
         candidates, filtered = self._finder(photons, first_frame=first_frame, **kwargs)
-        return candidates[in_region(candidates.x, candidates.y, self.shapes)], filtered
+        return candidates[keep(candidates.x, candidates.y, self.mask_for(np.shape(photons)))], filtered
 
     def __getattr__(self, name):
         return getattr(self._finder, name)
@@ -228,45 +261,71 @@ class RegionFinder:
         return f"{self._finder} in {len(self.shapes)} drawn shapes"
 
 
-#: how a shape of the region is drawn: what is fitted in, what is left out
-REGION_STYLE = {"include": dict(color="#2ca02c", ls="-"),
-                "exclude": dict(color="#d62728", ls="--")}
+class ChannelRegionFinder(RegionFinder):
+    """`RegionFinder` for candidates in a channel layer's channel (the main one unless told): the
+    region is drawn on the frame, as for a whole-chip fit, and copied onto the other channels
+    through the layout's map (`channel_region`); the mask is made on the frame and cut and
+    mirrored as the frames are (`drawn_region.channel_masks`), so a candidate looks up its own
+    channel's pixel."""
 
+    def __init__(self, finder, shapes, layout, channel: int = 0):
+        super().__init__(finder, shapes)
+        self.layout, self.channel = layout, channel
+        self.judged = channel_region(self.shapes, layout)
 
-def draw_region(ax, shapes) -> None:
-    """The region's shapes as outlines on a frame: green the parts fitted
-    in, dashed red the parts left out."""
-    for shape in shapes or ():
-        points = np.asarray(shape.get("points") or [], float)
-        if len(points) < 3:
-            continue
-        closed = np.vstack([points, points[:1]])
-        style = REGION_STYLE.get(shape.get("kind"), REGION_STYLE["include"])
-        ax.plot(closed[:, 0], closed[:, 1], lw=1.5, **style)
+    def mask_for(self, shape) -> np.ndarray:
+        if self._mask is None:
+            self._mask = channel_masks(self.shapes, self.layout)[self.channel]
+        return self._mask
 
 
 @dataclass
-class FitRegionSettings:
-    """Where in the frame to fit: shapes drawn on the preview's frame."""
-    shapes: list = param(default_factory=list, label="drawn", kind="shapes",
-                         help="drawn on the Preview's frame: candidates outside "
-                              "the include shapes, or inside an exclude shape, "
-                              "are not fitted")
-    use: bool = param(True, label="use the region",
-                      help="off fits the whole frame and keeps the shapes")
+class ChannelsSettings:
+    """How the camera chip is read: whole, or as a split camera's two channels, and how the split
+    lies -- the microscope's arrangement, or chosen for a microscope without an entry
+    (`calibrate.dual.resolve_arrangement`); never detected.
 
-    def active(self) -> bool:
-        return bool(self.use and self.shapes)
+    A 1C fitter reads the whole chip unless told: nothing in a file says whether the splitting
+    dichroic was in.  On *two channels* each channel is detected and fitted on its own
+    (`multichannel.SplitEngine`), positions on the chip where each channel saw them and a
+    ``camera_channel`` column.  A two-colour fitter always reads two channels and shows only the
+    arrangement."""
+    split: str = param("whole chip", label="read", choices=("whole chip", "two channels"),
+                       help="two channels: a split camera, each channel detected and fitted on "
+                            "its own; whether the dichroic was in, no file says")
+    # the arrangement in the words every form asks it in (`calibrate.dual.ArrangementSettings`)
+    layout: str = layout_param()
+    main_channel: str = main_channel_param()
+    split_position: Optional[int] = split_position_param()
+
+    @property
+    def two(self) -> bool:
+        return self.split == "two channels"
+
+    def chip_layout(self, camera: Optional[CameraMetadata], shape):
+        """The two channels as a `channels.ChannelLayout` on the chip (`calibrate.dual.chip_channels`),
+        for frames of ``shape`` from this camera ROI: what a two-channel table records
+        (``metadata["channels"]``) and a registration is measured between."""
+        from ..calibrate.dual import chip_channels
+        height, width = (int(v) for v in shape[-2:])
+        roi = tuple(camera.roi) if camera is not None and camera.roi is not None \
+            else (0, 0, width, height)
+        return chip_channels(self, roi, getattr(camera, "microscope", None))[1]
+
+    def layout_for(self, camera: CameraMetadata, shape):
+        """The two channels on the frames of this camera ROI: `chip_layout` put on the frames
+        (`ChannelLayout.on_camera`)."""
+        height, width = (int(v) for v in shape[-2:])
+        return self.chip_layout(camera, shape).on_camera(
+            camera.roi_offset if camera is not None else (0, 0), (height, width), cut_into=True)
+
+
+@dataclass
+class FitRegionSettings(RegionSettings):
+    """Where in the frame to fit: shapes drawn on the preview's frame (`drawn_region`)."""
 
     def summary(self) -> str:
-        """What the folded part's title says."""
-        if not self.shapes:
-            return "fit region: the whole frame"
-        inside = sum(1 for s in self.shapes if s.get("kind") == "include")
-        outside = len(self.shapes) - inside
-        bits = ([f"{inside} to fit in"] if inside else []) + \
-            ([f"{outside} left out"] if outside else [])
-        return "fit region: " + ", ".join(bits) + ("" if self.use else " (off)")
+        return "fit " + super().summary()
 
 
 @dataclass
@@ -286,51 +345,81 @@ class SplineModelSettings:
     calibration: str = param("", label="calibration", kind="open_file",
                              file_filter="Bead calibrations or fitted files (*.h5 *.hdf5 *_3dcal.mat *.mat)",
                              help="empty: auto, the calibration listed for this file's microscope "
-                                  "and state (the menu: all found); a bead calibration .h5 or a SMAP "
-                                  "_3dcal.mat; or a fitted .h5, for the calibration it was fitted with")
+                                  "and state (the menu: all found, and the microscope's pupil); a bead "
+                                  "calibration .h5 or a SMAP _3dcal.mat; a fitted .h5, for the "
+                                  "calibration it was fitted with; or 'microscope', its kept pupil.  "
+                                  "A pupil (Zernike) calibration adds focus: the PSF drawn for the "
+                                  "focus in the sample")
     # shown only for a calibration with a pupil model beside it (`SplineFit._focus_form`); one
-    # place in the sample, the focus, known three ways, or the beads' spline as it is
-    focus: str = param("auto", label="focus", choices=FOCUS_CHOICES,
-                       help="where the focus is in the sample, for the PSF drawn there from the pupil "
-                            "model, z then the height above the coverslip: auto, from the lowest "
-                            "localizations; in situ, learnt from the molecules with the beads' "
-                            "aberrations; typed; or as calibrated, the beads' PSF at the coverslip")
-    focus_nm: float = param(0.0, label="position", unit="nm", min=0.0,
+    # place in the sample, the focus -- from the coverslip's edge or typed -- or the beads' spline as it is;
+    # the sample part's fields, names and meanings (`depth.SampleSettings`), kept here so that saved
+    # settings stay valid
+    focus: str = param("edge", label="focus", choices=FOCUS_CHOICES, help=FOCUS_HELP)
+    # how much of the PSF the data's own molecules teach before the fit, the rest held from the calibration's
+    # pupil model, the start (`calibrate.depth.insitu_focus`); learning refines the focus, never replaces it
+    learn: str = param("nothing", label="learn", choices=LEARN_CHOICES, help=LEARN_HELP)
+    learn_order: Optional[int] = learn_order_field()
+    focus_nm: float = param(0.0, label="focus depth", unit="nm", min=0.0,
                             help="how far into the sample the objective was moved from the "
                                  "coverslip; typed here, else found at Preview or Run")
-    sample_index: Optional[float] = param(None, label="sample index", min=1.0, max=2.0,
-                                          advanced=True,
-                                          help="the sample's refractive index; auto: the beads' "
-                                               "medium the model was learnt with")
+    # the sample's index, a choice with presets, as the sample part's (`calibrate.medium`, `depth.SampleSettings`)
+    medium: str = medium_field("the index the calibration was learnt with")
+    sample_index: Optional[float] = index_field()
     z_start_nm: float = param(0.0, label="start z", unit="nm", advanced=True,
                               help="where each fit starts in z, relative to "
                                    "the calibration's focal plane")
 
+    def __post_init__(self):
+        settle(self.medium, self.sample_index)      # refuses an unknown choice; the pair is read by `resolve`
+        # the words before 2026-11-27: auto and in situ are the coverslip's edge, *learn* read on in situ only
+        self.focus, self.learn = settled_focus(self.focus, self.learn)
+
+    @property
+    def mode(self) -> str:
+        """How the focus is found: calibrated, typed, auto (the edge) or insitu (`depth.focus_mode`)."""
+        return focus_mode(self.focus, self.learn)
+
+    def n_med(self):
+        """What `depth` is handed as the sample's index (`medium.for_drawing`)."""
+        return for_drawing(self.medium, self.sample_index)
+
     def model(self, camera: Optional[CameraMetadata] = None,
               roisize: Optional[int] = None) -> SplinePSF:
-        from ..io.calibration import (load_spline_calibration, warn_on_em_mismatch,
+        from ..io.calibration import (load_spline_calibration, matched_to_em,
                                       warn_on_microscope_mismatch)
         if not self.calibration:
             raise ValueError("a spline fit needs a bead calibration file")
         calibration = load_spline_calibration(self.calibration)
         start = 0.0
         if self.focus == "typed":
-            # a run resolves *auto* to typed first, and *in situ* to its own spline
+            # a run resolves the edge to typed first, and in situ to its own spline
             # (`SplineFit.with_focus`); a model without either is the beads' spline
             from ..calibrate.depth import at_depth, in_focus
-            calibration = at_depth(calibration, self.focus_nm, self.sample_index)
+            calibration = at_depth(calibration, self.focus_nm, self.n_med())
             start = in_focus(calibration)
         elif self.focus == "calibrated":
             from ..calibrate.depth import in_focus
             start = in_focus(calibration)          # an in situ spline's plane in focus, else 0
         if camera is not None:
-            warn_on_em_mismatch(calibration, camera.em_on)
+            # mirrored after the focus: a PSF drawn at depth from the pupil model is in the beads' orientation
+            calibration = matched_to_em(calibration, camera.em_on)
             warn_on_microscope_mismatch(calibration, camera.microscope)
         if roisize is not None:
             # the ROI sits in the middle of the calibration grid, and a fit that
             # starts up to a pixel off centre reaches one further: any larger
             # and the model silently repeats its edge
             lateral = min(calibration.shape[1:])
+            field = getattr(calibration, "field_splines", None)
+            if field is not None and min(field.coeff.shape[-2:]) < lateral:
+                # a grid finer than 9 × 9 keeps only the middle of each node's spline
+                # (`field_splines.node_cells`): a larger bead box would not help
+                lateral = min(field.coeff.shape[-2:])
+                if roisize > lateral - 2:
+                    raise ValueError(
+                        f"the fit box ({roisize} px) must be at least 2 px smaller than "
+                        f"the calibration's field splines ({lateral} px across: a "
+                        f"{field.shape[0]} × {field.shape[1]} grid keeps only their middle): "
+                        f"make the fit box {lateral - 2} px or smaller")
             if roisize > lateral - 2:
                 raise ValueError(
                     f"the fit box ({roisize} px) must be at least 2 px smaller than "
@@ -353,7 +442,7 @@ class OutputSettings:
     show_tags: str = param("PIZStage", label="show image tags", advanced=True,
                            help="image tags drawn while the fit runs and when "
                                 "it is done, names or parts of names; empty: "
-                                "none (Analysis/Process/Image Tags)")
+                                "none (all of them: Analysis/Measure/Time Course)")
 
     def resolve(self, source_path: str) -> Optional[Path]:
         if not self.save:
@@ -402,6 +491,26 @@ def default_output_path(source_path) -> Path:
 FinishSettings = AfterFitSettings
 
 
+#: a live fit's focus on *auto*: it has no frames to find the edge in before it starts, so it fits as
+#: calibrated and says so -- it used to refuse at Run, 7 times on two installations in the first usage
+#: logs (2026-11), each time followed by the focus typed and the fit started again
+LIVE_AUTO_FOCUS = ("a live fit cannot find the focus from the coverslip edge before it starts: fitted as "
+                   "calibrated, z above the beads' focus.  Type the focus for z above the coverslip.")
+LIVE_INSITU = "in situ needs the movie before the fit: choose another focus for a live fit"
+
+
+def live_focus_notice(live: bool, mode: str) -> Optional[Notice]:
+    """The line under a spline fitter's form while *live* and a focus that needs the frames before the fit
+    are both set, so that it is read before Run, not after."""
+    if not live:
+        return None
+    if mode == "auto":
+        return Notice(LIVE_AUTO_FOCUS, kind="info")
+    if mode == "insitu":
+        return Notice(LIVE_INSITU[0].upper() + LIVE_INSITU[1:] + ".")
+    return None
+
+
 def _camera_choices() -> List:
     """The cameras in the database, for a file that identifies none."""
     from ..camera_db import database
@@ -438,6 +547,7 @@ class _FitPlugin(Plugin):
     registration comes from."""
 
     changes_locs = True
+    share_switch = ("source",)       # the computer shared with an acquisition, beside *frames per block*
 
     preview_help = ("run one frame and draw it: the detected candidates over "
                     "the image, and the filtered image the threshold acts on. "
@@ -445,6 +555,19 @@ class _FitPlugin(Plugin):
 
     def model(self, settings, camera: CameraMetadata):
         raise NotImplementedError
+
+    def writes(self, ctx, settings):
+        """The localization file, typed or its default beside the movie (`OutputSettings.resolve`):
+        a fit run again on the same movie is asked about before it replaces the first (`overwrite`)."""
+        output, source = getattr(settings, "output", None), getattr(settings, "source", None)
+        path = getattr(source, "path", "")
+        if output is None or not path:
+            return []
+        try:
+            resolved = output.resolve(path)
+        except Exception:
+            return []
+        return [] if resolved is None else [("output.path", Path(resolved).expanduser())]
 
     # ---------------------------------------------------------- the calibration on auto
     #: "single" or "dual" for a fitter that reads a bead calibration (`model.calibration`): then an
@@ -454,6 +577,10 @@ class _FitPlugin(Plugin):
     two_channel = False
     #: a 4Pi interference phase in the table: what *after the fit*'s 4Pi z needs
     phase = False
+    #: the *channels* part: "choice" -- whole chip or two channels (a 1C fitter), "two" -- always
+    #: two, the arrangement shown (a two-colour fitter), "own" -- a channels part of its own (4Pi),
+    #: "none" -- no channels part
+    channel_part = "choice"
     #: the kind of calibration a simulated recipe's (`simulate.source.recipe_calibration`) this
     #: fitter takes, where its model settings do not say; and what it sets beside it
     calibration_kind: Optional[str] = None
@@ -494,9 +621,30 @@ class _FitPlugin(Plugin):
         if self.calibration_kind is None or not settings.source.path:
             return settings
         from .. import calibration_list
+        from ..calibrate.microscope_psf import MICROSCOPE
         chosen = settings.model.calibration
         tell = ctx.report if ctx is not None else (lambda text: None)
+        if chosen == MICROSCOPE and self.calibration_kind == "single":
+            # the pupil kept with the microscope, drawn into a spline once and kept as a file, so that
+            # the history and the fitted file name what was fitted with (`calibrate.microscope_psf`)
+            from ..calibrate.microscope_psf import calibration_path, record
+            scope, em_on = self._scope(settings)
+            rec = record(scope)
+            path = calibration_path(scope, em_on)
+            if rec.get("theory"):
+                # a start, not a calibration: said where it cannot be missed, with what it was made of
+                (ctx.warn if ctx is not None else tell)(
+                    f"calibration: {scope.get('name')}'s optics in theory, no beads ({'; '.join(rec['theory'])}): "
+                    f"z may be off by tens of nanometres; learn the phase from the movie (model, learn), or "
+                    f"calibrate with beads")
+            else:
+                tell(f"calibration: {scope.get('name')}'s pupil, {path.name}")
+            return replace(settings, model=replace(settings.model, calibration=str(path)))
         if chosen:
+            if embedded.carried_format(chosen) is not None:
+                # a fitted file that carries its calibration is one (`io.embedded`): read as it is
+                tell(f"calibration: the one {Path(chosen).name} was fitted with, kept in it")
+                return settings
             recorded = calibration_list.recorded_calibration(chosen)
             if recorded is None:
                 return settings
@@ -510,8 +658,10 @@ class _FitPlugin(Plugin):
             kind = "dual-colour" if self.calibration_kind == "dual" else "bead"
             others = (f"; {len(found)} other{'s' if len(found) != 1 else ''} listed, for "
                       f"another microscope or state (choose one from the menu)" if found else "")
+            pupil = (" or the microscope's pupil" if self.calibration_kind == "single"
+                     and self._microscope_choice(settings) else "")
             raise ValueError(f"no {kind} calibration listed for this file's microscope and state"
-                             f"{others}: make one with PSF calibration, or choose a file")
+                             f"{others}: make one with PSF calibration, or choose a file{pupil}")
         entry = found[0][0]
         tell(f"calibration on auto: {entry.label()}")
         return replace(settings, model=replace(settings.model, calibration=entry.path))
@@ -534,8 +684,43 @@ class _FitPlugin(Plugin):
         state.choices["model.calibration"] = [
             (e.path, e.label() if ok else f"{e.label()} -- not this microscope or state")
             for e, ok in found]
+        if self.calibration_kind == "single":
+            mine = self._microscope_choice(settings)
+            if mine:
+                state.choices["model.calibration"].append(mine)
         state.hints["model.calibration"] = (f"auto: {found[0][0].label()}" if found and found[0][1]
                                             else "auto: none listed for this microscope and state")
+
+    def _scope(self, settings) -> tuple:
+        """(the file's microscope summary, its EM state): what the microscope's pupil is drawn for."""
+        resolved = self.resolution(settings)
+        if resolved is None:
+            raise ValueError("no file to find the microscope of")
+        camera = resolved.camera_metadata()
+        return camera.microscope, camera.em_on
+
+    def _microscope_choice(self, settings):
+        """``(MICROSCOPE, label)`` for the calibration's menu where the file's microscope keeps a pupil for
+        its state and colour -- or, keeping none, gives its optics, drawn in theory
+        (`microscope_psf.theory_pupil`) -- else None.  Asked with every change of the form: no drawing here."""
+        from ..calibrate.microscope_psf import MICROSCOPE, record
+        from ..microscope_db import database, emission_of, pupil_of
+        try:
+            scope, _ = self._scope(settings)
+        except Exception:
+            return None
+        pupil = pupil_of(scope)
+        if not pupil:
+            try:
+                rec = record(scope)
+            except Exception:
+                return None
+            return (MICROSCOPE, f"{scope.get('name')}'s optics in theory ({rec['key'] or 'no pupil kept'}), "
+                                f"a start for learning")
+        entry = database().get(str(scope.get("name")))
+        key = entry.pupil_key(scope.get("states") or {}, emission_of(scope)) if entry else ""
+        return (MICROSCOPE, f"{scope.get('name')}'s pupil, {key} (from {pupil.get('source') or 'beads'}, "
+                            f"{pupil.get('date') or '?'})")
 
     def _model_telling(self, ctx: Context, settings, camera: CameraMetadata):
         """`model`, with what it warned about said where the user reads it.
@@ -573,20 +758,92 @@ class _FitPlugin(Plugin):
 
     def view_camera(self, camera: CameraMetadata) -> CameraMetadata:
         """The camera of the space positions are reported in: the chip's,
-        its ROI included.  A channel layer reports them in channel 0's own
-        pixels, where the ROI has already been taken off."""
+        its ROI included -- for a channel layer too, whose positions are put
+        back on the chip (`multichannel.MultiChannelEngine.flush`)."""
         return camera
 
-    def engine(self, settings, camera: CameraMetadata, finder, model):
-        """What consumes the frames.  One ROI per candidate by default; the
-        multi-channel fitters override this with one ROI per channel."""
+    def engine(self, settings, camera: CameraMetadata, finder, model, source=None):
+        """What consumes the frames.  One ROI per candidate by default; on *two channels* one
+        engine per channel (`multichannel.SplitEngine`); the multi-channel fitters override this
+        with one ROI per channel."""
         from ..pipeline import LocalizationEngine
-        return LocalizationEngine(camera, finder, model, settings.fit)
+        channels = getattr(settings, "channels", None)
+        if channels is None or not getattr(channels, "two", False):
+            return LocalizationEngine(camera, finder, model, settings.fit)
+        from ..multichannel import SplitEngine
+        if source is None:
+            source = _open(replace(settings.source, live=False), watch=False)
+        layout = channels.layout_for(camera, source.shape)
+        base, shapes = (finder._finder, finder.shapes) if isinstance(finder, RegionFinder) \
+            else (finder, None)
+        finders = [ChannelRegionFinder(base, shapes, layout, c) if shapes else base
+                   for c in range(layout.n_channels)]
+        engine = SplitEngine(camera, finders, model, layout, settings.fit)
+        engine.chip = channels.chip_layout(camera, source.shape)
+        return engine
+
+    def provenance(self, camera: CameraMetadata, finder, model, settings, source) -> dict:
+        """The fitted file's record of how it was fitted (`pipeline.provenance`); a fitter
+        without a peak finder or a PSF fit (DECODE) records its own."""
+        return provenance(camera, finder, model, settings.fit, source=source)
+
+    def carried_calibration(self, ctx: Context, settings) -> Optional[bytes]:
+        """The calibration this run fits with, as the fitted file keeps it (`io.embedded`): the file the
+        *calibration* field names once resolved (`with_calibration`), knots and pupil model, so that the
+        localizations stand without it and serve as the calibration of another data set.  None for a
+        fitter without a calibration; a calibration that cannot be copied is said, and the fit goes on
+        with its path recorded as before."""
+        if self.calibration_kind is None:
+            return None
+        path = getattr(settings.model, "calibration", "")
+        if not path:
+            return None
+        try:
+            return embedded.image(path)
+        except Exception as error:
+            ctx.warn(f"the calibration could not be kept in the fitted file ({error}): it records "
+                     f"the path {path} alone")
+            return None
+
+    def checks(self, ctx: Context, settings, locs: Localizations) -> List[str]:
+        """Warnings about the fit as a whole, made when its last block is in and before its file
+        is closed, so they are written into it with the others (``warnings``); none by default.
+        DECODE's: localizations outside what its network was trained on."""
+        return []
 
     def finder(self, settings, camera: Optional[CameraMetadata] = None):
         """What finds the candidates, in each channel on its own for a
         multi-channel fitter."""
         return settings.detection.finder(settings.fit.n_threads)
+
+    def region_problem(self, settings, layout) -> Optional[str]:
+        """`region_problem` for this fit's region on ``layout``, the channel layer it fits on (None
+        on a whole chip): a line to warn with, or None."""
+        region = getattr(settings, "region", None)
+        if region is None or not region.active() or layout is None:
+            return None
+        return region_problem(list(region.shapes), layout)
+
+    def region_layout(self, settings):
+        """The channel layer this fit's region is judged on, for the form: the *two channels*'
+        split on this file's frames, None on the whole chip; kept per file and settings, as the
+        form asks with every change.  The fitters with a layer of their own override it."""
+        if not settings.source.path:
+            return None
+        # everything but the region, which is what changes while it is drawn
+        key = repr(replace(settings, region=FitRegionSettings()))
+        if getattr(self, "_region_layout_key", None) != key:
+            self._region_layout_value = self.layer_layout(settings)
+            self._region_layout_key = key
+        return self._region_layout_value
+
+    def layer_layout(self, settings):
+        """The channel layer this fit runs on, None on the whole chip (`region_layout`)."""
+        channels = getattr(settings, "channels", None)
+        if not getattr(channels, "two", False):
+            return None
+        source = _open(replace(settings.source, live=False), watch=False)
+        return channels.layout_for(self._camera(settings), source.shape)
 
     def region_finder(self, settings, camera: Optional[CameraMetadata] = None):
         """`finder`, keeping only the candidates in the drawn region
@@ -644,6 +901,11 @@ class _FitPlugin(Plugin):
         except Exception:
             pass
         try:
+            if state.notice is None:
+                state.notice = self._noise_notice(settings)
+        except Exception:
+            pass
+        try:
             self._calibration_form(settings, state)
         except Exception:
             pass
@@ -658,21 +920,67 @@ class _FitPlugin(Plugin):
                 state.shown.update(shown)
         except Exception:
             pass
+        channels = getattr(settings, "channels", None)
+        if channels is not None:
+            if self.channel_part == "none":
+                state.shown["channels"] = False
+            elif self.channel_part == "own":
+                pass                             # a fitter's own channels part says itself
+            else:
+                two = self.channel_part == "two" or channels.two
+                state.shown["channels.split"] = self.channel_part == "choice"
+                for name in ("layout", "main_channel", "split_position"):
+                    state.active[f"channels.{name}"] = two
+                said = self._arrangement_line(settings) if two else None
+                state.titles["channels"] = ("two channels" if two else "whole chip") + (
+                    f", {said or channels.layout}" if two else "")
+                # on *microscope* the entry says where the halves are, in the title and the
+                # layout's hint; the main channel is a choice either way
+                from ..calibrate.dual import arrangement_shown, main_channel_choices
+                for name, flag in arrangement_shown(channels).items():
+                    state.shown[f"channels.{name}"] = flag
+                if two and said and channels.layout == "microscope":
+                    state.hints["channels.layout"] = said
+                if two:
+                    state.choices["channels.main_channel"] = main_channel_choices(
+                        channels, self._microscope_summary(settings))
+                if self.channel_part == "two":
+                    registration = settings.model.registration
+                    state.titles["model.registration"] = registration_title(registration)
+                    state.shown.update(registration_shown(registration))
         region = getattr(settings, "region", None)
         if region is not None:
             state.titles["region"] = region.summary()
             state.active["region.use"] = bool(region.shapes)
+            if state.notice is None and region.active():
+                try:
+                    problem = self.region_problem(settings, self.region_layout(settings))
+                except Exception:
+                    problem = None
+                if problem:
+                    state.notice = Notice(problem)
         finish = getattr(settings, "finish", None)
         if finish is not None:
             # a step only where this fitter's table can take it: colours after
             # two channels, z after an elliptical Gaussian
             from .after_fit import shown
             model = getattr(settings, "model", None)
+            channels = getattr(settings, "channels", None)
             can = {"two_channel": self.two_channel,
                    "widths": bool(getattr(model, "elliptical", False)),
-                   "phase": self.phase}
+                   "phase": self.phase,
+                   # the halves of a 1C fit on two channels, for the overlay
+                   "split": not self.two_channel and bool(getattr(channels, "two", False)),
+                   # a field-dependent calibration: its centre spline and the bias subtracted
+                   "field": self.field_dependent(settings),
+                   # a network's pull toward the pixels, equalised
+                   "network": self.network}
             state.shown.update({f"finish.{name}": on
                                 for name, on in shown(finish, **can).items()})
+            # the overlay's beads are fitted in this fitter's own arrangement (`finish`)
+            state.shown["finish.overlay_channels.channels"] = False
+            # the field correction's calibration is this fit's
+            state.shown["finish.correction.calibration"] = False
             state.titles["finish"] = finish.summary(**can)
             from ..drift import merge_values
             dx, dt = merge_values(ctx.session if ctx is not None else None)
@@ -724,6 +1032,23 @@ class _FitPlugin(Plugin):
                      f"{'is' if len(unknown) == 1 else 'are'} not known." if unknown
                      else "; the values below are used.")
             return Notice(text, "Add readout mode...", "camera editor")
+        return None
+
+    def _noise_notice(self, settings) -> Optional[Notice]:
+        """With *per-pixel noise* on, what stands in its way, said before the run:
+        no map for this readout mode, or a map that does not cover the file's frames
+        (every channel of a split chip lies in them)."""
+        if not getattr(settings.fit, "per_pixel_noise", False):
+            return None
+        resolved = self.resolution(settings)
+        if resolved is None:
+            return None
+        camera = resolved.camera_metadata()
+        try:
+            from ..scmos import for_frames
+            for_frames(camera, _open(settings.source, watch=False).shape[-2:])
+        except Exception as error:
+            return Notice(str(error))
         return None
 
     def _camera_title(self, settings) -> str:
@@ -784,6 +1109,26 @@ class _FitPlugin(Plugin):
                  "camera.emgain": camera.is_em}
         return {"line": title, "status": status, "values": ", ".join(bits),
                 "sources": sources}, shown
+
+    def _microscope_summary(self, settings) -> Optional[dict]:
+        """This file's microscope, as a summary, or None."""
+        try:
+            resolved = self.resolution(settings)
+            found = resolved.microscope if resolved is not None else None
+            return found.summary() if found is not None else None
+        except Exception:
+            return None
+
+    def _arrangement_line(self, settings) -> Optional[str]:
+        """How the chip is split, in one line (`calibrate.dual.arrangement_line`), for this file's
+        microscope."""
+        from ..calibrate.dual import arrangement_line
+        scope = None
+        if settings.channels.layout == "microscope":
+            scope = self._microscope_summary(settings)
+            if scope is None:
+                return None
+        return arrangement_line(settings.channels, scope)
 
     def unknown_camera(self, settings) -> Optional[str]:
         """The question at Run for a camera that is in no database and
@@ -851,6 +1196,16 @@ class _FitPlugin(Plugin):
         return hints
 
     def react(self, changed: str, settings) -> Optional[Dict[str, Any]]:
+        if changed.endswith(("medium", "sample_index")):
+            # the sample's index left *typed*: its number dropped, or *auto* would read it as typed again
+            # (`calibrate.medium.settle`); a number typed over: *typed*
+            prefix = changed.rsplit(".", 1)[0] + "." if "." in changed else ""
+            part = settings
+            for name in filter(None, prefix.split(".")):
+                part = getattr(part, name, None)
+            if hasattr(part, "sample_index") and hasattr(part, "medium"):
+                return cleared(changed, part.medium, part.sample_index, prefix + "medium",
+                               prefix + "sample_index") or None
         if changed.endswith("cutoff_mode"):
             # the number is on the other mode's scale: its default instead
             prefix = changed[:-len("cutoff_mode")]
@@ -870,14 +1225,15 @@ class _FitPlugin(Plugin):
             # a simulated split camera knows the map between its halves and
             # writes it beside its recipe: a two-colour fitter takes it, as a
             # file picked by hand, unless one was chosen
-            transform = getattr(settings, "transform", None)
-            if transform is not None and hasattr(transform, "path"):
+            transform = getattr(getattr(settings, "model", None), "registration", None) \
+                if self.two_channel else None
+            if transform is not None:
                 from ..simulate.source import recipe_transform
                 written = recipe_transform(settings.source.path)
                 if written is not None and transform.path in (
                         "", getattr(self, "_default_transform", None)):
-                    updates["transform.path"] = str(written)
-                    updates["transform.calibrate"] = False
+                    updates["model.registration.path"] = str(written)
+                    updates["model.registration.map"] = "file"
                     self._default_transform = str(written)
             # a recipe drawn with a bead calibration: a spline fitter fits
             # with that calibration, unless one was chosen
@@ -893,6 +1249,18 @@ class _FitPlugin(Plugin):
                     updates["model.calibration"] = drawn[1]
                     updates.update(self.calibration_extras)
                     self._default_calibration = drawn[1]
+                    if kind == "dual":
+                        # a split camera is drawn with the beads' splines as they are (`simulate.camera`)
+                        updates["model.sample.focus"] = "calibrated"
+                    if kind == "single":
+                        # the focus the frames were drawn for, typed, else the beads' spline as it is
+                        from ..simulate.source import recipe_sample
+                        sample = recipe_sample(settings.source.path)
+                        updates.update({"model.focus": "calibrated"} if sample is None else
+                                       {"model.focus": "typed", "model.learn": "nothing",
+                                        "model.focus_nm": sample.focus_nm,
+                                        "model.medium": sample.medium,
+                                        "model.sample_index": sample.sample_index})
             # The camera is *not* copied in: a field on auto shows the file's
             # value as a grey hint (`describe`) and stays auto, so the run reads
             # the file it is given.  Copying turned the file's numbers into the
@@ -901,6 +1269,15 @@ class _FitPlugin(Plugin):
             return updates or None
         return None
 
+    # whether a network localizes, with no PSF model fitted: its table has a pixel grid to
+    # equalise (*after the fit*'s pixel equalisation)
+    network = False
+
+    def field_dependent(self, settings) -> bool:
+        """Whether this fit's calibration has a field (`field_splines`), for *after the fit*'s
+        field correction; never for a fitter without one."""
+        return False
+
     def finish(self, ctx: Context, settings, locs: Localizations) -> Finished:
         """What is run over the finished table before it is saved: the
         *after the fit* part (`after_fit.py`), nothing without one."""
@@ -908,6 +1285,9 @@ class _FitPlugin(Plugin):
         if wanted is None:
             return Finished(locs)
         from .after_fit import with_session_merge
+        from .overlay_channels import with_fitter
+        # the overlay's beads are read with this fit's camera, in its arrangement
+        wanted = replace(wanted, overlay_channels=with_fitter(wanted.overlay_channels, settings))
         return finish_localizations(locs, with_session_merge(wanted, ctx.session), ctx.report)
 
     def preview(self, ctx: Context, settings, frame: int = 0) -> Result:
@@ -918,6 +1298,12 @@ class _FitPlugin(Plugin):
         and earns a line saying why, while the candidates are still drawn over
         the frame they were found in.
         """
+        return self._frame_preview(ctx, settings, frame)
+
+    def _frame_preview(self, ctx: Context, settings, frame: int = 0, unfitted: str = "") -> Result:
+        """`preview`'s work; with ``unfitted`` the reason the frame cannot be fitted, said in place of a
+        fit -- a two-channel fitter whose channels could not be cut, whose engine would otherwise be
+        handed the plain stack and fail on it (an AttributeError on the source's `layout`)."""
         from ..camera import to_photons
 
         try:
@@ -941,11 +1327,27 @@ class _FitPlugin(Plugin):
         finder = self.region_finder(settings, camera)
 
         raw = source.frame(index)
-        photons = to_photons(raw, camera)/camera.excess_noise
-        candidates, filtered = finder(photons[None], first_frame=index)
-        # what detection applied to this frame, from the finder's own code
-        cutoff = float(finder.cutoffs(filtered)[0][0])
-        said = f"{cutoff:.3g}"
+        if getattr(fit, "per_pixel_noise", False):
+            # as the run reads them: each pixel's own offset off (the frame whole, cut after)
+            from ..scmos import for_frames
+            photons = for_frames(camera, raw.shape).to_photons(raw, camera.adu_to_photons)
+        else:
+            photons = to_photons(raw, camera)/camera.excess_noise
+        channels = getattr(settings, "channels", None)
+        layer = None
+        if self.channel_part == "choice" and channels.two:
+            # each channel on its own, drawn back on the frame
+            split = self.engine(settings, camera, finder, None, source)
+            layer = split.layout
+            xy, filtered, cutoffs = split.detect(photons[None], first_frame=index)
+            candidates = _Points(xy)
+            cutoff = max(cutoffs)
+            said = " and ".join(f"{k:.3g}" for k in cutoffs) + " (each channel)"
+        else:
+            candidates, filtered = finder(photons[None], first_frame=index)
+            # what detection applied to this frame, from the finder's own code
+            cutoff = float(finder.cutoffs(filtered)[0][0])
+            said = f"{cutoff:.3g}"
 
         region = getattr(settings, "region", None)
         shapes = list(getattr(region, "shapes", []) or [])
@@ -953,18 +1355,21 @@ class _FitPlugin(Plugin):
         locs, trouble = None, ""
         # the focus in the sample found first, as a run finds it, and drawn beside the frame
         fitting, extra = settings, {}
-        try:
-            fitting = self.with_focus(ctx, settings, source, camera, finder)
-            extra = self.focus_plots(settings, camera)
-        except Exception as error:
-            trouble = f"focus: {error}"
-        try:
-            model = self._model_telling(ctx, fitting, camera)
-            engine = self.engine(fitting, camera, finder, model)
-            engine.push(raw[None], first_frame=index)
-            locs = engine.flush()
-        except Exception as error:
-            trouble = "; ".join(filter(None, [trouble, f"{type(error).__name__}: {error}"]))
+        if unfitted:
+            trouble = unfitted
+        else:
+            try:
+                fitting = self.with_focus(ctx, settings, source, camera, finder)
+                extra = self.focus_plots(settings, camera)
+            except Exception as error:
+                trouble = f"focus: {error}"
+            try:
+                model = self._model_telling(ctx, fitting, camera)
+                engine = self.engine(fitting, camera, finder, model, source)
+                engine.push(raw[None], first_frame=index)
+                locs = engine.flush()
+            except Exception as error:
+                trouble = "; ".join(filter(None, [trouble, f"{type(error).__name__}: {error}"]))
 
         lines = [f"frame {index} of {source.n_frames}: {len(candidates)} candidates, "
                  f"cutoff {said} on the filtered image"]
@@ -972,6 +1377,9 @@ class _FitPlugin(Plugin):
             lines.append(f"{len(locs)} fitted")
         if trouble:
             lines.append("not fitted -- " + trouble)
+        problem = self.region_problem(settings, layer)
+        if problem:
+            lines.append(problem)
         text = "; ".join(lines)
 
         fitted = None
@@ -988,7 +1396,8 @@ class _FitPlugin(Plugin):
             """Detection on the left, the fit on the right: every peak the
             finder found, the filtered image the cutoff acts on, and only what
             was actually fitted."""
-            peaks, filtered_ax, fits = figure.subplots(1, 3, sharex=True, sharey=True)
+            # a row, a column or a grid, whichever shows the frames largest (`figure_layout`)
+            peaks, filtered_ax, fits = arrange(figure, 3, photons.shape[-2:], extra_width_in=0.6)
             shown = np.percentile(photons, 99.8) or None
 
             peaks.imshow(photons, cmap="gray", vmax=shown)
@@ -996,7 +1405,7 @@ class _FitPlugin(Plugin):
                        ms=9, mew=1, label=f"{len(candidates)} peaks")
             peaks.set(title=f"frame {index}: peaks found")
             peaks.legend(fontsize=7, loc="upper right")
-            draw_region(peaks, shapes)
+            draw_region(peaks, shapes, layer)
 
             # scaled to the cutoff, not to the brightest pixel: the question
             # this panel answers is how far the peaks sit above the threshold,
@@ -1029,7 +1438,8 @@ class _FitPlugin(Plugin):
         edit = (ShapeEdit("region.shapes", panel=0, shapes=shapes)
                 if getattr(settings, "region", None) is not None else None)
         return Result(text=text, settings=settings, plots=extra,
-                      plot=Plot(draw=plot, panels=3, size=(15, 6), edit=edit),
+                      plot=Plot(draw=plot, panels=3, size=(15, 6), edit=edit,
+                                relayout=lambda figure: best_grid(3, figure, photons.shape[-2:], 0.6)),
                       data={"frame": index, "candidates": len(candidates),
                             "cutoff": cutoff, "locs": locs, "error": trouble})
 
@@ -1043,7 +1453,6 @@ class _FitPlugin(Plugin):
             raise ValueError("choose a source file")
         source = self.open_source(settings, watch=src.live, stop_event=ctx.stop)
         camera = settings.camera.resolve(source)
-        fit = settings.fit
         finder = self.region_finder(settings, camera)
         settings = self.with_focus(ctx, settings, source, camera, finder)
         model = self._model_telling(ctx, settings, camera)
@@ -1053,13 +1462,20 @@ class _FitPlugin(Plugin):
         from ..frametags import FrameTags, acquisition
         tags = FrameTags()
         behind = [0]              # frames written and not yet read: the lag
+        # fewer frames at once where the computer is shared with an acquisition
+        # and its memory limit would not hold *frames per block* (`resources`):
+        # speed only, never the result
+        from ..resources import frames_per_block
+        chunk = frames_per_block(src.chunk, getattr(source, "shape", None), read_ahead=2)
+        if chunk < src.chunk:
+            ctx.report(f"{chunk} frames per block, within the memory this computer shares")
         if src.live:
             from ..io.watch import WatchSettings
             # given `ctx.writer_finished`, the writer's word ends the watch
             # and *stop after* is never consulted (`smappy.io.watch`)
             def on_behind(frames: int) -> None:
                 behind[0] = frames
-            blocks = self.watch_blocks(source, src.path, chunk=src.chunk, start=src.start,
+            blocks = self.watch_blocks(source, src.path, chunk=chunk, start=src.start,
                                        stop=src.stop,
                                        settings=WatchSettings(timeout=src.live_timeout,
                                                               poll=LIVE_POLL_SECONDS),
@@ -1070,7 +1486,7 @@ class _FitPlugin(Plugin):
         else:
             stop = min(src.stop, source.n_frames) if src.stop else None
             source.tags = tags
-            blocks = _until(source.frames(chunk=src.chunk, start=src.start, stop=stop),
+            blocks = _until(source.frames(chunk=chunk, start=src.start, stop=stop),
                             ctx.stop)
             total = max((stop if stop is not None else source.n_frames) - src.start, 0)
         # the frames kept with the table: counted as they go past, so the
@@ -1086,10 +1502,13 @@ class _FitPlugin(Plugin):
                      f"records, so they divide back into camera pixels exactly")
         ctx.emit("start", {"extent": camera_extent(self.view_camera(camera), source.shape),
                            "path": out})
-        record = provenance(camera, finder, model, fit, source=src.path)
+        record = self.provenance(camera, finder, model, settings, src.path)
         if self.calibration_kind is not None and "calibration" not in record:
             # a two-channel model is two splines and records neither: the file it came from
             record["calibration"] = {"file": str(settings.model.calibration)}
+        carried = self.carried_calibration(ctx, settings)
+        if carried is not None:
+            record[embedded.KEY] = carried
         record["acquisition"] = acquisition(source)
         writer = None
         if out is not None:
@@ -1177,9 +1596,22 @@ class _FitPlugin(Plugin):
         try:
             from ..pipeline import drive
             engine = self.engine(settings, camera, finder, model)
+            if hasattr(engine, "overlap"):
+                # a whole file: each block fitted while the next is found, the same table in the
+                # same order; a live fit shows each block as soon as it is fitted
+                engine.overlap = not src.live
+            problem = self.region_problem(settings, getattr(engine, "layout", None))
+            if problem:
+                ctx.warn(problem)
             drive(engine, blocks, sink=sink, progress=progress, read_ahead=2,
                   flush_seconds=0.0 if src.live else None)
             record["frame_tags"] = tags.table()
+            # the two channels a two-channel fit read, on the chip: what a registration from
+            # this table is measured between (`calibrate.transform`)
+            chip = getattr(engine, "chip", None)
+            record["channels"] = chip.to_dict() if chip is not None else None
+            for line in self.checks(ctx, settings, collected):
+                ctx.warn(line)
             # kept with the localizations, so a file that was fitted against
             # a mismatched calibration says so whoever opens it
             record["warnings"] = list(ctx.warnings)
@@ -1188,14 +1620,22 @@ class _FitPlugin(Plugin):
                                      "frame_tags": record["frame_tags"],
                                      "acquisition": record["acquisition"]}
                                     | ({"warnings": record["warnings"]}
-                                       if record["warnings"] else {}))
+                                       if record["warnings"] else {})
+                                    | ({"channels": record["channels"]}
+                                       if record["channels"] else {}))
         finally:
             if writer is not None:
                 writer.close()
         stats = dict(engine.stats)
         collected.metadata["stats"] = stats
-        for key in ("frame_tags", "acquisition", "warnings"):
-            if record[key]:
+        # the camera with it, the microscope it was recognised as included: a table fitted here
+        # is read as the file it is saved to would be -- a registration of fitted beads spells
+        # out *layout: microscope* from it, and without it *after the fit*'s overlay failed
+        # (2026-11).  The calibration and DECODE's model too: *Field correction* draws the spline
+        # the fit used again from them
+        for key in ("camera", "frame_tags", "acquisition", "warnings", "channels", "calibration",
+                    embedded.KEY, "decode"):
+            if record.get(key):
                 collected.metadata[key] = record[key]
         seconds = time.perf_counter() - started
         rate = stats["frames"] / seconds if seconds > 0 else 0.0
@@ -1230,7 +1670,8 @@ class _FitPlugin(Plugin):
             from ..io.hdf5 import save_localizations
             save_localizations(out, finished.locs, record)
         raw = keeper.image(self.view_camera(camera), source=str(src.path),
-                           name=f"{Path(str(src.path)).name}: raw frames")
+                           name=f"{Path(str(src.path)).name}: raw frames",
+                           layout=getattr(source, "layout", None))
         if raw is not None and out is not None:
             # last, after any rewrite above: that one starts the file again
             from ..io.hdf5 import save_images
@@ -1294,11 +1735,11 @@ def _open(src: SourceSettings, watch: bool, stop_event=None):
 #
 # Every fitter's form is the same parts in the same order -- the frames, the
 # camera, detection, the PSF model, the fit, the output -- and only the model
-# is each fitter's own.  The parts are declared once, in halves rather than in
-# one base: a dataclass lays out its bases' fields first, the most basic base
-# first, so a part that sits *between* two of them -- the 2D two-colour fit's
-# *transform* -- needs a half on either side.  A fitter that declares `model`
-# again keeps it where the first half put it.  Saved workspaces and chains
+# is each fitter's own -- a two-channel model holds its registration, the map
+# between the channels, beside the PSF it belongs with.  The parts are declared
+# once, in halves rather than in one base: a dataclass lays out its bases'
+# fields first, the most basic base first, so a part could sit between the two.
+# A fitter that declares `model` again keeps it where the first half put it.  Saved workspaces and chains
 # name the fields by these paths (``fit.roisize``), so they are the contract.
 @dataclass
 class _Reading:
@@ -1308,6 +1749,9 @@ class _Reading:
     # camera is read far more often than it is set
     camera: CameraSettings = param(default_factory=CameraSettings, label="microscope",
                                    collapsed=True, kind="microscope")
+    # folded, its title how the chip is read: most fits read it whole
+    channels: ChannelsSettings = param(default_factory=ChannelsSettings, label="channels",
+                                       collapsed=True)
     detection: DetectionSettings = field(default_factory=DetectionSettings)
     # folded, its title what is drawn: most fits use the whole frame
     region: FitRegionSettings = param(default_factory=FitRegionSettings,
@@ -1339,6 +1783,254 @@ class GaussianFitSettings(_Finishing, _Writing, _Reading):
 class SplineFitSettings(_Finishing, _Writing, _Reading):
     model: SplineModelSettings = field(default_factory=SplineModelSettings)
 
+
+TRANSFORM_FILTER = ("Channel transformation (*_2ct.h5 *.h5 *.hdf5);;"
+                    "All files (*)")
+
+#: how a two-channel fitter takes the channel move (`smappy.channel_move`, gui-plan §4b)
+MOVES = (("none", "none"), ("typed", "typed"), ("measured", "measured"))
+
+
+# The move's fields, made by functions so that each registration part puts them after its own map
+# (dataclass inheritance would put them first); DECODE's and the training's part is the move alone.
+def _move():
+    # measured by default (Jonas, 2026-11-23): a splitter moves between days, and a move left out pairs nothing;
+    # where it cannot be measured the fit goes on with the registration as it is, and says so
+    return param("measured", label="move", choices=MOVES,
+                 help="none: the map as it is; typed: moved by the rows and columns below; "
+                      "measured: from this movie, by the fit with x and y free per channel "
+                      "(Preview shows it; kept beside the movie)")
+
+
+def _rows():
+    return param(0.0, label="moved by", unit="rows",
+                 help="how far the second channel lies from where the map puts it, along the chip's rows")
+
+
+def _columns():
+    return param(0.0, label="and", unit="columns", beside=True, help="the same along the columns")
+
+
+def _over_time(help="a smooth curve over the frames instead of one move: for a splitter that drifts "
+                    "during the acquisition (the figure shows the drift either way)"):
+    return param(False, label="over time", help=help)
+
+
+def _learn():
+    # a shift, or an affine -- the shift with a rotation, scale and shear, constant over the movie (Jonas,
+    # 2026-11-23); either way one correction composed with the map
+    return param("shift", label="learn", choices=(("shift", "shift"), ("affine", "affine")), beside=True,
+                 help="shift: how far the second channel moved; affine: also how it turned, scaled and "
+                      "sheared, learnt from the same pairs (for a splitter turned since the beads)")
+
+
+def _blocks():
+    return param(20, label="blocks", min=2, advanced=True,
+                 help="blocks of frames spread over the movie the move is measured on")
+
+
+def _block_frames():
+    return param(50, label="frames a block", min=5, advanced=True, beside=True, help="frames in each block")
+
+
+@dataclass
+class ChannelMoveSettings:
+    """How far a split camera's second channel moved on the chip since the beads, on top of their map:
+    DECODE's and the DECODE training's part, whose map is always the calibration's, and what the
+    fitters' *channel registration* hands `smappy.channel_move` (`move_of`)."""
+    move: str = _move()
+    rows: float = _rows()
+    columns: float = _columns()
+    over_time: bool = _over_time()
+    learn: str = _learn()
+    blocks: int = _blocks()
+    block_frames: int = _block_frames()
+
+
+MOVE_FIELDS = ("move", "rows", "columns", "over_time", "learn", "blocks", "block_frames")
+
+
+@dataclass
+class ChannelTransformSettings:
+    """Gaussian 2D 2C's *channel registration*: where the second channel is.
+
+    The *map* measured from this very movie -- its first frames fitted with a plain Gaussian, the
+    pairs registered, the real fit run with the result -- or a file's: from *Calibrate transform*,
+    a dual-colour bead calibration or an earlier run.  The movie is the usual case: a ratiometric
+    experiment images every molecule twice and so carries its own registration; a file is for a
+    splitter known to be stable, or data too sparse to register on.
+
+    One part with the move (`ChannelMoveSettings`'s fields), because the two answer one question.
+    Over a map measured from the movie a move measured once is the same Gaussians on the same movie,
+    nothing; only *over time* adds to it, the channels drifting during the acquisition."""
+    # the movie by default (the user's, 2026-11-05): a Gaussian fit has no bead calibration to bring a
+    # map along, and the movie's own thousands of pairs measure it where the splitter is today
+    map: str = param("movie", label="map", choices=(("movie", "from this movie"), ("file", "file")),
+                     help="from this movie: fit its first frames with a plain Gaussian and register "
+                          "the pairs; file: a transformation measured earlier")
+    path: str = param("", label="transformation", kind="open_file",
+                      file_filter=TRANSFORM_FILTER,
+                      help="from Register/Calibrate transform, or a dual-colour "
+                           "bead calibration")
+    # A cap, not a target: what is wanted is enough *pairs*, and how many
+    # frames that takes depends entirely on the sample and the dye.
+    calibrate_frames: int = param(5000, label="at most", unit="frames", min=50,
+                                  help="the most frames the calibration pass "
+                                       "fits, however few localizations they "
+                                       "give")
+    calibrate_locs: int = param(10000, label="localizations wanted", min=500,
+                                help="in the dimmer of the two channels, which "
+                                     "is what limits the pairs; blocks are read "
+                                     "until this is reached or the frame cap is")
+    calibrate_blocks: int = param(10, label="spread over", unit="blocks", min=1,
+                                  help="the frames are taken as this many "
+                                       "evenly spaced blocks across the whole "
+                                       "movie, not as one run at the start")
+    # how a registration is measured, from the movie here and by *Calibrate transform*; where
+    # the channels lie is the fitter's *channels* part's
+    measure: RegisterSettings = param(default_factory=RegisterSettings, label="measuring",
+                                      collapsed=True)
+    calibrate_skip: int = param(500, label="skip the first", unit="frames", min=0,
+                                help="the opening frames of a movie are not "
+                                     "single molecules: everything is on at "
+                                     "once and often saturated, and fitting "
+                                     "that gives a registration nothing to "
+                                     "pair")
+    save_calibration: bool = param(True, label="save it", advanced=True,
+                                   help="write the measured transformation "
+                                        "beside the output, as *_2ct.h5")
+    move: str = _move()
+    rows: float = _rows()
+    columns: float = _columns()
+    over_time: bool = _over_time()
+    learn: str = _learn()
+    blocks: int = _blocks()
+    block_frames: int = _block_frames()
+
+    def load(self):
+        from ..calibrate.transform import load_transform
+        if not self.path and self.map == "movie":
+            # reached only when the measurement from the movie failed, which says why beside this
+            raise ValueError("a two-channel fit needs a transformation, and none was measured "
+                             "from this movie")
+        if not self.path:
+            raise ValueError("a two-channel fit needs a transformation: choose a "
+                             "file, or set the registration's map to 'from this movie'")
+        return load_transform(self.path)
+
+
+def _like(cls, name: str):
+    """A field as ``cls`` declares it -- default and presentation -- for a part that asks the same."""
+    f = cls.__dataclass_fields__[name]
+    if f.default_factory is not MISSING:
+        return field(default_factory=f.default_factory, metadata=f.metadata)
+    return field(default=f.default, metadata=f.metadata)
+
+
+@dataclass
+class SplineTransformSettings:
+    """Spline 3D 2C's *channel registration*: the calibration's map, a file's, or one measured from this
+    movie, and the move on top; the PSFs are always the calibration's.
+
+    *From this movie* (docs/psf-model-parts-plan.md, "two colours from a wrong map"): a bead calibration's
+    map is often wrong for today's sample -- a splitter realigned, the camera moved -- by more than the
+    move's vote reaches (±10 px).  The movie is measured as Gaussian 2D 2C measures it, each half fitted on
+    its own and the pairs registered over the whole chip, whatever the shift (`calibrate.transform.
+    register_channels`).  A Gaussian's centre is not the spline's, a few nm apart in z-dependent ways, so
+    the *move*, measured with the spline model itself, still runs on top of it (not so over Gaussian 2D 2C's,
+    where it would be the same Gaussians again)."""
+    map: str = param("calibration", label="map",
+                     choices=(("calibration", "the calibration's"), ("movie", "from this movie"), ("file", "file")),
+                     help="the calibration's: the beads' own; from this movie: each half fitted, the pairs "
+                          "registered, any shift; file: a _2ct.h5 in its place -- the calibration's PSFs in "
+                          "every case")
+    path: str = param("", label="transformation", kind="open_file", file_filter=TRANSFORM_FILTER,
+                      help="a _2ct.h5 to use in place of the calibration's map")
+    calibrate_frames: int = _like(ChannelTransformSettings, "calibrate_frames")
+    calibrate_locs: int = _like(ChannelTransformSettings, "calibrate_locs")
+    calibrate_blocks: int = _like(ChannelTransformSettings, "calibrate_blocks")
+    measure: RegisterSettings = _like(ChannelTransformSettings, "measure")
+    calibrate_skip: int = _like(ChannelTransformSettings, "calibrate_skip")
+    save_calibration: bool = _like(ChannelTransformSettings, "save_calibration")
+    move: str = _move()
+    rows: float = _rows()
+    columns: float = _columns()
+    over_time: bool = _over_time()
+    learn: str = _learn()
+    blocks: int = _blocks()
+    block_frames: int = _block_frames()
+
+    def load(self):
+        from ..calibrate.transform import load_transform
+        if not self.path:
+            raise ValueError("the registration's map is a file, and none is chosen")
+        return load_transform(self.path)
+
+
+def from_movie(settings) -> bool:
+    """Whether the registration's map is measured from the movie (Gaussian 2D 2C's)."""
+    return getattr(settings.model.registration, "map", "") == "movie"
+
+
+def registration_file(registration) -> str:
+    """The file the map is read from, or "" when it is the movie's or the calibration's."""
+    return registration.path if getattr(registration, "map", "file") == "file" else ""
+
+
+def move_of(registration) -> ChannelMoveSettings:
+    """The move a *channel registration* asks for, as `smappy.channel_move` takes it.  Over Gaussian 2D 2C's
+    map from the movie: none, or measured as a shift when *over time* asks for the drift; over Spline 3D
+    2C's, as asked (the spline's centres are not the Gaussians' that measured the map)."""
+    if getattr(registration, "map", "") == "movie" and not isinstance(registration, SplineTransformSettings):
+        return ChannelMoveSettings(**{**{f: getattr(registration, f) for f in MOVE_FIELDS},
+                                      "move": "measured" if registration.over_time else "none",
+                                      "learn": "shift"})
+    if isinstance(registration, ChannelMoveSettings):
+        return registration
+    return ChannelMoveSettings(**{f: getattr(registration, f) for f in MOVE_FIELDS})
+
+
+def calibration_map(move: ChannelMoveSettings) -> SplineTransformSettings:
+    """Spline 3D 2C's *channel registration* with the calibration's map and ``move`` on top: how
+    DECODE and its training measure a move, with the spline model that made the map."""
+    return SplineTransformSettings(**{f: getattr(move, f) for f in MOVE_FIELDS})
+
+
+def move_shown(prefix: str, s) -> Dict[str, bool]:
+    """Which of a part's move rows the form shows: the move typed or how it is measured; over a map
+    from the movie only *over time* (and how it is measured, while it is on)."""
+    movie = getattr(s, "map", "") == "movie" and not isinstance(s, SplineTransformSettings)
+    measured = s.over_time if movie else s.move == "measured"
+    return {f"{prefix}.move": not movie,
+            f"{prefix}.rows": not movie and s.move == "typed", f"{prefix}.columns": not movie and s.move == "typed",
+            f"{prefix}.over_time": movie or s.move == "measured", f"{prefix}.learn": not movie and s.move == "measured",
+            f"{prefix}.blocks": measured, f"{prefix}.block_frames": measured}
+
+
+def registration_title(s) -> str:
+    """The part's title: where the map comes from, then the move on top of it."""
+    if s.map == "movie":
+        where = "from this movie"
+    elif s.map == "calibration":
+        where = "the calibration's"
+    else:
+        where = Path(s.path).name if s.path else "no file chosen"
+    m = move_of(s)
+    gaussian_movie = s.map == "movie" and not isinstance(s, SplineTransformSettings)
+    moved = ("" if m.move == "none" else ", drift over time" if gaussian_movie
+             else f", move {m.move}" + (" over time" if m.move == "measured" and m.over_time else ""))
+    return f"channel registration: {where}{moved}"
+
+
+def registration_shown(s) -> Dict[str, bool]:
+    """Which rows of a fitter's *channel registration* the form shows: the map's own, then the move's."""
+    shown = {"model.registration.path": getattr(s, "map", "file") == "file"}
+    if hasattr(s, "calibrate_frames"):
+        for name in ("calibrate_frames", "calibrate_locs", "calibrate_blocks", "calibrate_skip", "measure",
+                     "save_calibration"):
+            shown[f"model.registration.{name}"] = s.map == "movie"
+    shown.update(move_shown("model.registration", s))
+    return shown
 
 # The links two channels can share, declared once for both two-channel
 # models.  Fields made by functions rather than inherited, for the reason the
@@ -1391,6 +2083,20 @@ class DualModelSettings(_LinkedChannels):
                                   "microscope and state (the menu: all found); one from PSF "
                                   "calibration in Dual colour mode; or a fitted .h5, for the one it "
                                   "was fitted with")
+    # a pupil (Zernike) calibration only (`DualSplineFit._sample_form`): both PSFs drawn for the focus in the
+    # sample (`calibrate.depth.dual_depth_calibration`), on the coverslip's edge found from the main channel's
+    # spots before the fit; with *learn*, the part's own, learnt from the movie's molecules in both channels
+    # (`DualSplineFit.with_focus`)
+    sample: SampleSettings = param(default_factory=SampleSettings,
+                                   label="in the sample",
+                                   help="a pupil calibration's two PSFs drawn for a focus in the sample: z "
+                                        "is then the height above the coverslip")
+    # *learn* before 2026-11-27, now the sample part's (`sample.learn`): read once and folded in there
+    learn: str = param("", label="learn", hidden=True,
+                       help="before 2026-11-27: what in situ learnt; now in the sample part")
+    learn_registration: bool = param(False, label="learn registration",
+                                     help="in situ: the map between the channels learnt from the molecules "
+                                          "too, and fitted with; off: the calibration's (or the file's)")
     link_xy: bool = _link_xy()
     link_z: bool = param(True, label="link z",
                          help="one z for both channels: this is the sqrt(2)")
@@ -1398,32 +2104,49 @@ class DualModelSettings(_LinkedChannels):
     link_background: bool = _link_background()
     photon_ratio: Optional[float] = _photon_ratio(
         "the split the calibration's two PSFs carry")
+    # where the second channel is: the calibration's own map or a file's; the channels'
+    # rectangles are the *channels* part's
+    # and how far it moved on the chip since the beads, on top of that map (gui-plan §4b)
+    registration: SplineTransformSettings = param(default_factory=SplineTransformSettings,
+                                                  label="channel registration", collapsed=True)
+
+    def __post_init__(self):
+        if self.learn:
+            # a map from before 2026-11-27: *learn* was read on in situ only, which the sample part translated
+            # into a *learn* of its own (the focus and the blur) -- the level is this field's
+            from ..calibrate.depth import learn_key
+            if self.sample.learn != "nothing":
+                self.sample.learn = learn_key(self.learn)
+            self.learn = ""
 
     def load(self):
         from ..calibrate.dual import load_dual_color_calibration
         if not self.calibration:
             raise ValueError("a two-channel fit needs a dual-colour calibration")
-        return load_dual_color_calibration(self.calibration)
+        calibration = load_dual_color_calibration(self.calibration)
+        # *auto* is resolved to typed before a fit (`DualSplineFit.with_focus`); what reads the calibration
+        # before that -- its geometry, a registration measured -- reads the beads' splines
+        if self.sample.mode != "typed":
+            return calibration
+        from ..calibrate import depth
+        if not depth.has_model(calibration.main):
+            return calibration
+        return depth.dual_at_depth(calibration, self.calibration, self.sample.focus_nm, self.sample.n_med())
 
     def model(self, calibration, camera: Optional[CameraMetadata] = None):
+        from ..calibrate.depth import in_focus
         from ..io.calibration import warn_on_em_mismatch, warn_on_microscope_mismatch
         from ..psf import GlobalSplinePSF
         if camera is not None:
             warn_on_em_mismatch(calibration.main, camera.em_on)
             warn_on_microscope_mismatch(calibration.main, camera.microscope)
-        # the secondary as the channel layer cuts it, flipped back along a mirror
-        return GlobalSplinePSF(calibration.layer_splines(), self.shared())
+        # the secondary as the channel layer cuts it, flipped back along a mirror; a drawn pair's fits
+        # start at its plane in focus, as Spline 3D's do
+        return GlobalSplinePSF(calibration.layer_splines(), self.shared(), z_start_nm=in_focus(calibration.main))
 
 
 @dataclass
-class _SplineTransform:
-    """Spline 3D 2C's registration, where the 2D form has its own (`_Transform`); the class is defined
-    below, with the 2D form's: the calibration's PSFs, another registration."""
-    transform: SplineTransformSettings = field(default_factory=lambda: SplineTransformSettings())
-
-
-@dataclass
-class DualSplineFitSettings(_Finishing, _Writing, _SplineTransform, _Reading):
+class DualSplineFitSettings(_Finishing, _Writing, _Reading):
     model: DualModelSettings = field(default_factory=DualModelSettings)
 
 
@@ -1435,7 +2158,8 @@ class GaussianFit(_FitPlugin):
     # 2: the camera's read noise in the likelihood (1 e- without EM gain)
     # 3: nm columns only; the pixel ones (`x_pix`, ...) are no longer written
     # 4: the dynamic cutoff's quantiles nearest-rank, as SMAP takes them
-    version = "4"
+    # 5: a fit region on two channels a part of the sample: copied onto the other channel (`region_copies`)
+    version = "6"
 
     def model(self, settings, camera):
         return settings.model.model()
@@ -1454,16 +2178,47 @@ class SplineFit(_FitPlugin):
     # 6: *focus* on auto by default: a pupil (Zernike) calibration is drawn for the focus in the
     #    sample, z the height above the coverslip (`calibrate.depth`)
     # 7: *focus in situ* holds a minimal bead model's γ, where it held a flat magnitude (`insitu_run.held_pupil`)
-    version = "7"
+    # 8: a fit region on two channels a part of the sample: copied onto the other channel (`region_copies`)
+    # 9: beads taken with the other EM gain than the data: the spline mirrored in x (`matched_to_em`)
+    # 10: and *focus* on auto's spots mirrored into the beads' orientation (`depth.in_beads_orientation`)
+    version = "12"
     calibration_kind = "single"
 
     def model(self, settings, camera):
-        return settings.model.model(camera, roisize=settings.fit.roisize)
+        model = settings.model.model(camera, roisize=settings.fit.roisize)
+        if model.field_dependent and self._corrected_afterwards(settings):
+            # *after the fit*'s field correction: the centre spline, its bias subtracted afterwards
+            import copy
+            centre = copy.copy(model.calibration)
+            centre.field_splines = None
+            model = replace(model, calibration=centre)
+        return model
 
-    def model_file(self, settings):
-        """The pupil model beside the calibration as it stands (*auto* resolved), or None: what
-        *focus* draws from.  Kept per calibration, since the form asks with every change."""
-        from ..calibrate.depth import model_file
+    @staticmethod
+    def _corrected_afterwards(settings) -> bool:
+        finish = getattr(settings, "finish", None)
+        return bool(getattr(finish, "field_correction", False))
+
+    def field_dependent(self, settings) -> bool:
+        from ..calibrate.microscope_psf import MICROSCOPE
+        from ..field_correction import has_field
+        if settings.model.calibration == MICROSCOPE:
+            return False
+        try:
+            path = self.with_calibration(settings).model.calibration
+        except Exception:
+            return False
+        return has_field(path)
+
+    def drawable(self, settings):
+        """The calibration as it stands (*auto* resolved) if it has a pupil model to draw at depth -- a
+        model file beside it, or the microscope's pupil it records (`calibrate.depth.has_model`) -- else
+        None: what *focus* draws from.  Kept per calibration, since the form asks with every change; the
+        microscope's pupil is not drawn for the form's sake (`_microscope_choice` says it has one)."""
+        from ..calibrate.depth import has_model
+        from ..calibrate.microscope_psf import MICROSCOPE
+        if settings.model.calibration == MICROSCOPE:
+            return MICROSCOPE if self._microscope_choice(settings) else None
         try:
             path = self.with_calibration(settings).model.calibration
         except Exception:
@@ -1471,14 +2226,15 @@ class SplineFit(_FitPlugin):
         if not path or not Path(path).is_file():
             return None
         key = (str(path), Path(path).stat().st_mtime)
-        if getattr(self, "_model_file_key", None) != key:
+        if getattr(self, "_drawable_key", None) != key:
             from ..io.calibration import load_spline_calibration
             try:
-                found = model_file(load_spline_calibration(path))
+                cal = load_spline_calibration(path)
+                found = cal if has_model(cal) else None
             except Exception:
                 found = None
-            self._model_file_key, self._model_file_value = key, found
-        return self._model_file_value
+            self._drawable_key, self._drawable_value = key, found
+        return self._drawable_value
 
     def describe(self, ctx: Optional[Context], settings) -> FormState:
         state = super().describe(ctx, settings)
@@ -1486,29 +2242,92 @@ class SplineFit(_FitPlugin):
             self._focus_form(settings, state)
         except Exception:
             pass
+        try:
+            self._theory_notice(settings, state)
+        except Exception:
+            pass
+        # only where the focus is asked at all: a spline without a pupil model fits as calibrated anyway
+        live = live_focus_notice(settings.source.live, settings.model.mode)
+        if live is not None and state.shown.get("model.focus", False):
+            state.notice = live
         return state
+
+    def _theory_notice(self, settings, state) -> None:
+        """A line under the form while the calibration is the microscope's optics in theory and nothing is
+        learnt: a start fitted as if it were the microscope's PSF."""
+        from ..calibrate.microscope_psf import MICROSCOPE
+        m = settings.model
+        if state.notice is not None or m.calibration != MICROSCOPE or m.mode == "insitu":
+            return
+        choice = self._microscope_choice(settings)
+        if choice and "in theory" in choice[1]:
+            state.notice = Notice("The microscope keeps no pupil: its optics are drawn in theory, without its "
+                                  "aberrations.  Learn at least the phase (learn) for z to be right, or "
+                                  "calibrate with beads.", kind="info")
+
+    def preflight(self, ctx: Context, settings):
+        """The camera's question first; then, for in situ learning more than the focus that has not been learnt
+        for these settings before, its cost -- minutes, where the focus alone takes seconds -- with the focus
+        alone as the other answer."""
+        asked = super().preflight(ctx, settings)
+        m = settings.model
+        if asked is not None or m.mode != "insitu" or m.learn == "blur":
+            return asked
+        from ..calibrate import depth
+        key = self._focus_key(settings)
+        if depth.found(key) is not None or depth.kept(key) is not None:
+            return None
+        return PreflightQuestion(
+            f"Learning the {LEARN_WORDS[m.learn]} in situ fits the movie's molecules in rounds before the fit: "
+            f"several minutes, longer on a CPU.  It is kept for these settings, so it is learnt once.",
+            run_label="Learn them", choices=(
+                PreflightChoice("Learn the focus alone",
+                                settings=replace(settings, model=replace(m, learn="blur")),
+                                help="the calibration's aberrations, the focus and the blur learnt: seconds"),))
 
     def _focus_form(self, settings, state) -> None:
         """*focus* and its rows only for a calibration with a pupil model beside it: a bead average
-        has no model to draw at another place.  *position* is typed only on *typed*; on *auto* and
-        *in situ* it shows what the last Preview or Run found for this file, if it found it."""
+        has no model to draw at another place.  *focus depth* is typed only on *typed*; on the coverslip's
+        edge it shows what the last Preview or Run found for this file -- the edge, and what learning made
+        of it -- if it found it."""
         from ..calibrate import depth
         m = settings.model
-        has = self.model_file(settings) is not None
-        shown = has or m.focus in ("typed", "insitu")
+        drawable = self.drawable(settings)
+        has = drawable is not None
+        shown = has or m.focus == "typed" or m.mode == "insitu"
+        drawn = shown and m.focus != "calibrated"
         state.shown["model.focus"] = shown
-        state.shown["model.focus_nm"] = shown and m.focus != "calibrated"
-        state.shown["model.sample_index"] = shown and m.focus != "calibrated"
+        state.shown["model.learn"] = drawn
+        state.shown["model.learn_order"] = drawn and learns_pupil(m.learn)
+        state.shown["model.focus_nm"] = drawn
+        state.shown["model.medium"] = drawn
+        state.shown["model.sample_index"] = drawn
         state.active["model.focus_nm"] = m.focus == "typed"
-        if m.focus in ("auto", "insitu"):
+        if m.focus == "edge":
             found = depth.found(self._focus_key(settings))
-            word = "auto" if m.focus == "auto" else "in situ"
-            state.hints["model.focus_nm"] = (f"{word}: {found.focus_nm:.0f} nm, found before"
-                                             if found is not None else f"{word}: found at Preview or Run")
+            hint = depth.focus_hint(m.mode, found)
+            state.hints["model.focus_nm"] = (f"{hint}, found before" if found is not None
+                                             else hint.replace("found from the movie", "found at Preview or Run"))
         if shown and has and m.focus != "calibrated":
             try:
-                state.hints["model.sample_index"] = (
-                    f"auto: {depth.medium(depth.load(self.model_file(settings))):g}")
+                immersion = None
+                if isinstance(drawable, str):           # the microscope's pupil, not drawn yet
+                    from ..microscope_db import pupil_of
+                    medium = (pupil_of(self._scope(settings)[0]) or {}).get("n_medium")
+                else:
+                    # recorded with the spline since November 2026 (`pupil.learnt_index`), else the model's
+                    medium = depth.learnt_index(drawable)
+                    immersion = depth.learnt_immersion(drawable)
+                    if medium is None:
+                        medium = depth.medium(depth.model_of(drawable))
+                state.hints["model.medium"] = "as calibrated"
+                stands = resolve("" if m.medium == "typed" else m.medium, None, medium, immersion)
+                state.hints["model.sample_index"] = ("the immersion's" if stands == "matched" else
+                                                     "as calibrated" if stands is None else stands)
+                if medium is not None:
+                    drawn = resolve(m.medium, m.sample_index, float(medium), immersion)
+                    if state.notice is None and drawn != "matched" and differs(drawn, medium):
+                        state.notice = Notice(mismatch_text(float(drawn), float(medium)), kind="info")
             except Exception:
                 pass
 
@@ -1516,8 +2335,15 @@ class SplineFit(_FitPlugin):
         """What a focus found depends on: the movie and its range, the calibration, the sample's index,
         and -- for *auto*, which fits the movie's spots -- the detection, the fit box and the camera.  A
         Preview finds it once for these, and the Run after it uses it."""
+        from ..calibrate.microscope_psf import MICROSCOPE, path_for, record
         try:
-            settings = self.with_calibration(settings)
+            if settings.model.calibration == MICROSCOPE:
+                # the file it will be drawn into, without drawing it: the form asks with every change
+                scope, em_on = self._scope(settings)
+                settings = replace(settings, model=replace(settings.model,
+                                                           calibration=str(path_for(record(scope), em_on))))
+            else:
+                settings = self.with_calibration(settings)
         except Exception:
             pass
         m, src = settings.model, settings.source
@@ -1527,34 +2353,43 @@ class SplineFit(_FitPlugin):
                 return (str(path), Path(path).stat().st_mtime)
             except OSError:
                 return (str(path), None)
-        key = [m.focus, stamp(src.path), stamp(m.calibration), m.sample_index]
-        if m.focus == "auto":
+        # the mode, in the words the keys had before 2026-11-27, so that what was kept stays found
+        mode = m.mode
+        key = [mode, stamp(src.path), stamp(m.calibration), m.n_med()]
+        if mode == "insitu" and m.learn != "blur":
+            key.append({"phase": "aberrations", "apodisation": "everything"}[m.learn])
+            if m.learn_order is not None:
+                key.append(("order", int(m.learn_order)))
+        if mode == "insitu" and holds_focus(m.focus):
+            key.append(("typed", m.focus_nm))
+        if mode == "auto":
             key += [src.start, src.stop, repr(settings.detection), settings.fit.roisize,
                     repr(getattr(settings, "region", None)), repr(settings.camera)]
         return tuple(key)
 
     def with_focus(self, ctx: Context, settings, source, camera, finder):
-        """*focus* on *auto* or *in situ* found before the fit and written in, so that the history and
-        the file name what was fitted with, never "auto", as the calibration on auto is named: *auto*
-        as the position, typed (`calibrate.depth.auto_focus`); *in situ* as the spline it learnt, kept
-        in the configuration directory (`calibrate.depth.keep`), as calibrated.  Kept for the session
+        """The focus on the coverslip's edge, or anything learnt, found before the fit and written in, so
+        that the history and the file name what was fitted with, as the calibration on auto is named: the
+        edge as the position, typed (`calibrate.depth.auto_focus`); in situ as the spline it learnt, kept
+        in the configuration directory (`calibrate.depth.keep`), as the beads' focus.  Kept for the session
         (`calibrate.depth.remember`), so a Preview finds it once and the Run after it does not again.
-        A calibration without a pupil model has nothing to draw: *auto* fits it as calibrated."""
+        A calibration without a pupil model has nothing to draw: the edge fits it as calibrated."""
         from ..calibrate import depth
         m = settings.model
-        if m.focus not in ("auto", "insitu"):
+        mode = m.mode
+        if mode not in ("auto", "insitu"):
             return settings
         from ..io.calibration import load_spline_calibration
         cal = load_spline_calibration(m.calibration)
-        if depth.model_file(cal) is None:
-            if m.focus == "auto":
+        if not depth.has_model(cal):
+            if mode == "auto":
                 return replace(settings, model=replace(m, focus="calibrated"))
             raise ValueError("in situ needs a calibration made with the pupil (Zernike) method: its "
                              "aberrations are held")
         try:
             import torch  # noqa: F401 -- only asked whether it is there
         except ImportError:
-            if m.focus == "auto":
+            if mode == "auto":
                 # the default must not stop a fit that worked before: said, and fitted as calibrated
                 ctx.warn("focus on auto needs torch to draw the PSF in the sample (pip install "
                          "smappy-smlm[uipsf]): fitted as calibrated, z above the beads' focus")
@@ -1562,10 +2397,12 @@ class SplineFit(_FitPlugin):
             raise ValueError("a focus in situ draws the PSF with uipsf, which needs torch: pip install "
                              "smappy-smlm[uipsf]")
         if settings.source.live:
-            raise ValueError(f"a focus {'on auto' if m.focus == 'auto' else 'in situ'} needs the frames "
-                             f"before the fit: type it for a live fit")
+            if mode == "auto":
+                ctx.warn(LIVE_AUTO_FOCUS)
+                return replace(settings, model=replace(m, focus="calibrated"))
+            raise ValueError(LIVE_INSITU)
         found = self.found_focus(ctx, settings, source, camera, finder, cal)
-        if m.focus == "auto":
+        if mode == "auto":
             return replace(settings, model=replace(m, focus="typed", focus_nm=round(found.focus_nm, 1)))
         path = depth.kept_path(self._focus_key(settings))
         return replace(settings, model=replace(m, focus="calibrated", calibration=str(path),
@@ -1573,45 +2410,54 @@ class SplineFit(_FitPlugin):
 
     def focus_plots(self, settings, camera) -> dict:
         from ..calibrate import depth
-        if settings.model.focus not in ("auto", "insitu"):
+        if settings.model.mode not in ("auto", "insitu"):
             return {}
         found = depth.found(self._focus_key(settings))
         return {} if found is None or found.heights is None else {"focus": focus_plot(found, settings)}
 
     def found_focus(self, ctx: Context, settings, source, camera, finder, cal):
-        """The focus *auto* or *in situ* finds (`calibrate.depth.AutoDepth`), from this session's or
+        """The focus the edge or in situ finds (`calibrate.depth.AutoDepth`), from this session's or
         an earlier one's, or found now with what it does said as it goes."""
         from ..calibrate import depth
         m = settings.model
+        mode = m.mode
         key = self._focus_key(settings)
-        found = depth.found(key) or (depth.kept(key) if m.focus == "insitu" else None)
+        found = depth.found(key) or (depth.kept(key) if mode == "insitu" else None)
         if found is not None:
             ctx.report(f"focus {found.method}: {found.focus_nm:.0f} nm above the coverslip, as found before")
             return depth.remember(key, found)
-        if m.focus == "auto":
+        if mode == "auto":
             images = sample_rois(source, camera, finder, settings.fit.roisize, settings.source)
             if not len(images):
                 raise ValueError("no spots found in the frames the focus is looked for in: review "
                                  "detection, or type the focus")
-            found = depth.auto_focus(cal, images, m.sample_index, n_threads=settings.fit.n_threads,
+            images = depth.in_beads_orientation(images, cal, camera.em_on)
+            found = depth.auto_focus(cal, images, m.n_med(), n_threads=settings.fit.n_threads,
                                      report=ctx.report)
-            ctx.report(f"focus on auto: {found.focus_nm:.0f} nm above the coverslip, from the lowest "
+            ctx.report(f"focus from the edge: {found.focus_nm:.0f} nm above the coverslip, from the lowest "
                        f"of {found.n} localizations, {len(found.passes)} passes")
         else:
-            # in situ starts where auto puts it: seconds, where its own estimate takes minutes
-            start = None
-            try:
-                start = self.found_focus(ctx, replace(settings, model=replace(m, focus="auto")),
-                                         source, camera, finder, cal).focus_nm
-            except ValueError:
-                pass
-            found = depth.insitu_focus(cal, [settings.source.path], camera, m.sample_index, start,
-                                       progress=ctx.report, cancel=ctx.stop)
+            # in situ starts where the edge puts it: seconds, where its own estimate takes minutes; a typed
+            # focus is held where it was typed
+            hold = holds_focus(m.focus)
+            start = m.focus_nm if hold else None
+            if not hold:
+                try:
+                    start = self.found_focus(ctx, replace(settings, model=replace(m, focus="edge", learn="nothing")),
+                                             source, camera, finder, cal).focus_nm
+                except ValueError:
+                    pass
+            found = depth.insitu_focus(cal, [settings.source.path], camera, m.n_med(), start,
+                                       progress=ctx.report, cancel=ctx.stop, learn=m.learn, hold_focus=hold,
+                                       order=m.learn_order)
+            if start is not None and not hold:
+                found.edge_nm = start
             if depth.keep(key, found) is None:
                 raise ValueError("the focus learnt in situ could not be kept for the fit: see the "
                                  "configuration directory's sample_depth folder")
+            learnt = ("" if m.learn == "blur" or found.fallback else f", the {LEARN_WORDS[m.learn]} learnt")
             ctx.report(f"focus in situ: {found.focus_nm:.0f} nm above the coverslip, blur "
-                       f"{found.blur_nm:.0f} nm, from {found.n} molecules")
+                       f"{found.blur_nm:.0f} nm{learnt}, from {found.n} molecules")
         for note in found.notes:
             ctx.report(f"focus {found.method}: {note}")
         for message in found.messages:
@@ -1637,7 +2483,7 @@ def focus_plot(found, settings):
             from ..io.calibration import load_spline_calibration
             try:
                 focus_height = in_focus(at_depth(load_spline_calibration(settings.model.calibration),
-                                                 found.focus_nm, settings.model.sample_index))
+                                                 found.focus_nm, settings.model.n_med()))
             except Exception:
                 focus_height = None
         if focus_height is not None:
@@ -1648,6 +2494,31 @@ def focus_plot(found, settings):
         ax.set(xlabel="height above the coverslip (nm)", ylabel="localizations", title=title)
         ax.legend(frameon=False, fontsize=8)
     return draw
+
+
+def channel_photons(frames, camera, settings, source) -> np.ndarray:
+    """A `channels.ChannelSource`'s block (n, C, h, w) in photons, as the run reads it: with
+    *per-pixel noise*, each pixel's own offset off, the map cut into the channels as the frames
+    are (`scmos.for_layout`)."""
+    from ..camera import to_photons
+    if getattr(settings.fit, "per_pixel_noise", False):
+        from ..scmos import for_layout
+        noise = for_layout(camera, source.layout, source.base.shape[-2:])
+        return noise.to_photons(frames, camera.adu_to_photons)
+    return to_photons(frames, camera) / camera.excess_noise
+
+
+class MainChannel:
+    """A `channels.ChannelSource` read as its main channel alone, (n, h, w): what `sample_rois` cuts spots from
+    for a two-channel fitter's focus on *auto* (`DualSplineFit.with_focus`)."""
+
+    def __init__(self, source):
+        self.source = source
+        self.n_frames = source.n_frames
+
+    def frames(self, chunk: int = 100, start: int = 0, stop: Optional[int] = None):
+        for first, block in self.source.frames(chunk=chunk, start=start, stop=stop):
+            yield first, block[:, 0]
 
 
 def sample_rois(source, camera, finder, roisize: int, src) -> np.ndarray:
@@ -1696,17 +2567,201 @@ class _TwoChannelFit(_FitPlugin):
     """
 
     _loaded = None             # (path, registration) of the run in progress
+    _active_move = None        # the channel move's change over time the run in progress follows (`channel_move`)
+    _used = None               # the registration it fits with, the correction composed (`_with_move`)
+    _moves: dict = {}          # measured moves by their key (`measure_move`), shared by the previews and runs
     two_channel = True
+    channel_part = "two"
 
     def registration_path(self, settings) -> str:
         raise NotImplementedError
+
+    # ----------------------------------------------------------- the channel move (gui-plan §4b)
+    def channel_move(self, settings, report=lambda text: None):
+        """``(ChannelMove or None, the measurement's data or None)`` the part asks for: none, typed, or
+        measured -- from this instance's or the movie's cache (`channel_move.cached`), else now."""
+        from ..channel_move import ChannelMove
+        m = move_of(settings.model.registration)
+        if m.move == "typed":
+            move = ChannelMove.typed(m.columns, m.rows)
+            return (None if move.is_zero() else move), None
+        if m.move != "measured":
+            return None, None
+        key = self.move_key(settings)
+        if key in self._moves:
+            return self._moves[key]
+        from .. import channel_move as cm
+        found = cm.cached(settings.source.path, key)
+        if found is not None:
+            self._moves[key] = (found, None)
+            return found, None
+        try:
+            move, data = self.measure_move(settings, report)
+        except ValueError as error:
+            # too few pairs, nothing fitted: the fit goes on with the registration as it is, and says so
+            report(f"the channel move was not measured -- {error}; fitting with the registration as it is")
+            self._moves[key] = (None, {"failed": str(error)})
+            return None, {"failed": str(error)}
+        cm.keep(settings.source.path, key, move)
+        self._moves[key] = (move, data)
+        return move, data
+
+    def move_key(self, settings) -> str:
+        """What the measurement depends on: the movie, the registration and the settings it runs with."""
+        from ..channel_move import cache_key
+        what = {"fitter": type(self).__name__, "move": asdict(move_of(settings.model.registration)), "model": asdict(settings.model),
+                "detection": asdict(settings.detection) if hasattr(settings, "detection") else None,
+                "frames": [settings.source.start, settings.source.stop], "camera": asdict(settings.camera),
+                "channels": asdict(settings.channels) if hasattr(settings, "channels") else None}
+        return cache_key(settings.source.path, self.registration_path(settings), what)
+
+    def measure_move(self, settings, report=lambda text: None):
+        """The channel move from this movie (`smappy.channel_move`): a vote of the two channels' peaks for
+        the start, then the fit with x and y free per channel on blocks spread over the movie, its pairs'
+        shifts combined -- constant, or over time.  Returns ``(ChannelMove, data for the figure)``."""
+        from .. import channel_move as cm
+        from ..detect import Candidates
+        from ..locs import concat
+        from ..multichannel import MultiChannelEngine
+        from ..pipeline import drive
+        m = move_of(settings.model.registration)
+        source = self.open_source(settings)
+        layout = source.layout
+        camera = self._camera(settings)
+        if camera is None:
+            raise ValueError(f"could not read the camera from {settings.source.path}")
+        camera.require("conversion", "offset")
+        finder = self.finder(settings, camera)
+        src = settings.source
+        n = source.n_frames
+        stop = min(src.stop, n) if src.stop else n
+        length = max(int(m.block_frames), 1)
+        starts = np.unique(np.linspace(src.start, max(stop - length, src.start), max(int(m.blocks), 1)).astype(int))
+        # the start: each channel's peaks, voted on
+        report("channel move: the channels' peaks")
+        found = [[], []]
+        for first in starts:
+            for at, block in source.frames(chunk=length, start=int(first), stop=int(min(first + length, stop))):
+                channels = channel_photons(block, camera, settings, source)
+                for c, (w, h) in enumerate(layout.sizes):
+                    found[c].append(finder(np.ascontiguousarray(channels[:, c, :h, :w]), first_frame=int(at))[0])
+
+        def joined(parts):
+            return Candidates(*(np.concatenate([getattr(p, f) for p in parts]) for f in ("frame", "x", "y", "value")))
+        coarse, strength = cm.vote(joined(found[0]), joined(found[1]), layout)
+        base = cm.ChannelMove(coarse[None], None, {"how": "vote"})
+        # the fit, x and y free per channel, partners where the vote puts them
+        report(f"channel move: about {coarse[1]:+.1f} rows, {coarse[0]:+.1f} columns by the peaks; fitting "
+               f"{len(starts)} blocks with x, y free per channel")
+        free = replace(settings, model=replace(settings.model, link_xy=False))
+        engine = MultiChannelEngine(camera, finder, self.model(free, camera), layout, settings.fit,
+                                    base.layer_drift(layout), detection="pairs",
+                                    photon_factors=self.photon_factors(settings), frame_shape=source.base.shape[-2:])
+        parts = []
+        for first in starts:
+            drive(engine, source.frames(chunk=length, start=int(first), stop=int(min(first + length, stop))),
+                  sink=parts.append)
+        parts = [p for p in parts if p is not None and len(p)]
+        if not parts:
+            raise ValueError("channel move: nothing was fitted in the blocks")
+        locs = concat(parts)
+        if "dx_nm_ch1" not in locs:
+            raise ValueError("channel move: the fit gave no second-channel positions")
+        # the better half by their lateral error, as Spline 4Pi's channel drift takes them
+        err = np.asarray(locs["xy_err_nm"] if "xy_err_nm" in locs else locs["x_err_nm"], float)
+        good = np.isfinite(err) & (err <= np.nanmedian(err))
+        sizes, _ = camera.pixelsize_nm_or_default
+        frame, shift, perr = cm.pair_shifts(locs[good], layout, sizes, base)
+        if len(frame) < cm.MIN_PAIRS:
+            raise ValueError(f"channel move: {len(frame)} well-fitted pairs, too few to measure it by; "
+                             f"type the move, or fit more frames (blocks)")
+        record = {"how": "measured", "vote_px": coarse.tolist(), "vote_strength": round(strength, 1),
+                  "blocks": len(starts), "block_frames": length}
+        z_all = np.asarray(locs["z_nm"], float)[good][cm.usable(locs[good])] if "z_nm" in locs else None
+        linear = centre = None
+        if m.learn == "affine":
+            # where each pair's partner lies, its shift regressed on that, z a term of its own
+            pos = cm.partner_positions(locs[good], layout, sizes, camera.roi_offset)[cm.usable(locs[good])]
+            linear, centre, _, k, se_l, _ = cm.fit_affine(pos, shift, perr, z_all)
+            shift = shift - (pos - centre) @ linear.T
+            rot, scale = cm.rotation_scale(linear)
+            record.update(rotation_mrad=round(rot * 1e3, 4), scale_ppm=round(scale * 1e6, 1),
+                          linear_se=np.round(se_l, 6).tolist(), z_slope_px_per_um=np.round(k * 1e3, 4).tolist())
+        if not m.over_time:
+            # a constant move hides one that changes over the movie: each block's own, said when they spread more than
+            # a quarter pixel.  Only the channels' move against each other: the sample's drift is the same in both
+            block = np.searchsorted(starts, frame, side="right") - 1
+            means = [np.median(shift[block == b], 0) for b in np.unique(block) if (block == b).sum() >= cm.MIN_PAIRS]
+            if len(means) > 1:
+                spread = float(np.max(np.ptp(np.asarray(means), 0)))
+                if spread > cm.DRIFT_WARN_PX:
+                    record["drift_px"] = round(spread, 3)
+        if m.over_time:
+            grid, curve, kept = cm.over_time(frame, shift, perr, float(starts[0]), float(min(starts[-1] + length, stop)))
+            _, se, _ = cm.constant(shift, perr)
+            move = cm.ChannelMove(curve, grid, {**record, "pairs": kept, "error_px": float(np.nanmax(se))},
+                                  linear, centre)
+        else:
+            mean, se, kept = cm.constant(shift, perr)
+            move = cm.ChannelMove(mean[None], None, {**record, "pairs": kept, "error_px": float(np.nanmax(se))},
+                                  linear, centre)
+        report(f"channel move: {move.line()}")
+        return move, {"frame": frame, "shift": shift, "z_nm": z_all}
+
+    def registration_record(self, settings, move) -> dict:
+        """What the table keeps of the registration it was fitted with: the transformation used (the second
+        channel's chip pixels onto the main's, the correction composed), where it came from, and the move."""
+        used = self._used_last
+        reg = settings.model.registration
+        out = {"from": ("measured from this movie" if from_movie(settings)
+                        else reg.path or getattr(settings.model, "calibration", "") or "")}
+        if used is not None:
+            out["transformation"] = np.asarray(used.transformation, float).tolist()
+        if move is not None:
+            out["channel_move"] = move.to_dict()
+            if move.over_time:
+                out["transformation_is"] = "at the move's mean; the channel move's curve about it frame by frame"
+        return out
+
+    _used_last = None
+
+    def _with_move(self, settings, call, report=lambda text: None):
+        """``call()`` with the channel move the part asks for in force; ``(result, move, data)``."""
+        from .. import channel_move as cm
+        move, data = self.channel_move(settings, report)
+        loaded = self._loaded
+        self._active_move, self._used = move, None
+        if move is not None and loaded is not None:
+            # the correction composed with the registration: the channel layout the fit cuts -- and records in
+            # its table -- is the one it used.  A move over time keeps its change about the mean as the layer's
+            # drift, frame by frame
+            used = cm.corrected(loaded[1], move)
+            self._loaded = (loaded[0], used)
+            self._used = used
+            self._active_move = (cm.ChannelMove(np.asarray(move.offsets, float) - move.mean, move.frames)
+                                 if move.over_time else None)
+        self._used_last = self._used if self._used is not None else (loaded[1] if loaded is not None else None)
+        try:
+            return call(), move, data
+        finally:
+            self._active_move = None
+            self._loaded = loaded
 
     def read_registration(self, settings):
         raise NotImplementedError
 
     def measure(self, ctx: Context, settings):
         """A registration measured from the movie before the fit, or None."""
-        return None
+        found = self.measured(ctx, settings)
+        return None if found is None else found.transform
+
+    def measured(self, ctx: Context, settings, save: bool = False):
+        """The `RegistrationResult` measured from this movie when *measure / calibrate from this
+        movie* is ticked, else None: kept, so a preview pays for it once and the run that follows
+        fits with the very registration the preview showed (`_calibrate`)."""
+        if not from_movie(settings):
+            return None
+        return self._calibrate(ctx, settings, save=save)
 
     def registration(self, settings):
         """The registration: the one this run read, or off disk."""
@@ -1735,16 +2790,136 @@ class _TwoChannelFit(_FitPlugin):
         finally:
             self._loaded = None
 
+    def fitted_geometry(self, settings) -> Optional[dict]:
+        """The split the fit reads when it is not the *channels* part's: the registration file's
+        geometry, or None when the registration is measured from this movie with the part."""
+        if from_movie(settings):
+            return None
+        return self._read_geometry(settings) or _geometry_of(settings.model.registration.path,
+                                                             settings.model.registration.load)
+
+    def _read_geometry(self, settings) -> Optional[dict]:
+        """The geometry of the registration this run has read already (`_reading_once`), else None:
+        a run reads its file once."""
+        loaded = self._loaded
+        if loaded is not None and loaded[0] == self.registration_path(settings):
+            return dict(loaded[1].geometry)
+        return None
+
+    def arrangement_conflict(self, settings) -> Optional[str]:
+        """A line when the *channels* part, chosen by hand, says another split than the file the fit
+        reads its channels from, else None.
+
+        A two-colour fit cuts the chip where its registration says (`channel_layout`), so a layout
+        chosen by hand that disagrees is not used -- and was not said to be: a customer chose
+        right-left and saw the fit read up-down (2026-11).  Said, not refused: the file's split
+        is the one its registration was measured on, and fitting with another would pair the
+        wrong spots."""
+        asked = settings.channels
+        by_hand = {k: v for k, v in (("layout", asked.layout), ("main", asked.main_channel))
+                   if v != "microscope"}
+        if not by_hand:
+            return None
+        try:
+            geometry = self.fitted_geometry(settings) or {}
+        except Exception:
+            return None                      # no file yet, or unreadable: said elsewhere
+        layout, main = geometry.get("layout"), geometry.get("main_channel")
+        if ("layout" not in by_hand or layout is None or layout == asked.layout) and (
+                "main" not in by_hand or main is None or main == asked.main_channel):
+            return None
+        said = ", ".join(bit for bit in (layout, main and f"main {main}") if bit)
+        chosen = ", ".join(bit for bit in (by_hand.get("layout"),
+                                           "main" in by_hand and f"main {by_hand['main']}") if bit)
+        return (f"the {self.geometry_source} splits the chip {said}, and the fit reads it so; "
+                f"the channels part's {chosen} is not used")
+
+    #: what `fitted_geometry` comes from, in the conflict's words
+    geometry_source = "registration file"
+
+    def describe(self, ctx: Optional[Context], settings) -> FormState:
+        state = super().describe(ctx, settings)
+        if move_of(settings.model.registration).move == "measured" and settings.source.path:
+            # a move measured before says what it found, under the part's own name
+            try:
+                from ..channel_move import cached
+                found = cached(settings.source.path, self.move_key(settings))
+            except Exception:
+                found = None
+            if found is not None:
+                state.hints["model.registration.over_time" if from_movie(settings)
+                            else "model.registration.move"] = found.line()
+        if state.notice is None:
+            try:
+                conflict = self.arrangement_conflict(settings)
+            except Exception:
+                conflict = None
+            if conflict:
+                state.notice = Notice(conflict)
+        return state
+
     def run(self, ctx: Context, settings) -> Result:
         settings = self.with_calibration(settings, ctx)
-        measured = self.measure(ctx, settings)
-        return self._reading_once(
-            settings, lambda: super(_TwoChannelFit, self).run(ctx, settings),
-            measured)
+        found = self.measured(ctx, settings, save=True)
+        measured = None if found is None else found.transform
+
+        def fit():
+            conflict = self.arrangement_conflict(settings)
+            if conflict:
+                ctx.warn(conflict)
+            return self._with_move(settings, lambda: super(_TwoChannelFit, self).run(ctx, settings), ctx.report)
+        result, move, data = self._reading_once(settings, fit, measured)
+        if found is not None:
+            # a tab of the result, never a window of its own: a run without a GUI shows nothing
+            from .registration import registration_plot
+            result.plots = {"channel registration": registration_plot(found), **result.plots}
+        if move is not None:
+            result.text = f"{result.text}\n{move.line()}"
+            result.data["channel_move"] = move.to_dict()
+            if result.locs is not None:
+                result.locs.metadata["channel_move"] = move.to_dict()
+        if result.locs is not None:
+            result.locs.metadata["registration_used"] = self.registration_record(settings, move)
+            if data is not None:
+                from ..channel_move import draw
+                result.plots = {"channel move": draw(move, data), **result.plots}
+        return result
 
     # ------------------------------------------------------------ calibrate
-    def _calibrate(self, ctx: Context, settings):
-        """Fit the first frames plainly, register the pairs, save the result.
+    def _calibrate(self, ctx: Context, settings, save: bool = True):
+        """The registration measured from the movie, a `RegistrationResult`; saved beside the output
+        when ``save`` and *save it* say so.
+
+        Measured once per movie and the settings it depends on (`_measuring_key`), and kept: it
+        fits up to thousands of frames, so a preview that measured it is not to be followed by a
+        run -- or a second preview at another frame -- that measures it again."""
+        key = self._map_key(settings)
+        found = _MEASURED.get(key) if key is not None else None
+        if found is None:
+            found = self._measure_registration(ctx, settings)
+            if key is not None:
+                _MEASURED.clear()             # one movie's at a time: it holds every pair
+                _MEASURED[key] = found
+        else:
+            ctx.report("the channel transformation as measured before, for these settings")
+        if save and settings.model.registration.save_calibration:
+            src = settings.source
+            out = settings.output.resolve(src.path)
+            if out is None:
+                # saving the localizations is off, but the transformation was
+                # still asked for: it belongs beside the movie it describes,
+                # not in whatever directory the process happens to be in
+                out = default_output_path(src.path)
+            path = out.with_name(out.name.rsplit(".", 1)[0] + "_2ct.h5")
+            found.save(path, overwrite=True)
+            ctx.report(f"transformation saved to {path}")
+        p = found.transform.parameters
+        ctx.report(f"registered on {p['n_inliers']:,} pairs, residual "
+                   f"dx {p['residual_dx_px']:.3f} px, dy {p['residual_dy_px']:.3f} px")
+        return found
+
+    def _measure_registration(self, ctx: Context, settings):
+        """Fit frames spread over the movie plainly and register the pairs.
 
         Deliberately the *same* detection and camera settings as the real fit:
         the registration has to describe the peaks the fit will go on to pair,
@@ -1756,37 +2931,42 @@ class _TwoChannelFit(_FitPlugin):
         from ..locs import concat
 
         src = settings.source
-        provisional = settings.transform.provisional_split(settings)
         source = _open(replace(src, live=False), watch=False)
         camera = settings.camera.resolve(source)
+        # how the chip is split: the *channels* part's -- the microscope's, or chosen -- never
+        # detected
+        from ..calibrate.dual import resolve_arrangement
+        channels = replace(settings.channels, split="two channels")
+        told = resolve_arrangement(channels, getattr(camera, "microscope", None))
+        chip = channels.chip_layout(camera, source.shape[-2:])
+        ctx.report(f"the chip split {told.layout}, the main channel "
+                   f"{told.main_channel}"
+                   + ("" if settings.channels.layout != "microscope"
+                      else f", as {camera.microscope.get('name')}'s entry says"))
         last = min(src.stop, source.n_frames) if src.stop else source.n_frames
         blocks = calibration_blocks(src.start, last,
-                                    settings.transform.calibrate_frames,
-                                    settings.transform.calibrate_blocks,
-                                    settings.transform.calibrate_skip)
+                                    settings.model.registration.calibrate_frames,
+                                    settings.model.registration.calibrate_blocks,
+                                    settings.model.registration.calibrate_skip)
         ctx.report("calibrating the channel transformation")
 
         # a context of its own: the calibration pass must not push its blocks
         # into the live view the real fit is about to draw into
         quiet = Context(progress=lambda _: None)
-        want = int(settings.transform.calibrate_locs)
+        want = int(settings.model.registration.calibrate_locs)
+
+        fitter = self._pass_fitter(settings)
 
         def fit_range(start, stop):
+            # the two channels each detected and fitted on its own, with its own threshold --
+            # what lets a dim channel be detected at all -- as a 1C fit on *two channels* does
             plain = GaussianFitSettings(
                 source=replace(src, start=start, stop=stop, live=False),
-                camera=settings.camera, detection=settings.detection,
+                camera=settings.camera, channels=channels, detection=settings.detection,
                 model=GaussianModelSettings(sigma=self._start_sigma(settings)),
-                # a transformation is a statement about the camera, and is
-                # fitted in chip pixels: the nm columns over the pixel size
                 fit=settings.fit,
                 output=OutputSettings(save=False, raw_frames=0))
-            # the provisional split only decides which half a localization is
-            # in, for the threshold and for the count; the seam the fit will
-            # actually use is measured by the registration afterwards
-            plain_fit = GaussianFit()
-            plain_fit.finder = lambda s, c, sp=provisional: _replace_split(
-                s.detection.finder(s.fit.n_threads), sp, c)
-            return plain_fit.run(quiet, plain).locs
+            return fitter.run(quiet, plain).locs
 
         # One small block first, only to find out how dense this sample is.
         # Stopping early once the count is reached would be the obvious thing
@@ -1796,26 +2976,26 @@ class _TwoChannelFit(_FitPlugin):
         # how *many* frames are needed, and they are spread regardless.
         probe_start, probe_stop = blocks[0][0], min(blocks[0][0] + 100, last)
         probe = fit_range(probe_start, probe_stop)
-        rate = (_dim_channel_count([probe], provisional)
+        rate = (_dim_channel_count([probe])
                 / max(probe_stop - probe_start, 1)) if probe is not None else 0
         if rate > 0:
             needed = int(min(max(want / rate, 100),
-                             settings.transform.calibrate_frames))
+                             settings.model.registration.calibrate_frames))
             blocks = calibration_blocks(src.start, last, needed,
-                                        settings.transform.calibrate_blocks,
-                                        settings.transform.calibrate_skip)
+                                        settings.model.registration.calibrate_blocks,
+                                        settings.model.registration.calibrate_skip)
         ctx.report(f"{rate:.0f} localizations per frame in the dimmer channel: "
                    f"taking {sum(b - a for a, b in blocks):,} frames in "
                    f"{len(blocks)} block(s) between {blocks[0][0]:,} and "
                    f"{blocks[-1][1]:,}")
 
-        parts, used, dim = [], 0, 0
+        parts, used = [], 0
         for start, stop in blocks:
             part = fit_range(start, stop)
             used += stop - start
             if part is not None and len(part):
                 parts.append(part)
-        dim = _dim_channel_count(parts, provisional) if parts else 0
+        dim = _dim_channel_count(parts) if parts else 0
         if not parts:
             raise ValueError("the calibration pass found no localizations; check "
                              "the detection cutoff")
@@ -1827,30 +3007,25 @@ class _TwoChannelFit(_FitPlugin):
         from ..locs import in_pixels
         x, y = in_pixels(locs, "x_pix", "y_pix")
         result = register_channels(
-            x, y, np.asarray(locs["frame"]), source.shape[-2:],
-            camera.roi, settings=settings.transform.registration,
-            progress=ctx.report,
+            x, y, np.asarray(locs["frame"]), np.asarray(locs["camera_channel"]), chip,
+            source.shape[-2:], camera.roi, settings=settings.model.registration.measure,
+            progress=ctx.report, arrangement=told,
             precision=(in_pixels(locs, "xy_err_pix")
                        if "xy_err_nm" in locs else None))
-
-        if settings.transform.save_calibration:
-            out = settings.output.resolve(src.path)
-            if out is None:
-                # saving the localizations is off, but the transformation was
-                # still asked for: it belongs beside the movie it describes,
-                # not in whatever directory the process happens to be in
-                out = default_output_path(src.path)
-            path = out.with_name(out.name.rsplit(".", 1)[0] + "_2ct.h5")
-            result.save(path, overwrite=True)
-            ctx.report(f"transformation saved to {path}")
-        p = result.transform.parameters
-        ctx.report(f"registered on {p['n_inliers']:,} pairs, residual "
-                   f"dx {p['residual_dx_px']:.3f} px, dy {p['residual_dy_px']:.3f} px")
-        return result.transform
+        return result
 
     def _start_sigma(self, settings) -> float:
         """The Gaussian width the calibration pass's plain fit starts from, px."""
         return 1.3
+
+    def _pass_fitter(self, settings) -> "_FitPlugin":
+        """What fits the calibration pass's frames, each channel on its own: a free-width Gaussian, for a
+        fitter that has no PSF of its channels."""
+        return GaussianFit()
+
+    def _map_key(self, settings) -> Optional[str]:
+        """What a map measured from this movie is kept under (`_measuring_key`)."""
+        return _measuring_key(settings, self._start_sigma(settings))
 
     # ----------------------------------------------------------- the channel layer
     def channel_layout(self, settings, base, camera: Optional[CameraMetadata] = None):
@@ -1885,13 +3060,12 @@ class _TwoChannelFit(_FitPlugin):
     def watch_blocks(self, source, path, **options):
         return source.watch(**options)
 
-    def view_camera(self, camera: CameraMetadata) -> CameraMetadata:
-        # positions are in channel 0's own pixels, where the camera ROI is behind the channel layer
-        return replace(camera, roi=None)
+    def layer_layout(self, settings):
+        return self.open_source(settings).layout
 
     def region_finder(self, settings, camera: Optional[CameraMetadata] = None):
-        # each channel is searched alone; the region, drawn on channel 0, picks among the pairs
-        # (`engine`), so a molecule only the other channel saw is judged where it lies
+        # each channel is searched alone; the region, drawn on either channel and copied onto the
+        # other, picks among the pairs at the main channel's place (`engine`)
         return self.finder(settings, camera)
 
     def photon_factors(self, settings) -> tuple:
@@ -1921,25 +3095,71 @@ class _TwoChannelFit(_FitPlugin):
         region = getattr(settings, "region", None)
         select = None
         if region is not None and region.active():
-            shapes = list(region.shapes)
-            select = lambda x, y: in_region(x, y, shapes)      # noqa: E731
-        return MultiChannelEngine(camera, finder, model, source.layout, settings.fit,
+            # drawn on the frame, as for a whole-chip fit, on either channel and copied onto the
+            # other (`channel_region`); the pairs are in channel 0's own pixels
+            shapes, layout = channel_region(region.shapes, source.layout), source.layout
+
+            def select(x, y):
+                on = layout.on_frame(0, np.c_[x, y])
+                return in_region(on[:, 0], on[:, 1], shapes)
+        move = self._active_move
+        drift = None if move is None else move.layer_drift(source.layout)
+        return MultiChannelEngine(camera, finder, model, source.layout, settings.fit, drift,
                                   detection="pairs", photon_factors=self.photon_factors(settings),
-                                  select=select)
+                                  select=select, frame_shape=source.base.shape[-2:])
 
     def preview(self, ctx: Context, settings, frame: int = 0) -> Result:
+        """`_layer_preview`; with the registration's *from this movie* ticked, on the registration measured
+        from it, whose figures are a tab beside the frame's -- the check that it worked before a
+        long fit is started on it.  The first preview pays for the measurement, the next ones
+        and the run reuse it while the settings it depends on stay (`_calibrate`)."""
         try:
             settings = self.with_calibration(settings)
         except ValueError:
             pass
-        return self._reading_once(settings, lambda: self._layer_preview(ctx, settings, frame))
+        found, failed = None, ""
+        if from_movie(settings):
+            try:
+                found = self.measured(ctx, settings)
+            except Exception as error:
+                failed = str(error) or type(error).__name__
+        measured = None if found is None else found.transform
+        move_failed = ""
+
+        def previewed():
+            nonlocal move_failed
+            try:
+                return self._with_move(settings, lambda: self._layer_preview(ctx, settings, frame), ctx.report)
+            except Exception as error:
+                if move_of(settings.model.registration).move != "measured":
+                    raise
+                move_failed = str(error) or type(error).__name__
+                return self._layer_preview(ctx, settings, frame), None, None
+        result, move, data = self._reading_once(settings, previewed, measured)
+        if move is not None:
+            result.text = f"{result.text}\n{move.line()}"
+            result.data["channel_move"] = move
+            if move_of(settings.model.registration).move == "measured":
+                from ..channel_move import draw
+                result.plots = {**result.plots, "channel move": draw(move, data)}
+        elif move_failed:
+            result.text = f"{result.text}\nmeasuring the channel move failed -- {move_failed}"
+        if found is not None:
+            from .registration import CalibrateChannelTransform, registration_plot
+            result.text = (f"{result.text}\nmeasured from the movie: "
+                           f"{CalibrateChannelTransform._summary(found, None)}")
+            result.plots = {**result.plots, "channel registration": registration_plot(found)}
+            result.data["registration"] = found
+        elif failed:
+            result.text = f"{result.text}\nmeasuring the transformation failed -- {failed}"
+        return result
 
     def _layer_preview(self, ctx: Context, settings, frame: int) -> Result:
-        """One frame: each channel with the molecules found in it, with its own cutoff; on channel 1
-        -- where a fit region is drawn, in the pixels positions are reported in -- the second
-        channel's peaks put there by the registration, the cheapest check of it there is; and the
-        fitted positions in both.  Without a registration, the frame as the camera wrote it."""
-        from ..camera import to_photons
+        """One frame: each channel with the molecules found in it, with its own cutoff; on the frame
+        -- both channels where they lie on the chip, where a fit region is drawn on either, as for
+        a whole-chip fit -- the second channel's peaks put on the first by the registration, the cheapest check of it there
+        is; and the fitted positions in both.  Without a registration, the frame as the camera
+        wrote it."""
         from . import ShapeEdit
         src = settings.source
         if not src.path:
@@ -1947,9 +3167,7 @@ class _TwoChannelFit(_FitPlugin):
         try:
             source = self.open_source(settings)
         except Exception as error:
-            result = super().preview(ctx, settings, frame)
-            result.text = f"{result.text}; the channels not cut -- {error}"
-            return result
+            return self._frame_preview(ctx, settings, frame, unfitted=f"the channels not cut: {error}")
         layout = source.layout
         index = int(np.clip(frame, 0, max(source.n_frames - 1, 0)))
         camera = self._camera(settings)
@@ -1957,14 +3175,19 @@ class _TwoChannelFit(_FitPlugin):
             raise ValueError(f"could not read the camera from {src.path}")
         camera.require("conversion", "offset")
         raw = source.frame(index)
-        channels = to_photons(raw[None], camera) / camera.excess_noise
+        channels = channel_photons(raw[None], camera, settings, source)
         finder = self.finder(settings, camera)
         found, cutoffs = [], []
         for c, (w, h) in enumerate(layout.sizes):
             candidates, filtered = finder(np.ascontiguousarray(channels[:, c, :h, :w]), first_frame=index)
             found.append(candidates)
             cutoffs.append(float(np.max(finder.cutoffs(filtered)[0])))
-        projected = layout.to_reference(1, np.c_[found[1].x, found[1].y].astype(float))
+        # the main panel draws channel 1 where it lies on the frame, as the fit region is drawn
+        own = layout.to_reference(1, np.c_[found[1].x, found[1].y].astype(float))
+        projected = layout.on_frame(0, own)
+        found_on_frame = layout.on_frame(0, np.c_[found[0].x, found[0].y].astype(float))
+        found_1_on_frame = layout.on_frame(1, np.c_[found[1].x, found[1].y].astype(float))
+        frame_h, frame_w = source.base.shape[-2:]
         text = (f"frame {index}: " + ", ".join(f"{len(f)} in channel {c + 1} (cutoff {k:.3g})"
                                                 for c, (f, k) in enumerate(zip(found, cutoffs))))
         fitted, trouble = None, ""
@@ -1973,32 +3196,59 @@ class _TwoChannelFit(_FitPlugin):
             engine = self.engine(settings, camera, finder, model, source)
             engine.push(raw[None], index)
             fitted = engine.flush()
-            text += f"; {engine.stats['matched']} paired, {0 if fitted is None else len(fitted)} fitted"
+            text += (f"; {engine.stats['matched']} paired, {0 if fitted is None else len(fitted)} fitted"
+                     + (f" ({engine.stats['duplicates']} fitted twice, kept once)"
+                        if engine.stats.get("duplicates") else ""))
         except Exception as error:
             trouble = str(error)
             text += f"; not fitted -- {error}"
+        problem = self.region_problem(settings, layout)
+        if problem:
+            text += f"; {problem}"
         (px, py), _ = camera.pixelsize_nm_or_default
-        ox, oy = layout.origins[0]
+        roi = np.array(camera.roi_offset, float)
         shapes = list(settings.region.shapes)
 
         def draw(figure):
-            panels = figure.subplots(1, 2)
+            panels = arrange(figure, 2, (frame_h, frame_w), share=False)
+            on_frame = None
+            if fitted is not None and len(fitted):
+                # the table is on the chip: less the ROI's corner, on the frame
+                on_frame = np.c_[np.asarray(fitted["x_nm"]) / px,
+                                 np.asarray(fitted["y_nm"]) / py] - roi
             for c, ax in enumerate(panels):
                 w, h = layout.sizes[c]
-                ax.imshow(channels[0, c, :h, :w], cmap="gray")
-                ax.set_title(f"channel {c + 1}")
-                ax.plot(found[c].x, found[c].y, "o", mfc="none", color="C1", ms=8)
-                if fitted is not None and len(fitted):
-                    xy = np.c_[np.asarray(fitted["x_nm"]) / px - ox, np.asarray(fitted["y_nm"]) / py - oy]
-                    there = xy if c == 0 else layout.to_channel(c, xy)
+                if c == 0:
+                    # the whole frame, each channel where it lies on the chip, so that a region
+                    # can be drawn on either: it is copied onto the other (`region_copies`)
+                    top = max(float(np.percentile(channels[0, k, :hk, :wk], 99.8))
+                              for k, (wk, hk) in enumerate(layout.sizes)) or None
+                    for k, (wk, hk) in enumerate(layout.sizes):
+                        ax.imshow(channels[0, k, :hk, :wk], cmap="gray", vmax=top,
+                                  extent=layout.frame_extent(k))
+                    ax.set_xlim(-0.5, frame_w - 0.5)
+                    ax.set_ylim(frame_h - 0.5, -0.5)
+                    ax.plot(found_on_frame[:, 0], found_on_frame[:, 1], "o", mfc="none",
+                            color="C1", ms=8)
+                    ax.plot(found_1_on_frame[:, 0], found_1_on_frame[:, 1], "o", mfc="none",
+                            color="C1", ms=8)
+                    ax.set_title("frame")
+                else:
+                    ax.imshow(channels[0, c, :h, :w], cmap="gray")
+                    ax.plot(found[c].x, found[c].y, "o", mfc="none", color="C1", ms=8)
+                    ax.set_title(f"channel {c + 1}")
+                if on_frame is not None:
+                    there = (on_frame if c == 0
+                             else layout.to_channel(c, layout.from_frame(0, on_frame)))
                     ax.plot(there[:, 0], there[:, 1], "+", color="C3", ms=8)
                 ax.set_xticks([])
                 ax.set_yticks([])
             panels[0].plot(projected[:, 0], projected[:, 1], "x", color="C0", ms=6)
-            draw_region(panels[0], shapes)
+            draw_region(panels[0], shapes, layout)
         return Result(text=text, settings=settings,
                       plot=Plot(draw, panels=2, size=(7, 3.6),
-                                edit=ShapeEdit("region.shapes", panel=0, shapes=shapes)),
+                                edit=ShapeEdit("region.shapes", panel=0, shapes=shapes),
+                                relayout=lambda figure: best_grid(2, figure, (frame_h, frame_w))),
                       data={"frame": index, "candidates": sum(len(f) for f in found),
                             "cutoff": tuple(cutoffs), "projected": projected,
                             "locs": fitted, "error": trouble})
@@ -2031,77 +3281,436 @@ class DualSplineFit(_TwoChannelFit):
     # 8: a fit region drawn on one half applies to both
     # 9: on the channel layer (docs/4pi.md §9): positions in the main channel's own pixels from its
     #    corner on the chip, each channel searched alone, a box never across the seam
-    version = "9"
+    # 10: *measure from this movie* with the calibration's arrangement, the vote across the seam only
+    # 11: positions on the camera chip, where the main channel saw them (the ROI's corner added),
+    #     as every fitter reports them; not counted from the main channel's corner
+    # 12: the calibration pass a two-channel fit, its pairs one per channel, no seam measured
+    # 13: a fit region on two channels a part of the sample: copied onto the other channel (`region_copies`), drawn on either
+    # 14: *in the sample* on auto by default: a pupil (Zernike) dual calibration drawn for the focus found from
+    #     the main channel's lowest localizations, z the height above the coverslip (`calibrate.depth`)
+    # 16: a SMAP two-channel calibration's photons as photons: each half's own light at focus its share
+    #     (`psf.signal_integral`), a linked N the total over both halves (Jonas, 2026-11-22)
+    # 19: *map* from this movie measured with each half's spline, not a Gaussian (`_ChannelSplines`)
+    version = "19"
     Settings = DualSplineFitSettings
     calibration_kind = "dual"
 
+    def describe(self, ctx: Optional[Context], settings) -> FormState:
+        state = super().describe(ctx, settings)
+        try:
+            self._sample_form(settings, state)
+        except Exception:
+            pass
+        live = live_focus_notice(settings.source.live, settings.model.sample.mode)
+        if live is not None and state.shown.get("model.sample", False):
+            state.notice = live
+        return state
+
+    def _focus_key(self, settings) -> tuple:
+        """What a focus found on *auto* depends on: the movie and its range, the calibration, the sample's index,
+        the detection, the fit box and the camera.  A Preview finds it once for these, the Run after it uses it."""
+        m, src = settings.model, settings.source
+
+        def stamp(path):
+            try:
+                return (str(path), Path(path).stat().st_mtime)
+            except OSError:
+                return (str(path), None)
+        return ("2C", stamp(src.path), stamp(m.calibration), m.sample.n_med(), src.start, src.stop,
+                repr(settings.detection), settings.fit.roisize, repr(getattr(settings, "region", None)),
+                repr(settings.camera), repr(getattr(settings, "channels", None)))
+
+    def run(self, ctx: Context, settings) -> Result:
+        # a Run learns in situ; a Preview takes what a Run kept, and else fits with the focus on auto
+        self._may_learn = True
+        try:
+            return super().run(ctx, settings)
+        finally:
+            self._may_learn = False
+
+    def _insitu_key(self, settings) -> tuple:
+        """What a model learnt in situ from both channels depends on: the movie, the calibration it starts from
+        and the map the molecules are paired by, the sample's index, what is learnt, whether each molecule has
+        its own photon ratio (*link photons* off) and how the movie is read -- the channels, the camera.  The
+        calibration on *auto* as it resolves, so that the preflight and the Run name the same."""
+        try:
+            settings = self.with_calibration(settings)
+        except Exception:
+            pass
+        m = settings.model
+
+        def stamp(path):
+            try:
+                return (str(path), Path(path).stat().st_mtime)
+            except OSError:
+                return (str(path), None)
+        return ("2C in situ", stamp(settings.source.path), stamp(m.calibration),
+                # *learn* in the words before 2026-11-27, so that what was kept stays found
+                stamp(registration_file(m.registration)) if m.registration.map != "movie"
+                else ("movie", self._map_key(settings)),
+                m.sample.n_med(), learn_word(m.sample.learn),
+                bool(m.learn_registration), bool(m.link_photons), repr(settings.camera),
+                repr(getattr(settings, "channels", None))) + (
+            (("typed", m.sample.focus_nm),) if holds_focus(m.sample.focus) else ()) + (
+            (("order", int(m.sample.learn_order)),)
+            if m.sample.learn_order is not None and learns_pupil(m.sample.learn) else ())
+
+    def kept_insitu(self, settings):
+        """What this session or an earlier Run learnt in situ for these settings (`calibrate.depth.kept`), or None."""
+        from ..calibrate import depth
+        key = self._insitu_key(settings)
+        return depth.found(key) or depth.kept(key, dual=True)
+
+    def preflight(self, ctx: Context, settings):
+        """The camera's question first; then, for *in situ* not learnt before for these settings, its cost --
+        minutes: molecules found in both channels, a two-channel model learnt in rounds -- with the focus on
+        auto as the other answer."""
+        asked = super().preflight(ctx, settings)
+        m = settings.model
+        if asked is not None or m.sample.mode != "insitu" or self.kept_insitu(settings) is not None:
+            return asked
+        what = f"the {LEARN_WORDS[m.sample.learn]}"
+        return PreflightQuestion(
+            f"In situ learns {what} of both channels from the movie's molecules before the fit: minutes, longer "
+            f"on a CPU.  It is kept for these settings, so it is learnt once.",
+            run_label="Learn it", choices=(
+                PreflightChoice("Fit without learning",
+                                settings=replace(settings, model=replace(m, sample=replace(m.sample, learn="nothing"))),
+                                help="the calibration's PSFs drawn at the focus -- the lowest localizations' "
+                                     "edge, or typed: seconds"),))
+
+    def _insitu(self, ctx: Context, settings, source, camera, finder):
+        """*in situ* resolved before the fit, as Spline 3D's: the two-channel model learnt from this movie
+        (`calibrate.depth.insitu_dual`), or kept from an earlier Run, written in as the calibration -- drawn at
+        the focus it learnt, its registration the model's -- so that the history and the fitted file name what
+        was fitted with.  A Preview never learns: it takes what a Run kept, else fits with the focus on auto.
+        Where the aberrations learnt explain the molecules held out no better, the focus alone, with a warning."""
+        from ..calibrate import depth
+        m = settings.model
+        if settings.source.live:
+            raise ValueError(LIVE_INSITU)
+        dual = self.registration(settings)
+        if not depth.has_model(dual.main):
+            raise ValueError("in situ needs a dual calibration made with the pupil (Zernike) method: its two "
+                             "pupils are the start")
+        try:
+            import torch  # noqa: F401 -- only asked whether it is there
+        except ImportError:
+            raise ValueError("in situ learns with uipsf, which needs torch: pip install smappy-smlm[uipsf]")
+        key = self._insitu_key(settings)
+        found = self.kept_insitu(settings)
+        if found is not None:
+            ctx.report(f"in situ: {found.focus_nm:.0f} nm above the coverslip, as learnt before")
+        elif not getattr(self, "_may_learn", False):
+            ctx.report("in situ: learnt at Run; this Preview fits without learning")
+            plain = replace(settings, model=replace(m, sample=replace(m.sample, learn="nothing")))
+            return self.with_focus(ctx, plain, source, camera, finder)
+        else:
+            # in situ starts where the edge puts it: seconds, where its own estimate takes minutes; a typed
+            # focus is held where it was typed
+            hold = holds_focus(m.sample.focus)
+            start = m.sample.focus_nm if hold else None
+            if not hold:
+                try:
+                    plain = replace(settings, model=replace(m, sample=replace(m.sample, learn="nothing")))
+                    start = self.with_focus(ctx, plain, source, camera, finder).model.sample.focus_nm
+                except ValueError:
+                    pass
+            found = depth.insitu_dual(dual, [settings.source.path], camera, m.sample.n_med(), start,
+                                      learn=m.sample.learn, registration=m.learn_registration,
+                                      share_per_molecule=not m.link_photons, progress=ctx.report, cancel=ctx.stop,
+                                      hold_focus=hold, order=m.sample.learn_order)
+            if start is not None and not hold:
+                found.edge_nm = start
+            if depth.keep(key, found) is None:
+                raise ValueError("the model learnt in situ could not be kept for the fit: see the configuration "
+                                 "directory's sample_depth folder")
+            learnt = ("" if m.sample.learn == "blur" or found.fallback
+                      else f", the {LEARN_WORDS[m.sample.learn]} learnt")
+            ctx.report(f"in situ: {found.focus_nm:.0f} nm above the coverslip, blur {found.blur_nm:.0f} nm"
+                       f"{learnt}, from {found.n} molecules in both channels")
+        for note in found.notes:
+            ctx.report(f"in situ: {note}")
+        for message in found.messages:
+            ctx.warn(f"in situ: {message}")
+        depth.remember(key, found)
+        registration = m.registration
+        if m.learn_registration and not found.fallback:
+            # the map was learnt from the molecules: the kept calibration's, never the file it started from
+            registration = replace(registration, map="calibration")
+        return replace(settings, model=replace(m, calibration=str(depth.kept_path(key)), registration=registration,
+                                               sample=replace(m.sample, focus="calibrated",
+                                                              focus_nm=round(found.focus_nm, 1))))
+
+    def with_focus(self, ctx: Context, settings, source, camera, finder):
+        """*focus* on *auto* found before the fit and written in as typed, as Spline 3D's is: from the main
+        channel alone -- its spots, its spline and the pupil model's channel 0 drawn at depth
+        (`calibrate.depth.auto_focus` with the two-channel model) -- the lowest localizations' edge on the
+        coverslip.  The other channel would only add its own aberrations to an edge both see.  A calibration
+        without a model, or no torch, fits as calibrated, said."""
+        from ..calibrate import depth
+        m = settings.model
+        if m.sample.mode == "insitu":
+            return self._insitu(ctx, settings, source, camera, finder)
+        if m.sample.mode != "auto":
+            return settings
+        as_calibrated = replace(settings, model=replace(m, sample=replace(m.sample, focus="calibrated")))
+        # the calibration as this run read it (`registration`, read once), the beads' splines on *auto*
+        main = getattr(self.registration(settings), "main", None)
+        if main is None or not depth.has_model(main):
+            return as_calibrated
+        try:
+            import torch  # noqa: F401 -- only asked whether it is there
+        except ImportError:
+            ctx.warn("focus on auto needs torch to draw the PSFs in the sample (pip install smappy-smlm[uipsf]): "
+                     "fitted as calibrated, z above the beads' focus")
+            return as_calibrated
+        if settings.source.live:
+            ctx.warn(LIVE_AUTO_FOCUS)
+            return as_calibrated
+        key = self._focus_key(settings)
+        found = depth.found(key)
+        if found is not None:
+            ctx.report(f"focus auto: {found.focus_nm:.0f} nm above the coverslip, as found before")
+        else:
+            images = sample_rois(MainChannel(source), camera, settings.detection.finder(settings.fit.n_threads),
+                                 settings.fit.roisize, settings.source)
+            if not len(images):
+                raise ValueError("no spots found in the main channel of the frames the focus is looked for in: "
+                                 "review detection, or type the focus")
+            images = depth.in_beads_orientation(images, main, camera.em_on)
+            found = depth.auto_focus(main, images, m.sample.n_med(), n_threads=settings.fit.n_threads,
+                                     report=ctx.report, learned=depth.model_of(main, channels=2))
+            ctx.report(f"focus on auto: {found.focus_nm:.0f} nm above the coverslip, from the lowest "
+                       f"of {found.n} localizations in the main channel, {len(found.passes)} passes")
+            for note in found.notes:
+                ctx.report(f"focus auto: {note}")
+            for message in found.messages:
+                ctx.warn(f"focus auto: {message}")
+            depth.remember(key, found)
+        return replace(settings, model=replace(m, sample=replace(m.sample, focus="typed",
+                                                                  focus_nm=round(found.focus_nm, 1))))
+
+    def focus_plots(self, settings, camera) -> dict:
+        from ..calibrate import depth
+        mode = settings.model.sample.mode
+        if mode not in ("auto", "insitu"):
+            return {}
+        found = depth.found(self._focus_key(settings) if mode == "auto" else self._insitu_key(settings))
+        return {} if found is None or found.heights is None else {"focus": focus_plot(found, settings)}
+
+    def _sample_form(self, settings, state) -> None:
+        """*in the sample* only for a dual calibration that carries its pupil (Zernike) model
+        (`calibrate.depth.sample_state`): the coverslip's edge, typed or the beads' focus, and what is learnt."""
+        from ..calibrate.depth import sample_state
+        try:
+            path = self.with_calibration(settings).model.calibration
+        except Exception:
+            path = settings.model.calibration
+        main = None
+        if path and Path(path).is_file():
+            key = (str(path), Path(path).stat().st_mtime)
+            if getattr(self, "_sample_key", None) != key:
+                from ..calibrate.dual import load_dual_color_calibration
+                try:
+                    main = load_dual_color_calibration(path).main
+                except Exception:
+                    main = None
+                self._sample_key, self._sample_main = key, main
+            main = self._sample_main
+        from ..calibrate.depth import found
+        mode = settings.model.sample.mode
+        known = (found(self._focus_key(settings)) if mode == "auto" else
+                 found(self._insitu_key(settings)) if mode == "insitu" else None)
+        shown, active, hints = sample_state(main, settings.model.sample, prefix="model.sample.", found=known)
+        shown["model.sample"] = shown.pop("model.sample.focus")
+        if known is not None and "model.sample.focus_nm" in hints:
+            hints["model.sample.focus_nm"] += ", found before"
+        state.shown.update(shown)
+        state.active.update(active)
+        state.hints.update(hints)
+        state.choices["model.sample.focus"] = list(SAMPLE_FOCUS_CHOICES)
+        insitu = bool(shown.get("model.sample")) and mode == "insitu"
+        state.shown["model.learn_registration"] = insitu
+        sample = settings.model.sample
+        if state.notice is None and shown.get("model.sample.medium"):
+            from ..calibrate.depth import index_notice
+            text = index_notice(main, sample.medium, sample.sample_index)
+            if text:
+                state.notice = Notice(text, kind="info")
+
     def registration_path(self, settings) -> str:
-        return f"{settings.model.calibration}|{settings.transform.path}"
+        # the focus too: the PSFs read are drawn for it (`DualModelSettings.load`), and *auto* is resolved to a
+        # typed focus after the registration was first read, which must not be kept for the fit
+        sample = settings.model.sample
+        drawn = f"|{sample.focus_nm}|{sample.n_med()}" if sample.mode == "typed" else ""
+        # a map from the movie: what it was measured from, so that a move measured over it is its own
+        movie = ""
+        if from_movie(settings):
+            import hashlib
+            movie = "|movie:" + hashlib.sha1(str(self._map_key(settings)).encode()).hexdigest()[:12]
+        return f"{settings.model.calibration}|{registration_file(settings.model.registration)}{drawn}{movie}"
 
     def read_registration(self, settings):
-        """The dual-colour calibration: both PSFs, and its registration or the file's in place of it."""
+        """The dual-colour calibration: both PSFs, and its registration, the file's in place of it, or the one
+        measured from this movie (kept by `_calibrate`; before it is measured, the calibration's -- what the
+        form reads the halves from)."""
         from ..calibrate.dual import with_registration
         calibration = settings.model.load()
-        if settings.transform.path:
-            return with_registration(calibration, settings.transform.load())
+        if registration_file(settings.model.registration):
+            return with_registration(calibration, settings.model.registration.load())
+        if from_movie(settings):
+            key = self._map_key(settings)
+            found = _MEASURED.get(key) if key is not None else None
+            if found is not None:
+                return with_registration(calibration, found.transform)
         return calibration
 
-    def measure(self, ctx: Context, settings):
-        """The calibration's PSFs with the registration measured from this movie, when asked: the
-        splitter moves between bead calibrations, the PSFs hardly.  Measured with the calibration's
-        layout and main channel, so that each PSF stays on the half it was made from
-        (`dual.with_registration` refuses one that does not)."""
-        if not settings.transform.calibrate:
+    def _reading_once(self, settings, call, measured=None):
+        # a map measured from the movie is a `ChannelTransform`: the calibration's PSFs with it
+        if measured is not None and not hasattr(measured, "main"):
+            from ..calibrate.dual import with_registration
+            measured = with_registration(settings.model.load(), measured)
+        return super()._reading_once(settings, call, measured)
+
+    def _pass_fitter(self, settings) -> "_FitPlugin":
+        """Each channel fitted with its own spline: the map is then measured between the positions the fit
+        itself will find, where a Gaussian's centre sits a few nm off an asymmetric PSF's -- an offset that
+        differs between the channels, so it lands in the map."""
+        return _ChannelSplines(settings.model.load())
+
+    def _map_key(self, settings) -> Optional[str]:
+        # the splines the pass fits with: the calibration (and its version) and the focus they are drawn for
+        key = super()._map_key(settings)
+        if key is None:
             return None
-        from ..calibrate.dual import with_registration
-        calibration = settings.model.load()
-        g = calibration.geometry
-        given = settings.transform.registration
-        fixed = replace(settings, transform=replace(settings.transform, registration=replace(
-            given, layout=g.get("layout", given.layout), main_channel=g.get("main_channel",
-                                                                           given.main_channel))))
-        return with_registration(calibration, self._calibrate(ctx, fixed))
+        path, sample = settings.model.calibration, settings.model.sample
+        try:
+            version = Path(path).stat().st_mtime_ns
+        except (OSError, TypeError, ValueError):
+            version = None
+        drawn = (sample.focus_nm, sample.n_med()) if sample.mode == "typed" else None
+        return repr((key, str(path), version, drawn))
+
+    def _measure_registration(self, ctx: Context, settings):
+        """Gaussian 2D 2C's measurement, the chip split as the calibration's PSFs were learnt -- its layout and
+        main channel, which the map must keep (`calibrate.dual.with_registration`) -- whatever the *channels*
+        part says."""
+        try:
+            geometry = settings.model.load().geometry
+        except Exception:
+            geometry = {}
+        told = {k: geometry[k] for k in ("layout", "main_channel") if geometry.get(k)}
+        if told:
+            settings = replace(settings, channels=replace(settings.channels, **told))
+        return super()._measure_registration(ctx, settings)
+
+    geometry_source = "calibration"
+
+    def fitted_geometry(self, settings) -> Optional[dict]:
+        """The calibration's split: its PSFs belong to its halves.
+        A registration file beside it must agree with it (`dual.with_registration`)."""
+        return self._read_geometry(settings) or _geometry_of(settings.model.calibration,
+                                                             settings.model.load)
 
     def model(self, settings, camera):
         return settings.model.model(self.registration(settings), camera)
 
 
+class _ChannelSplines(GaussianFit):
+    """The calibration pass of Spline 3D 2C's map from this movie: a fit on *two channels*
+    (`multichannel.SplitEngine`) with each channel's own spline of a dual-colour calibration in place of
+    the Gaussian.  Each spline is turned as its channel's pixels are cut (the layout's flips): the
+    calibration keeps them as the camera saw them (`calibrate.dual.build_dual_calibration`), and the
+    flip is the split engine's own, so it cannot disagree with the pixels it is fitted to.  Not a plugin
+    of the menu: no ``@register``, used by `DualSplineFit._pass_fitter` only."""
+
+    def __init__(self, calibration):
+        super().__init__()
+        self.calibration = calibration
+
+    def model(self, settings, camera):
+        from ..calibrate.depth import in_focus
+        from ..io.calibration import warn_on_em_mismatch
+        if camera is not None:
+            warn_on_em_mismatch(self.calibration.main, camera.em_on)
+        # the fits start at the plane in focus, as the 2C fit's do (`DualModelSettings.model`)
+        return SplinePSF(self.calibration.main, z_start_nm=in_focus(self.calibration.main))
+
+    def engine(self, settings, camera, finder, model, source=None):
+        from ..calibrate.depth import in_focus
+        from ..calibrate.dual import mirrored_spline
+        split = super().engine(settings, camera, finder, model, source)
+        for c, spline in enumerate((self.calibration.main, self.calibration.secondary)):
+            for axis, flipped in zip((2, 1), split.layout.flips[c]):      # (x, y) flips; spline axes z, y, x
+                if flipped:
+                    spline = mirrored_spline(spline, axis=axis)
+            split.engines[c].model = SplinePSF(spline, z_start_nm=in_focus(self.calibration.main))
+        return split
+
+
+# The split each registration or calibration file records, by path and modification time: the form
+# asks with every change (`arrangement_conflict`), and a calibration is megabytes of splines.
+_GEOMETRIES: Dict[Any, dict] = {}
+
+
+def _geometry_of(path: str, load) -> dict:
+    """``load().geometry`` for the file at ``path``, read once per version of it."""
+    try:
+        key = (str(Path(path).resolve()), Path(path).stat().st_mtime_ns)
+    except (OSError, TypeError, ValueError):
+        return dict(load().geometry)
+    if key not in _GEOMETRIES:
+        if len(_GEOMETRIES) > 16:
+            _GEOMETRIES.clear()
+        _GEOMETRIES[key] = dict(load().geometry)
+    return _GEOMETRIES[key]
+
+
+# The last registration measured from a movie, under what it was measured with (`_measuring_key`).
+# Module-level, not the plugin's: the GUI's preview and run, a chain's step and the assistant each
+# hold an instance of their own, and the run is the one that most needs the preview's.
+_MEASURED: Dict[str, Any] = {}
+
+
+def _measuring_key(settings, sigma: float) -> Optional[str]:
+    """What the calibration pass reads, as one string: the movie (and its size and date, so a file
+    written again is measured again), the frames, the camera, the detection, the fit and the
+    registration's own settings.  Not where the fit writes nor whether the transformation is
+    saved, which change nothing measured.  None when the movie cannot be found."""
+    src = settings.source
+    try:
+        stat = Path(src.path).stat()
+    except (OSError, TypeError, ValueError):
+        return None
+    # the map's own settings: the move on top of it changes nothing the pass measures
+    transform = replace(settings.model.registration, path="", save_calibration=False,
+                        **{f: getattr(ChannelMoveSettings(), f) for f in MOVE_FIELDS})
+    return repr((str(Path(src.path).resolve()), stat.st_size, stat.st_mtime_ns,
+                 replace(src, live=False), settings.camera, settings.channels,
+                 settings.detection, settings.fit,
+                 transform, float(sigma)))
+
+
 # ----------------------------------------------------- two channels, no model
-TRANSFORM_FILTER = ("Channel transformation (*_2ct.h5 *.h5 *.hdf5);;"
-                    "All files (*)")
 
 
-def _replace_split(finder, split, camera):
-    """The peak finder, thresholding each half of the frame on its own."""
-    from dataclasses import replace as _replace
-    if split is None:
-        return finder
-    axis, chip = split
-    offset = camera.roi_offset[1 - axis] if camera is not None else 0
-    return _replace(finder, split=(axis, chip - offset))
 
-
-def _dim_channel_count(parts, split) -> int:
-    """How many localizations the *dimmer* half has, over the blocks so far.
+def _dim_channel_count(parts) -> int:
+    """How many localizations the *dimmer* channel has, over the blocks so far.
 
     The dim channel is what limits the pairs -- a pair needs both -- so it is
     the thing to count, and counting the total instead would call a dataset
-    finished on the strength of the bright half alone.
+    finished on the strength of the bright channel alone.
     """
-    if split is None:
-        return sum(len(p) for p in parts)
-    axis, chip = split
-    from ..locs import in_pixels
-    column = "x_pix" if axis == 1 else "y_pix"
-    low = high = 0
+    counts = [0, 0]
     for part in parts:
-        try:
-            values = in_pixels(part, column)
-        except (KeyError, ValueError):
-            return sum(len(p) for p in parts)
-        low += int((values < chip).sum())
-        high += int((values >= chip).sum())
-    return min(low, high)
+        if part is None or not len(part):
+            continue
+        channel = np.asarray(part["camera_channel"])
+        counts[0] += int(np.sum(channel == 0))
+        counts[1] += int(np.sum(channel == 1))
+    return min(counts)
 
 
 def calibration_blocks(start: int, stop: int, frames: int, blocks: int,
@@ -2151,97 +3760,6 @@ def calibration_blocks(start: int, stop: int, frames: int, blocks: int,
 
 
 @dataclass
-class ChannelTransformSettings:
-    """Where the second channel is.
-
-    Either a transformation measured earlier -- by *Register/Calibrate
-    transform*, or a dual-colour bead calibration, which carries one -- or one
-    measured from this very movie: fit its first frames with a plain Gaussian
-    over the whole frame, register the pairs, and go on to the real fit with
-    the result.  The second is the usual case, because a ratiometric
-    experiment images every molecule twice and so carries its own
-    registration; a saved file is for when the splitter is known to be stable,
-    or when the data are too sparse to register on.
-    """
-    path: str = param("", label="transformation", kind="open_file",
-                      file_filter=TRANSFORM_FILTER,
-                      help="from Register/Calibrate transform, or a dual-colour "
-                           "bead calibration")
-    calibrate: bool = param(False, label="calibrate from this movie",
-                            help="ignore the file: fit the first frames with a "
-                                 "plain Gaussian and register them")
-    # A cap, not a target: what is wanted is enough *pairs*, and how many
-    # frames that takes depends entirely on the sample and the dye.
-    calibrate_frames: int = param(5000, label="at most", unit="frames", min=50,
-                                  help="the most frames the calibration pass "
-                                       "fits, however few localizations they "
-                                       "give")
-    calibrate_locs: int = param(10000, label="localizations wanted", min=500,
-                                help="in the dimmer of the two channels, which "
-                                     "is what limits the pairs; blocks are read "
-                                     "until this is reached or the frame cap is")
-    calibrate_blocks: int = param(10, label="spread over", unit="blocks", min=1,
-                                  help="the frames are taken as this many "
-                                       "evenly spaced blocks across the whole "
-                                       "movie, not as one run at the start")
-    registration: RegisterSettings = field(default_factory=RegisterSettings)
-    calibrate_skip: int = param(500, label="skip the first", unit="frames", min=0,
-                                help="the opening frames of a movie are not "
-                                     "single molecules: everything is on at "
-                                     "once and often saturated, and fitting "
-                                     "that gives a registration nothing to "
-                                     "pair")
-    save_calibration: bool = param(True, label="save it", advanced=True,
-                                   help="write the measured transformation "
-                                        "beside the output, as *_2ct.h5")
-
-    def provisional_split(self, settings):
-        """Roughly where the frame divides, before anything has measured it.
-
-        The calibration pass has a chicken-and-egg problem: thresholding each
-        half separately is what lets a dim channel be detected at all, and the
-        seam is not known until the registration that needs those detections
-        has run.  A rough answer settles it.  The threshold only needs the two
-        populations kept apart, so a seam a few pixels off costs nothing but a
-        thin band judged against the wrong half -- whereas pooling the two
-        costs the dim channel outright.
-
-        The chip is split down the middle of its longer axis, which is what a
-        split-frame camera ROI looks like, unless the registration settings
-        already say otherwise.  Returns ``(axis, chip position)``, axis 0 for
-        rows and 1 for columns, or None when there is nothing to go on.
-        """
-        given = getattr(self, "registration", None)
-        layout = getattr(given, "layout", "auto") if given else "auto"
-        position = getattr(given, "split_position", None) if given else None
-        roi = None
-        try:
-            camera = settings.camera.resolve(
-                _open(replace(settings.source, live=False), watch=False))
-            roi = camera.roi
-        except Exception:
-            return None
-        if roi is None:
-            return None
-        x0, y0, width, height = roi
-        if layout != "auto":
-            axis = 1 if "right-left" in layout else 0
-        else:
-            axis = 1 if width > height else 0
-        if position is not None:
-            return (axis, float(position))
-        origin, extent = ((x0, width) if axis == 1 else (y0, height))
-        return (axis, origin + extent / 2.0)
-
-    def load(self):
-        from ..calibrate.transform import load_transform
-        if not self.path:
-            raise ValueError("a two-channel fit needs a transformation: choose a "
-                             "file, or tick 'calibrate from this movie'")
-        return load_transform(self.path)
-
-
-@dataclass
 class DualGaussianModelSettings(_LinkedChannels):
     """A free-width Gaussian per channel, and which parameters they share."""
     FIFTH_LINK = "link_sigma"
@@ -2258,6 +3776,10 @@ class DualGaussianModelSettings(_LinkedChannels):
     photon_ratio: Optional[float] = _photon_ratio(
         "the beads' ratio if the transformation is a bead calibration, "
         "otherwise 1")
+    # where the second channel is: a file's map or the movie's; the channels' rectangles are
+    # the *channels* part's
+    registration: ChannelTransformSettings = param(default_factory=ChannelTransformSettings,
+                                                   label="channel registration", collapsed=True)
 
     def model(self, channels: int = 2):
         from ..psf import GlobalGaussianPSF
@@ -2266,25 +3788,7 @@ class DualGaussianModelSettings(_LinkedChannels):
 
 
 @dataclass
-class SplineTransformSettings(ChannelTransformSettings):
-    """Spline 3D 2C's registration: the calibration's own, a file's, or one measured from the movie;
-    the PSFs are always the calibration's."""
-    path: str = param("", label="transformation", kind="open_file", file_filter=TRANSFORM_FILTER,
-                      help="empty: the calibration's own; a _2ct.h5 to use instead, with the "
-                           "calibration's PSFs")
-    calibrate: bool = param(False, label="measure from this movie",
-                            help="keep the calibration's PSFs and measure where the second channel is "
-                                 "from this movie: for a splitter moved since the beads")
-
-
-@dataclass
-class _Transform:
-    """The part only the 2D two-colour form has, between its two halves."""
-    transform: ChannelTransformSettings = field(default_factory=ChannelTransformSettings)
-
-
-@dataclass
-class DualGaussianFitSettings(_Finishing, _Writing, _Transform, _Reading):
+class DualGaussianFitSettings(_Finishing, _Writing, _Reading):
     model: DualGaussianModelSettings = field(default_factory=DualGaussianModelSettings)
 
 
@@ -2316,27 +3820,24 @@ class DualGaussianFit(_TwoChannelFit):
     # 5: the dynamic cutoff's quantiles nearest-rank, as SMAP takes them
     # 6: a fit region drawn on one half applies to both
     # 7: on the channel layer, as Spline 3D 2C's 9
-    version = "7"
+    # 8: *calibrate from this movie* with the microscope's or the chosen arrangement, never
+    #    detected; the vote across the seam only
+    # 9: positions on the camera chip, as Spline 3D 2C's 11
+    # 10: the calibration pass a two-channel fit, its pairs one per channel, no seam measured
+    # 11: a fit region on two channels a part of the sample: copied onto the other channel (`region_copies`), drawn on either
+    # 14: one *channel registration*, the map and the move; over the movie's own map no move unless over time
+    version = "14"
     Settings = DualGaussianFitSettings
 
     def model(self, settings, camera):
         return settings.model.model()
 
     def registration_path(self, settings) -> str:
-        return settings.transform.path
+        return registration_file(settings.model.registration)
 
     def read_registration(self, settings):
         """A transformation off disk, or the one in a dual-colour calibration."""
-        return settings.transform.load()
-
-    def measure(self, ctx: Context, settings):
-        """The transformation measured from this movie, when that is asked for.
-
-        Handed to the run rather than saved and read back: writing a file
-        only to read it would make saving it a precondition of fitting rather
-        than a convenience.
-        """
-        return self._calibrate(ctx, settings) if settings.transform.calibrate else None
+        return settings.model.registration.load()
 
     def _start_sigma(self, settings) -> float:
         return float(settings.model.sigma)
@@ -2349,11 +3850,11 @@ class DualGaussianFit(_TwoChannelFit):
         camera = super().preflight(ctx, settings)
         if camera is not None:
             return camera
-        if settings.transform.calibrate or settings.transform.path:
+        if from_movie(settings) or settings.model.registration.path:
             return None
         from dataclasses import replace as _replace
-        calibrated = _replace(settings, transform=_replace(settings.transform,
-                                                           calibrate=True))
+        calibrated = _replace(settings, model=_replace(
+            settings.model, registration=_replace(settings.model.registration, map="movie")))
         return PreflightQuestion(
             "No transformation chosen: the two channels cannot be paired "
             "without one.  Measure it from the first frames of this movie, or "

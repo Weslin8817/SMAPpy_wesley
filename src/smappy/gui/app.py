@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import sys
+import time
 import traceback
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 
 from PySide6.QtCore import QElapsedTimer, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QKeySequence
@@ -14,7 +15,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QFileDialog, QH
                                QMainWindow, QMenu, QScrollArea, QSizePolicy, QTabWidget,
                                QToolButton, QVBoxLayout, QWidget)
 
-from .. import plugins, workspace as workspace_module
+from .. import config, plugins, workspace as workspace_module
 from ..io.formats import (csv_columns, guess_csv_mapping, load as load_any,
                           name_filter, reader_for)
 from . import drops, folders
@@ -139,6 +140,14 @@ def _add_menu(parent, title: str, owner: QWidget) -> QMenu:
     return menu
 
 
+def _same_file(a, b) -> bool:
+    """Whether paths ``a`` and ``b`` name one file, however they are spelt."""
+    try:
+        return Path(str(a)).expanduser().resolve() == Path(str(b)).expanduser().resolve()
+    except OSError:
+        return False
+
+
 def _copy_selected_text(widget) -> bool:
     """Let a text widget with something selected copy it itself."""
     if widget is None or not hasattr(widget, "copy"):
@@ -154,13 +163,36 @@ def _copy_selected_text(widget) -> bool:
     return selected
 
 
+def quit_app() -> None:
+    """Quit, having asked about unsaved changes first.  Qt 6's `quit`
+    closes the windows one by one and is called off when one refuses --
+    the main window, asking Save / Discard / Cancel -- so a quit cancelled
+    there had already closed the windows before it: ROI results, with its
+    *draw its figures* (2026-11, seen in the focus log).  Asked first, a
+    Cancel leaves every window as it was."""
+    app = QApplication.instance()
+    for window in app.topLevelWidgets():
+        # a main window closed already has nothing to ask about
+        if (isinstance(window, ControlWindow) and window.isVisible()
+                and not getattr(window, "leaving", False)):
+            try:
+                go = window.may_close()
+            except Exception:                 # a question that fails must not
+                traceback.print_exc()         # keep the program open for good
+                go = True
+            if not go:
+                return
+            window.leaving = True             # asked: its closeEvent asks no more
+    app.quit()
+
+
 def window_shortcuts(window: QWidget, with_quit: bool = True) -> None:
     """Cmd/Ctrl+W closes this window, Cmd/Ctrl+Q quits: on every window."""
     close = QAction("Close window", window, triggered=window.close)
     close.setShortcuts(_keys(QKeySequence.Close, "Ctrl+W"))
     actions = [close]
     if with_quit:
-        quit_ = QAction("Quit", window, triggered=lambda: QApplication.instance().quit())
+        quit_ = QAction("Quit", window, triggered=quit_app)
         quit_.setShortcuts(_keys(QKeySequence.Quit, "Ctrl+Q"))
         actions.append(quit_)
     for action in actions:
@@ -173,6 +205,9 @@ class ControlWindow(QMainWindow):
         super().__init__()
         self.session = session
         self.render_window = render
+        # the message drawn elided, whole on hover, the last ones a click away
+        from .status_bar import MessageBar
+        self.setStatusBar(MessageBar(self))
         # merges a large table's blinks in the background, after it opens
         # and whenever a layer asks for them again (`gui.merging`)
         self.merger = merger_for(session, self)
@@ -203,7 +238,15 @@ class ControlWindow(QMainWindow):
                 "QMenuBar { border-bottom: 1px solid palette(mid); }")
             self.tabs.setStyleSheet(TAB_STYLE)
         self.plugin_tabs: List[PluginTab] = []
+        self._tab_pages: List[QWidget] = []        # every tab's page (`tab_page`)
+        self._tab_windows: Dict[str, "TabWindow"] = {}   # detached tabs' windows
         self.roi_tab: Optional[ROIHeader] = None
+        # a tab's right click: rename, move, detach, remove, add, show and
+        # hide (`tab_menu`), the place the tabs are edited -- Preferences
+        # had a page of them
+        bar = self.tabs.tabBar()
+        bar.setContextMenuPolicy(Qt.CustomContextMenu)
+        bar.customContextMenuRequested.connect(self._tab_menu)
         self.build_tabs()
         self._update_title()
         # under the tabs, shown only after a file failed to open: what went
@@ -257,6 +300,15 @@ class ControlWindow(QMainWindow):
         self._elapsed.start()
         self._ticker = QTimer(self)
         self._ticker.timeout.connect(self._tick)
+        # what runs -- this load, any plugin's run -- in a coloured, turning
+        # indicator at the bar's right, where the grey message is not enough
+        from .activity import ActivityIndicator
+        self.activity_indicator = ActivityIndicator(self)
+        self.statusBar().addPermanentWidget(self.activity_indicator)
+        # all of the computer, or a share that leaves an acquisition room (`resources`)
+        from .share_switch import ShareChip
+        self.share_switch = ShareChip(self)
+        self.statusBar().addPermanentWidget(self.share_switch)
 
         menu = _add_menu(self.menuBar(), "File", self)
         # one Open for tables, images and stacks, sorted as a drop is; whether
@@ -264,19 +316,24 @@ class ControlWindow(QMainWindow):
         # any -- an Add file... and an Open image... beside it were three
         # entries for one thing, and the wrong one replaced a table
         open_ = self._action(menu, "Open...", QKeySequence.Open, lambda: self.open())
+        # filled as it opens, as Workspace > Recent is: a file moved since is
+        # left out rather than offered and refused
+        self.recent_files_menu = _add_menu(menu, "Open recent", self)
+        self.recent_files_menu.setToolTipsVisible(True)
+        self.recent_files_menu.aboutToShow.connect(self._fill_recent_files)
         # a saved file's whole session -- tabs, layers, views, windows -- on
         # request only: Open stays one click and leaves the windows alone
-        # (`gui.restore`)
-        open_restore = self._action(menu, "Open and restore...", None,
-                                    lambda: self.open_and_restore())
-        open_restore.setToolTip("open a smappy HDF5 file and bring back the session "
-                                "it was saved with: tabs, layers, views, windows")
-        restore_open = self._action(menu, "Restore saved session", None,
-                                    lambda: self.restore_open_file())
-        restore_open.setToolTip("the session the open file was saved with: tabs, "
-                                "layers, views, windows")
+        # (`gui.restore`).  One entry for the open file and for another: an
+        # *Open and restore* beside a *Restore saved session* were two names
+        # for one thing, told apart only by whether the file was open yet
+        restore = self._action(menu, "Restore saved session...", None,
+                               lambda: self.restore_session())
+        restore.setToolTip("a smappy HDF5 file opened with the session it was saved "
+                           "with: tabs, layers, views, windows")
+        menu.addSeparator()
         save = self._action(menu, "Save", QKeySequence.Save, self.save)
         save_as = self._action(menu, "Save as...", QKeySequence.SaveAs, self.save_as)
+        menu.addSeparator()
         self._action(menu, "Session name...", None, self.rename_session)
         self._action(menu, "File properties...", None, self.edit_file_properties).setToolTip(
             "the open files' frame times: what turns frames into seconds")
@@ -288,11 +345,11 @@ class ControlWindow(QMainWindow):
         self.new_window_action.setToolTip("the session as it is now -- table, layers, "
                                     "filters, ROIs -- in a new instance of the "
                                     "program; a live fit carries on here")
-        menu.addSeparator()
-        # the tabs, their plugins and their values (`smappy.workspace`), in a
-        # submenu of their own: a "Save GUI" beside Save left one guessing
-        # which of the two kept the data
-        self.workspace_menu = _add_menu(menu, "Workspace", self)
+        # the tabs, their plugins and their values (`smappy.workspace`), in
+        # View (attached there below): how the program is laid out, not the
+        # data -- a "Save GUI" beside Save, and then a Workspace submenu in
+        # File, left one guessing which of them kept the data
+        self.workspace_menu = QMenu("Workspace", self)
         self.workspace_menu.setToolTipsVisible(True)
         for text, slot, tip in (
                 ("Save", self.save_gui, "overwrite the workspace file that is loaded"),
@@ -303,12 +360,21 @@ class ControlWindow(QMainWindow):
                 ("Recent", None, None),
                 ("Reset", self.load_default_gui,
                  "the shipped workspace, now and at the next start"),
+                ("Tabs", None, None),
                 (None, None, None),
                 # a lambda: `triggered`'s checked would arrive as the path
                 ("From data file...", lambda: self.restore_state_from_file(),
                  "the workspace a localization file was saved with")):
             if text is None:
                 self.workspace_menu.addSeparator()
+            elif slot is None and text == "Tabs":
+                # a tick per tab, and the shipped tab sets (`workspace.tab_sets`)
+                # beside the tabs one has: a technique's plugins without
+                # losing one's own -- the same as a tab's right click
+                self.tabs_menu = _add_menu(self.workspace_menu, text, self)
+                self.tabs_menu.setToolTipsVisible(True)
+                self.tabs_menu.aboutToShow.connect(
+                    lambda: self.fill_tabs_menu(self.tabs_menu))
             elif slot is None:
                 # filled as it opens: a file saved in another window, or
                 # deleted since, is right without anything to keep in step
@@ -317,17 +383,22 @@ class ControlWindow(QMainWindow):
                 self.recent_gui_menu.aboutToShow.connect(self._fill_recent_guis)
             else:
                 self._action(self.workspace_menu, text, None, slot).setToolTip(tip)
-        self._action(menu, "Microscope manager...", None,
-                     lambda: self.open_microscope_manager()).setToolTip(
-            "the microscope entries: which devices set the pixel and the optics; "
-            "EMU configurations to start them from")
+        menu.addSeparator()
         self._action(menu, "Preferences...", QKeySequence.Preferences,
                      self.open_preferences).setMenuRole(QAction.PreferencesRole)
         menu.addSeparator()
-        quit_ = self._action(menu, "Quit", None, lambda: QApplication.instance().quit())
+        quit_ = self._action(menu, "Quit", None, quit_app)
         quit_.setShortcuts(_keys(QKeySequence.Quit, "Ctrl+Q"))
         window_shortcuts(self, with_quit=False)
         edit = _add_menu(self.menuBar(), "Edit", self)
+        self.edit_menu = edit
+        self._front_now: Optional[QWidget] = None       # `_note_front`
+        self._front_before: Optional[QWidget] = None
+        self._front_since = 0.0
+        self._menu_front: Optional[QWidget] = None
+        self._menu_hidden_at = 0.0
+        edit.aboutToShow.connect(self._edit_menu_shown)
+        edit.aboutToHide.connect(self._edit_menu_hidden)
         self.undo_action = self._action(edit, "Undo", QKeySequence.Undo,
                                         lambda: self.session.undo())
         self.undo_menu = _add_menu(edit, "Undo steps", edit)
@@ -343,7 +414,8 @@ class ControlWindow(QMainWindow):
         self._offers: list = []            # sessions handed to new instances
         self._offer_timer = QTimer(self, interval=500)
         self._offer_timer.timeout.connect(self._check_offers)
-        self._load_locked = [open_, open_restore, restore_open, save, save_as,
+        self._load_locked = [open_, self.recent_files_menu.menuAction(), restore,
+                             save, save_as,
                              self.new_window_action,
                              self.undo_action,
                              self.redo_action, self.undo_menu.menuAction(),
@@ -365,6 +437,19 @@ class ControlWindow(QMainWindow):
         copy_window.setToolTip("the window last in front as a picture: its page or figure, "
                                "drawn sharp, else the window as it is shown")
         copy_window.setShortcutContext(Qt.ApplicationShortcut)
+        edit.addSeparator()
+        copy_settings = self._action(edit, "Copy settings", QKeySequence("Ctrl+Alt+C"),
+                                     lambda: self._copy_settings_asked())
+        copy_settings.setToolTip(
+            "the settings of what is in front, as text on the clipboard: the layers "
+            "with the Render tab, else the open plugin section or the plugin's window")
+        copy_settings.setShortcutContext(Qt.ApplicationShortcut)
+        paste = self._action(edit, "Paste settings", QKeySequence("Ctrl+Alt+V"),
+                             lambda: self._paste_settings_asked())
+        paste.setToolTip("copied settings, in this window or another: layers onto the "
+                         "layers, a plugin's into that plugin, wherever it is")
+        paste.setShortcutContext(Qt.ApplicationShortcut)
+        self._load_locked.append(paste)
         edit.setToolTipsVisible(True)
         # the window Copy means when it is chosen from this menu, which makes
         # the control window the active one: the last picture that was
@@ -373,8 +458,10 @@ class ControlWindow(QMainWindow):
         QApplication.instance().focusWindowChanged.connect(self._on_focus_window)
         view = _add_menu(self.menuBar(), "View", self)
         self.view3d_window = None
-        self.calibration_window = None
         self.psf_calibration_window = None
+        self.decode_training_window = None
+        # who opened it last, settings and how to set its fields: *Use this model*'s model goes there
+        self._training_asker = None
         # the render window, brought to the front; Ctrl+2 beside the 3D
         # view's Ctrl+3.  Reset view is its button, Ctrl+0 its key from either
         # window (`RenderToolBar`); a menu item as well said it twice
@@ -390,7 +477,7 @@ class ControlWindow(QMainWindow):
         self.batch_window = None
         self._fill_plugins_menu()
         self.plugins_menu.aboutToShow.connect(self._fill_plugins_menu)
-        # The per-region steps and the bead calibration are not in this menu:
+        # The per-region steps and the PSF calibration are not in this menu:
         # each has one way in where it is used (the Regions tab; the Localize
         # tab's section).  The ROI manager is a window one looks at, as the 3D
         # view is, so it is in View beside it; Ctrl+R from this window and
@@ -401,30 +488,46 @@ class ControlWindow(QMainWindow):
         view.addAction(manager)
         self.addAction(manager)
         render.addAction(manager)
+        view.addSeparator()
+        view.addMenu(self.workspace_menu)
         # a plugin that would change a table a fit is still appending to
         # offers to run in a new instance instead (`PluginPanel._ask_live`)
         session.window_openers["new window"] = \
             lambda run=None: self.open_in_new_window(run=run)
-        # the Localize tab's Bead calibration section (`Plugin.window`): the
-        # window asks single or dual itself, and opens as it was left
-        session.window_openers["bead calibration"] = \
-            lambda settings=None: self.open_calibration()
         # *PSF calibration*: uipsf's pupil model, a window of its own (`calibrate.psf_window`)
         session.window_openers["psf calibration"] = \
             lambda settings=None: self.open_psf_calibration()
+        # *Train DECODE* and the DECODE fitter's *Train a model...* (`gui/train_window.py`): handed the
+        # fitter's settings, its movie, camera and calibration the start of a job
+        # The fitter or workflow that asked is told which model *Use this model* chose (``sets_values``)
+        def decode_training(settings=None, set_values=None):
+            self.open_decode_training(settings, set_values)
+        decode_training.sets_values = True
+        session.window_openers["decode training"] = decode_training
+        # the DECODE fitter's *Model info...*: what the model file says, against the data
+        session.window_openers["decode model"] = self.open_decode_model
+        # the DECODE fitter's and the training window's *Training hosts...*: Preferences on that page
+        session.window_openers["training hosts"] = \
+            lambda settings=None: self.open_preferences("Training hosts")
         # the File tab's Load line (`Plugin.window`): File > Open, or Add
         # *Load*'s two buttons (`plugins.file.Open`): each says what it does,
         # so neither asks, as File > Open does
+        # and their *columns*, how every file of this opening is read
         session.window_openers["open files"] = \
-            lambda settings=None: self.open(append=False)
+            lambda settings=None: self.open(append=False,
+                                            columns=getattr(settings, "columns", None))
         session.window_openers["add files"] = \
-            lambda settings=None: self.open(append=True)
+            lambda settings=None: self.open(append=True,
+                                            columns=getattr(settings, "columns", None))
         # a fitter whose file's camera is not in the database offers this
         # (`Plugin.describe`), opened on the file that fitter is set to
         session.window_openers["camera editor"] = self.open_camera_editor
         # what a file opener's found microscope offers (`gui.microscope_view`)
         session.window_openers["microscope manager"] = \
             lambda settings=None: self.open_microscope_manager()
+        # *Pixel size calibration*'s notice after a run: the manager showing the entry with the
+        # pixel measured, for the state the beads were taken in, to be saved by hand
+        session.window_openers["pixel size entry"] = self.show_measured_pixel
         # a written simulation offers this (`Simulate.describe`), with the
         # file's path: into a fitter as a dropped stack goes
         session.window_openers["fit file"] = self.fit_file
@@ -435,6 +538,10 @@ class ControlWindow(QMainWindow):
         # the 3D window's *Make a movie of this...*: its rock or spin as the
         # Render tab's player's view path (`ScanPlayer.take_path`)
         session.window_openers["view path"] = self.open_view_path
+        # *Save stack*'s *Play*: its settings in the player, which is its
+        # preview; and the player's *Save as stack...* back into Save stack
+        session.window_openers["player"] = self.open_player
+        session.window_openers["save stack"] = self.open_save_stack
         # Transform with given settings: Register layers' *apply*, with the
         # named transformation it measured (`transform.settings_for`)
         session.window_openers["transform"] = self.open_transform
@@ -471,6 +578,9 @@ class ControlWindow(QMainWindow):
         self._action(assistant, "Proposals", None,
                      lambda: self._assistant().show_proposals()).setToolTip(
             "what the assistant proposed, under its button in the picture's window")
+        self._action(assistant, "Guide", None,
+                     lambda: self._assistant().guides.open_window()).setToolTip(
+            "the steps the assistant wrote for a task, for you to make one by one")
         settings = self._action(assistant, "Settings...", None,
                                 lambda: self._assistant().show_settings())
         settings.setToolTip("which assistant to start and where, the folder it may "
@@ -492,6 +602,11 @@ class ControlWindow(QMainWindow):
         help_.addSeparator()
         self._action(help_, "Save a bug report...", None, self.save_bug_report)
         self._action(help_, "Show the log folder", None, self.show_log_folder)
+        # what the assistant tried and which pages were read, for the developers
+        # (`smappy.usage_log`): its settings and *Send now* are in Preferences
+        self._action(help_, "Send usage log...", None,
+                     lambda: self.open_preferences("Usage log")).setToolTip(
+            "the usage log's settings: whether it is kept, where it goes, and Send now")
         help_.addSeparator()
         from .updates import Updates
         self.updates = Updates(self)     # started by `main`, so no test asks PyPI
@@ -515,7 +630,7 @@ class ControlWindow(QMainWindow):
         QApplication.instance().aboutToQuit.connect(self._stop_assistant)
         session.gui_state_provider = self.plugin_state
         session.session_block_provider = lambda: restore_module.session_block(self)
-        self._restore_pending: Optional[Path] = None   # *Open and restore*
+        self._restore_pending: Optional[Path] = None   # `open_and_restore`
         session.on_change(self._on_session)
         self._on_session("locs")
 
@@ -563,6 +678,9 @@ class ControlWindow(QMainWindow):
             # the menus' and buttons' clicks, asked for at each call
             from .assistant_actions import actions_of
             server.assistant.actions = lambda: actions_of(self)
+            # what every tab, panel and window shows, read and set by name
+            from .gui_read import GuiAccess
+            server.assistant.gui = GuiAccess(self)
             controls.find_panel = self._assistant_panel
             controls.saved_bounds = self.saved_terminal
             controls.changed.connect(
@@ -579,7 +697,7 @@ class ControlWindow(QMainWindow):
         if pinned is None:
             return None
         index, tab, instance = pinned
-        self.tabs.setCurrentIndex(index)
+        self.show_tab(index)
         tab.open_section(instance.id)
         slot = tab.slots.get(instance.id)
         return slot.ensure() if slot is not None else None
@@ -597,11 +715,27 @@ class ControlWindow(QMainWindow):
         return {"ROI manager": roi_manager,
                 "3D view": lambda roi_id=None: self.show_3d(),
                 "batch window": lambda roi_id=None: self.open_batch(),
-                "bead calibration": lambda roi_id=None: self.open_calibration(),
                 "PSF calibration": lambda roi_id=None: self.open_psf_calibration(),
+                "DECODE training": lambda roi_id=None: self.open_decode_training(),
                 "microscope manager": lambda roi_id=None: self.open_microscope_manager(),
                 "camera editor": lambda roi_id=None: self.open_camera_editor(),
-                "help": lambda roi_id=None: self.show_plugin_docs()}
+                "help": lambda roi_id=None: self.show_plugin_docs(),
+                "region results": lambda roi_id=None: self.open_region_results()}
+
+    def open_region_results(self, source: Optional[str] = None):
+        """The table of what was measured per region (`gui.region_results_window`)."""
+        if self.roi_tab is not None:
+            return self.roi_tab.open_results(source)
+        return None
+
+    def colour_by_region(self, field: str) -> None:
+        """The Render tab's layer coloured by a region value, and the tab in
+        front: the results window's *Colour localizations by this*."""
+        for index, page in enumerate(self._tab_pages):
+            if isinstance(page, RenderTab):
+                self.show_tab(index)
+                page.colour_by_region(field)
+                return
 
     def listen_if_asked(self) -> None:
         """*allow connections when SMAPpy starts*, from the settings."""
@@ -612,6 +746,19 @@ class ControlWindow(QMainWindow):
     def _stop_assistant(self) -> None:
         if self.assistant_controls is not None:
             self.assistant_controls.server.stop()
+            # the assistant's terminal, closed with the last window that allows
+            # connections (`launch.close_terminal`): left open it held up an
+            # update or a restart.  While another listens the assistant goes
+            # there by itself.
+            from .assistant_pane import preferences
+            if preferences()["close_terminal"]:
+                from .. import config
+                from ..assistant import attach, launch
+                try:
+                    if not attach.others():
+                        launch.close_terminal(config.config_dir() / "assistant")
+                except Exception:
+                    traceback.print_exc()
 
     def show_about(self) -> None:
         from .about import show_about
@@ -648,8 +795,17 @@ class ControlWindow(QMainWindow):
         Which is why ROImanager and Localize need no class of their own.
         """
         if name == "roi":
-            self.roi_tab = ROIHeader(self.session, self.render_window.view)
+            self.roi_tab = ROIHeader(self.session, self.render_window.view,
+                                     colour_by=self.colour_by_region)
             return self.roi_tab
+        if name == "analysis":
+            # the batch window, where an analysis is looked for: under Plugins
+            # alone it was hard to find
+            button = QPushButton("Batch processing...")
+            button.setToolTip("run a chain of plugins over many files, headless, "
+                              "from a window of its own (also Plugins > Batch...)")
+            button.clicked.connect(self.open_batch)
+            return button
         # the Localize tab has no header: the camera is part of each fitter's microscope
         # control (`gui.microscope_form`), the camera editor a button of the microscope manager
         return None
@@ -691,6 +847,21 @@ class ControlWindow(QMainWindow):
             self._microscope_manager.saved.connect(lambda name: self._camera_saved(name))
         self._microscope_manager.show()
         self._microscope_manager.raise_()
+
+    def show_measured_pixel(self, settings=None) -> None:
+        """The microscope manager on the entry *Pixel size calibration* measured a pixel for
+        (`plugins.pixel_size.last_entry`), with the pixel in its parameters for the state the
+        beads were taken in -- shown, not saved: the manager's Save keeps it, as for any edit."""
+        from ..plugins.pixel_size import last_entry
+        self.open_microscope_manager()
+        manager = self._microscope_manager
+        try:
+            entry, words = last_entry(settings)
+        except ValueError as error:
+            manager.message.setText(str(error))
+            return
+        manager.show_entry(entry)
+        manager.message.setText(f"measured: {words} -- Save keeps it")
 
     def open_camera_editor(self, settings=None) -> None:
         """The camera editor, on the file a fitter is set to.
@@ -744,42 +915,374 @@ class ControlWindow(QMainWindow):
         return None
 
     def build_tabs(self) -> None:
-        """(Re)build the tab strip from the workspace."""
+        """(Re)build the tab strip from the workspace.
+
+        Every tab of the workspace has its place in the strip, hidden or
+        detached ones too (`setTabVisible`), so a place in the strip is a
+        place in `workspace.tabs`; a detached tab's place holds an empty
+        stand-in and its page is in a `TabWindow` -- `tab_page` is the page
+        wherever it is, `show_tab` brings it forward wherever it is.
+        """
         current = self.tabs.tabText(self.tabs.currentIndex()) if self.tabs.count() else ""
         for tab in self.plugin_tabs:                # keep the values before the
             tab.save_values()                       # widgets go
+        self._close_tab_windows(keep_places=True)
         while self.tabs.count():
             self.tabs.removeTab(0)
         self.plugin_tabs = []
+        self._tab_pages = []
         for tab in self.workspace.tabs:
             if tab.kind == "render":
                 widget = RenderTab(self.session, self.render_window.view)
             else:
-                widget = PluginTab(tab, self.session, header=self.header_for(tab.header))
+                # a GUI saved before the Analysis tab had its header gets it too
+                header = tab.header or ("analysis" if tab.name == "Analysis" else "")
+                widget = PluginTab(tab, self.session, header=self.header_for(header))
                 self.plugin_tabs.append(widget)
-            self.tabs.addTab(widget, tab.name)
+            self._tab_pages.append(widget)
+            if tab.detached and not tab.hidden:
+                index = self.tabs.addTab(QWidget(), tab.name)
+                self._float_tab(tab.name, widget)
+            else:
+                index = self.tabs.addTab(widget, tab.name)
+            self.tabs.setTabVisible(index, not (tab.hidden or tab.detached))
         # a rebuild keeps the tab one is on; a start is on File, whatever
-        # tab the GUI was saved from
+        # tab the GUI was saved from -- or the first shown, if that one is not
         wanted = current or "File"
-        for i in range(self.tabs.count()):
-            if self.tabs.tabText(i) == wanted:
-                self.tabs.setCurrentIndex(i)
-                break
+        shown = [i for i in range(self.tabs.count()) if self.tabs.isTabVisible(i)]
+        found = [i for i in shown if self.tabs.tabText(i) == wanted]
+        if found or shown:
+            self.tabs.setCurrentIndex((found or shown)[0])
         saved = self.workspace.layout.get("open", {})
         for tab, widget in zip(self.workspace.tabs, self._tab_widgets()):
             if not isinstance(widget, PluginTab):
                 continue
+            # a tab nobody has opened a section of starts with all folded:
+            # *Load*'s Open and Add are in its title bar
+            # (`Plugin.buttons_in_title`), and unfolded it showed only its
+            # *columns*, which few need before a file is open
             opened = saved.get(tab.name)
-            if not opened and tab.name not in saved:
-                # a tab nobody has opened a section of opens on *Load*, if it
-                # has one: the program starts on File, one click from a file
-                opened = next((i.id for i in tab.instances
-                               if i.plugin == "File/Load/Load"), None)
             if opened:
                 widget.open_section(opened)
 
+    # ------------------------------------------------- a tab's right click
+    def tab_menu(self, index: int) -> QMenu:
+        """What a right click on tab ``index`` offers: rename, move, detach,
+        remove, a new tab after it and *Tabs*, which shows and hides them.
+        Each changes the workspace and rebuilds the strip."""
+        menu = QMenu(self)
+        name = self.workspace.tabs[index].name
+        menu.addAction("Rename...", lambda: self.rename_tab(index))
+        menu.addAction("Move left", lambda: self.move_tab(index, -1)).setEnabled(
+            self._neighbour(index, -1) is not None)
+        menu.addAction("Move right", lambda: self.move_tab(index, 1)).setEnabled(
+            self._neighbour(index, 1) is not None)
+        menu.addAction("Detach", lambda: self.detach_tab(index)).setEnabled(
+            len(self._in_strip()) > 1)
+        menu.addAction(f"Remove {name}...", lambda: self.remove_tab(index)).setEnabled(
+            len(self._in_strip()) > 1)
+        menu.addSeparator()
+        menu.addAction("New tab...", lambda: self.new_tab(index + 1))
+        save = menu.addAction("Save tab to Tabs list...", lambda: self.save_tab_to_list(index))
+        save.setEnabled(self.workspace.tabs[index].kind == "plugins")
+        save.setToolTip("kept in your own settings: Tabs offers it in any workspace")
+        tabs = menu.addMenu("Tabs")
+        tabs.setToolTipsVisible(True)
+        self.fill_tabs_menu(tabs)
+        return menu
+
+    def fill_tabs_menu(self, menu: QMenu) -> None:
+        """A tick per tab, which shows or hides it, then the shipped tab sets
+        not added yet (`workspace.tab_sets`), unticked: ticking one adds it,
+        then likewise the tabs the user saved (`workspace.user_tab_sets`),
+        and *Delete saved tab*.  A hidden tab keeps its plugins and values;
+        the last tab in the strip cannot be hidden."""
+        menu.clear()
+        strip = self._in_strip()
+        for i, tab in enumerate(self.workspace.tabs):
+            action = menu.addAction(tab.name)
+            action.setCheckable(True)
+            action.setChecked(not tab.hidden)
+            if tab.detached and not tab.hidden:
+                action.setToolTip("in a window of its own")
+            action.setEnabled(tab.hidden or strip != [i])
+            action.toggled.connect(lambda on, n=tab.name: self.show_tab_named(n, on))
+        have = {tab.name for tab in self.workspace.tabs}
+        saved = workspace_module.user_tab_sets()
+        shipped = [n for n in workspace_module.shipped_tab_sets()
+                   if n not in have and n not in saved]
+        mine = [n for n in saved if n not in have]
+        for names, tip in ((shipped, "a tab of the {} plugins beside these tabs"),
+                           (mine, "your saved tab {}, beside these tabs")):
+            if names:
+                menu.addSeparator()
+            for name in names:
+                action = menu.addAction(name)
+                action.setCheckable(True)
+                action.setToolTip(tip.format(name))
+                action.toggled.connect(lambda on, n=name: on and self.add_tab_set(n))
+        if saved:
+            menu.addSeparator()
+            delete = menu.addMenu("Delete saved tab")
+            for name in saved:
+                delete.addAction(f"{name}...", lambda n=name: self.delete_saved_tab(n))
+
+    def save_tab_to_list(self, index: int, ask: bool = True) -> Optional[Path]:
+        """Tab ``index`` -- its plugins, labels and values as they are now --
+        saved to the user's Tabs list (`workspace.save_tab_set`), after a
+        question when a saved tab of its name would be replaced.  The file."""
+        self.collect_workspace()
+        tab = self.workspace.tabs[index]
+        if ask and tab.name in workspace_module.user_tab_sets():
+            question = (f"Replace your saved tab {tab.name} with this one?")
+            if QMessageBox.question(self, "Save tab", question) != QMessageBox.Yes:
+                return None
+        path = workspace_module.save_tab_set(tab)
+        self.statusBar().showMessage(
+            f"Saved the {tab.name} tab: Tabs offers it in any workspace "
+            "where no tab has its name.", 8000)
+        return path
+
+    def delete_saved_tab(self, name: str, ask: bool = True) -> bool:
+        """The saved tab ``name`` off the Tabs list, after a question; a tab
+        of that name in the workspace stays."""
+        if ask:
+            question = (f"Delete your saved tab {name}?\n\nIt is no longer offered "
+                        "under Tabs.  A tab of that name in this workspace stays.")
+            if QMessageBox.question(self, "Delete saved tab", question) != QMessageBox.Yes:
+                return False
+        workspace_module.delete_tab_set(name)
+        return True
+
+    def _in_strip(self) -> List[int]:
+        """The places of the tabs shown in the strip: not hidden, not detached."""
+        return [i for i, t in enumerate(self.workspace.tabs)
+                if not (t.hidden or t.detached)]
+
+    def _neighbour(self, index: int, by: int) -> Optional[int]:
+        """The place of the next tab in the strip to the left (-1) or right
+        (1) of ``index``, or None: a hidden tab is passed over."""
+        strip = [i for i in self._in_strip() if (i - index) * by > 0]
+        return (max(strip) if by < 0 else min(strip)) if strip else None
+
+    def tab_page(self, index: int) -> QWidget:
+        """Tab ``index``'s page, in the strip or in a window of its own."""
+        return self._tab_pages[index]
+
+    def show_tab(self, index: int) -> QWidget:
+        """Tab ``index`` in front, wherever it is: shown if it was hidden,
+        its window raised if it is detached.  Its page."""
+        tab = self.workspace.tabs[index]
+        if tab.hidden:
+            self.show_tab_named(tab.name, True)
+        window = self._tab_windows.get(tab.name)
+        if window is not None:
+            window.show()
+            window.raise_()
+            window.activateWindow()
+        else:
+            self.tabs.setCurrentIndex(index)
+        return self._tab_pages[index]
+
+    def reveal(self, widget: QWidget) -> bool:
+        """``widget`` in front, if one of this window's tabs holds it: the tab
+        shown (`show_tab`), the sections around it unfolded and scrolled to,
+        this window raised.  Whether a tab held it -- what a failed run's mark
+        in the status bar opens (`plugin_panel.reveal`)."""
+        from .widgets import CollapsibleSection
+        index = next((i for i, page in enumerate(self._tab_pages)
+                      if page is widget or page.isAncestorOf(widget)), None)
+        if index is None:
+            return False
+        page = self.show_tab(index)
+        parent = widget.parentWidget()
+        while parent is not None and parent is not page.parentWidget():
+            if isinstance(parent, CollapsibleSection):
+                parent.set_expanded(True)
+            elif isinstance(parent, QScrollArea):
+                parent.ensureWidgetVisible(widget)
+            parent = parent.parentWidget()
+        window = page.window()
+        window.show()
+        window.raise_()
+        window.activateWindow()
+        return True
+
+    def show_tab_named(self, name: str, shown: bool = True) -> bool:
+        """The tab ``name`` shown or hidden; whether anything changed.  A
+        hidden tab keeps its plugins and values, and comes back as it was;
+        the last tab in the strip is not hidden."""
+        index = _tab_place(self.workspace, name)
+        tab = self.workspace.tabs[index]
+        if tab.hidden == (not shown):
+            return False
+        if not shown and self._in_strip() == [index]:
+            return False
+        self.collect_workspace()
+        tab.hidden = not shown
+        self.build_tabs()
+        if shown and not tab.detached:
+            self.tabs.setCurrentIndex(index)
+        return True
+
+    def detach_tab(self, index: int) -> bool:
+        """Tab ``index`` in a window of its own; closing the window puts it
+        back.  Not the last tab in the strip."""
+        tab = self.workspace.tabs[index]
+        if tab.detached or tab.hidden or len(self._in_strip()) <= 1:
+            return False
+        self.collect_workspace()
+        tab.detached = True
+        self.build_tabs()
+        return True
+
+    def attach_tab(self, name: str) -> bool:
+        """A detached tab back in the strip, and in front."""
+        index = _tab_place(self.workspace, name)
+        tab = self.workspace.tabs[index]
+        window = self._tab_windows.get(name)
+        if window is not None:               # its place, for the next detach
+            self.workspace.windows[f"tab:{name}"] = bytes(
+                window.saveGeometry().toBase64()).decode()
+        if not tab.detached:
+            return False
+        self.collect_workspace()
+        tab.detached = False
+        self.build_tabs()
+        self.tabs.setCurrentIndex(index)
+        return True
+
+    def _close_tab_windows(self, keep_places: bool = False) -> None:
+        """The detached tabs' windows closed quietly, the tabs still detached;
+        ``keep_places``: where each was, for the tab's next window."""
+        for name, window in list(self._tab_windows.items()):
+            if keep_places:
+                self.workspace.windows[f"tab:{name}"] = bytes(
+                    window.saveGeometry().toBase64()).decode()
+            window.quiet = True
+            window.close()
+            window.deleteLater()
+        self._tab_windows = {}
+
+    def _float_tab(self, name: str, page: QWidget) -> None:
+        """``page`` in a window of its own, where it was last, else beside
+        this window at its size."""
+        window = TabWindow(name, page, self)
+        window.closed.connect(lambda n=name: QTimer.singleShot(0, lambda: self._attach_later(n)))
+        self._tab_windows[name] = window
+        if self.workspace.windows.get(f"tab:{name}"):
+            self._place(f"tab:{name}", window)
+        else:
+            window.resize(self.tabs.width() or CONTROL_WIDTH, self.height())
+            place_beside(window, self)
+        window.show()
+
+    def _attach_later(self, name: str) -> None:
+        # out of the window's closeEvent, which `build_tabs` would delete it
+        # in; a singleShot callable must not raise (CLAUDE.md)
+        try:
+            if any(t.name == name for t in self.workspace.tabs):
+                self.attach_tab(name)
+        except Exception:
+            traceback.print_exc()
+
+    def _tab_menu(self, at) -> None:
+        index = self.tabs.tabBar().tabAt(at)
+        if 0 <= index < len(self.workspace.tabs) and self.tabs.isTabVisible(index):
+            self.tab_menu(index).exec(self.tabs.tabBar().mapToGlobal(at))
+
+    def _changed_tabs(self) -> None:
+        """Rebuild the strip after an edit of the workspace's tabs, values,
+        open sections and all kept (`collect_workspace` first)."""
+        self.collect_workspace()
+        self.build_tabs()
+
+    def rename_tab(self, index: int, name: Optional[str] = None) -> bool:
+        """Tab ``index`` called ``name``; None asks.  Refused for a name another tab has."""
+        from PySide6.QtWidgets import QInputDialog
+        tab = self.workspace.tabs[index]
+        asked = name is None
+        if name is None:
+            name, ok = QInputDialog.getText(self, "Rename tab", "Name:", text=tab.name)
+            if not ok:
+                return False
+        name = name.strip()
+        if not name or name == tab.name:
+            return False
+        if any(t.name == name for t in self.workspace.tabs):
+            if asked:                        # said to whoever typed it
+                QMessageBox.warning(self, "Rename tab", f"There is already a tab called {name}.")
+            return False
+        self.collect_workspace()
+        opened = self.workspace.layout.get("open", {})
+        if tab.name in opened:               # its open section goes with it
+            opened[name] = opened.pop(tab.name)
+        # the strip is on this tab, and stays on it under its new name
+        self.tabs.setTabText(index, name)
+        tab.name = name
+        self.build_tabs()
+        return True
+
+    def move_tab(self, index: int, by: int) -> bool:
+        """Tab ``index`` moved past the next tab in the strip, -1 left and 1
+        right: hidden and detached tabs, not in the strip, are passed over."""
+        tabs = self.workspace.tabs
+        j = self._neighbour(index, by)
+        if j is None:
+            return False
+        self.collect_workspace()
+        tabs.insert(j, tabs.pop(index))
+        self.build_tabs()
+        return True
+
+    def remove_tab(self, index: int, ask: bool = True) -> bool:
+        """Tab ``index`` gone, with what is pinned in it, after a question when
+        there is something pinned.  The last tab stays."""
+        tabs = self.workspace.tabs
+        if self._in_strip() == [index]:
+            return False
+        tab = tabs[index]
+        if ask and tab.instances:
+            question = (f"Remove the {tab.name} tab?\n\n{len(tab.instances)} pinned "
+                        "plugin(s) go with it.  To put it away and keep them, "
+                        "untick it under Tabs instead.  Tabs brings a technique's "
+                        "tab back as shipped; Plugins has every plugin.")
+            if QMessageBox.question(self, "Remove tab", question) != QMessageBox.Yes:
+                return False
+        self.collect_workspace()
+        tabs.pop(index)
+        self.build_tabs()
+        return True
+
+    def new_tab(self, at: int, name: Optional[str] = None) -> bool:
+        """An empty tab at place ``at``, called ``name`` (None asks), and shown:
+        its + pins plugins."""
+        from PySide6.QtWidgets import QInputDialog
+        from ..workspace import Tab
+        asked = name is None
+        if name is None:
+            name, ok = QInputDialog.getText(self, "New tab", "Name:")
+            if not ok:
+                return False
+        name = name.strip()
+        if not name:
+            return False
+        if any(t.name == name for t in self.workspace.tabs):
+            if asked:                        # said to whoever typed it
+                QMessageBox.warning(self, "New tab", f"There is already a tab called {name}.")
+            return False
+        self.collect_workspace()
+        self.workspace.tabs.insert(max(0, min(at, len(self.workspace.tabs))), Tab(name=name))
+        self.build_tabs()
+        for i in range(self.tabs.count()):
+            if self.tabs.tabText(i) == name:
+                self.tabs.setCurrentIndex(i)
+        return True
+
     def _tab_widgets(self) -> List[QWidget]:
-        return [self.tabs.widget(i) for i in range(self.tabs.count())]
+        """Every tab's page, in the order of the workspace's tabs, wherever
+        it is (`tab_page`)."""
+        return list(self._tab_pages)
 
     def save_bug_report(self) -> None:
         """The log, the crash stacks and what is open, zipped for an issue."""
@@ -828,11 +1331,12 @@ class ControlWindow(QMainWindow):
             "says more.")
         self.show_user_plugins()
 
-    def open_preferences(self) -> None:
-        before = [(t.name, t.kind) for t in self.workspace.tabs]
-        PreferencesDialog(self.workspace, self).exec()
-        if [(t.name, t.kind) for t in self.workspace.tabs] != before:
-            self.build_tabs()
+    def open_preferences(self, page: Optional[str] = None) -> None:
+        """Preferences, opened on ``page`` (a tab's title) when given."""
+        dialog = PreferencesDialog(self.workspace, self)
+        if isinstance(page, str):          # the menu's action passes its checked state
+            dialog.show_page(page)
+        dialog.exec()
 
     # ---------------------------------------------------------- workspace
     def plugin_state(self) -> dict:
@@ -878,6 +1382,7 @@ class ControlWindow(QMainWindow):
     def apply_workspace_state(self, state: dict, label: str) -> list:
         """The tabs and values of a file's `gui` group in place of these;
         the plugins it names that are not installed here."""
+        self._close_tab_windows()        # the old workspace's
         self.workspace = Workspace.from_dict(state)
         missing = self.workspace.prune(list(plugins.refs()))
         self.build_tabs()
@@ -887,19 +1392,42 @@ class ControlWindow(QMainWindow):
 
     # ------------------------------------------------ restoring a session
     def open_and_restore(self, path=None) -> None:
-        """*File > Open and restore*: open a smappy HDF5 file in place of
+        """*File > Restore saved session* for a file not open: open it in place of
         what is open, and once it is read, bring back its session
         (`gui.restore`)."""
         if path is None:
-            path, _ = QFileDialog.getOpenFileName(self, "Open and restore",
+            path, _ = QFileDialog.getOpenFileName(self, "Restore saved session",
                                                   folders.start(), name_filter())
             if not path:
                 return
         self._restore_pending = Path(path)
         self.load_paths([str(path)], append=False)
 
+    def restore_session(self, path=None) -> None:
+        """*File > Restore saved session...*: a smappy HDF5 file's session.
+
+        The dialog starts on the open file: chosen as it is, its session goes
+        back onto the table already here (`restore_open_file`, nothing read
+        again); another file is opened in place of what is open first
+        (`open_and_restore`).  One entry for both, so nobody has to know
+        which of two to pick before the dialog shows the file.
+        """
+        if path is None:
+            here = self.session.path
+            start = (str(here) if here and Path(here).suffix.lower() in (".h5", ".hdf5")
+                     else folders.start())
+            path, _ = QFileDialog.getOpenFileName(self, "Restore saved session",
+                                                  start, "smappy HDF5 (*.h5 *.hdf5)")
+            if not path:
+                return
+        here = self.session.path
+        if here is not None and _same_file(path, here):
+            self.restore_open_file()
+        else:
+            self.open_and_restore(path)
+
     def restore_open_file(self) -> None:
-        """*File > Restore saved session*: the open file's, onto its table."""
+        """The open file's saved session, onto its table."""
         path = self.session.path
         if not path or Path(path).suffix.lower() not in (".h5", ".hdf5"):
             QMessageBox.information(self, "Restore saved session",
@@ -928,7 +1456,7 @@ class ControlWindow(QMainWindow):
                 + "\n".join(sorted(set(missing))))
 
     def _restore_if_pending(self) -> None:
-        """After the loads of *Open and restore*: the restore, if the file
+        """After the loads of `open_and_restore`: the restore, if the file
         that was asked for is the one open (it may have failed to load)."""
         path, self._restore_pending = self._restore_pending, None
         if path is None:
@@ -979,6 +1507,317 @@ class ControlWindow(QMainWindow):
         # title font that draws the circle in black
         self.statusBar().setStyleSheet(
             f"QStatusBar {{ border-top: 4px solid {colour}; }}" if colour else "")
+
+    # ------------------------------------------------ settings, copied
+    # What is in front is what is copied, and nothing else: copying a
+    # fitter's settings must not also change the other window's picture.
+    # The system clipboard is shared between instances, which is the point:
+    # many datasets, each in a window of its own, set up once.
+    def _settings_in_front(self, front: Optional[QWidget] = None):
+        """What *Copy settings* takes: ``("layers",)`` for the Render tab or
+        the picture, ``("plugin", path, panel, instance, where)`` for an open
+        section or a plugin's window, else None.  ``front`` is the window
+        meant, when it is known better than by which one is active."""
+        from .plugin_panel import PluginPanel
+        active = front if front is not None else QApplication.activeWindow()
+        tabs = list(zip(self.workspace.tabs, self._tab_widgets()))
+        index = self.tabs.currentIndex()
+        if isinstance(active, TabWindow) and active.page in self._tab_pages:
+            # a detached tab: what is in front of it, as of the strip's
+            index, active = self._tab_pages.index(active.page), None
+        if active is not None and active is not self:
+            if active is self.render_window or active is self.view3d_window:
+                return ("layers",)
+            for path, window in self._plugin_windows.items():
+                if window is active and isinstance(window.panel, PluginPanel):
+                    return ("plugin", path, window.panel, None, "its window")
+            # a section detached into a window of its own
+            for tab, widget in tabs:
+                if not isinstance(widget, PluginTab):
+                    continue
+                for instance in widget.tab.instances:
+                    slot = widget.slots.get(instance.id)
+                    if slot is not None and isinstance(slot.panel, PluginPanel) \
+                            and slot.window() is active:
+                        return ("plugin", instance.plugin, slot.panel, instance,
+                                f"the {tab.name} tab")
+            return None
+        if not 0 <= index < len(tabs):
+            return None
+        tab, widget = tabs[index]
+        if isinstance(widget, RenderTab):
+            return ("layers",)
+        if isinstance(widget, PluginTab):
+            opened = widget.open_instance()
+            for instance in widget.tab.instances:
+                slot = widget.slots.get(instance.id)
+                if instance.id == opened and slot is not None \
+                        and isinstance(slot.panel, PluginPanel):
+                    return ("plugin", instance.plugin, slot.panel, instance,
+                            f"the {tab.name} tab")
+        return None
+
+    def _source_of_panel(self, panel):
+        """Where ``panel`` is, as `_settings_in_front` says it, or None."""
+        for path, window in self._plugin_windows.items():
+            if window.panel is panel:
+                return ("plugin", path, panel, None, "its window")
+        for tab, widget in zip(self.workspace.tabs, self._tab_widgets()):
+            if isinstance(widget, PluginTab):
+                for instance in widget.tab.instances:
+                    slot = widget.slots.get(instance.id)
+                    if slot is not None and slot.panel is panel:
+                        return ("plugin", instance.plugin, panel, instance,
+                                f"the {tab.name} tab")
+        return None
+
+    def copy_panel_settings(self, panel) -> Optional[str]:
+        """A plugin's own right-click menu: its settings on the clipboard,
+        whatever is in front."""
+        source = self._source_of_panel(panel)
+        return None if source is None else self._copy_source(source)
+
+    def copy_layer_settings(self) -> str:
+        """The Render tab's right-click menu: the layers on the clipboard."""
+        return self._copy_source(("layers",))
+
+    def _clipboard_layers(self) -> Optional[Dict]:
+        from .. import handoff
+        settings = handoff.parse_view_settings(QApplication.clipboard().text())
+        if settings is None or not isinstance(settings.get("layers"), list):
+            return None
+        return settings
+
+    def cannot_paste_layers(self) -> Optional[str]:
+        """Why the Render tab's *Paste settings* is greyed, or None."""
+        if self._clipboard_layers() is None:
+            return ("the clipboard holds no layers: Copy settings with the "
+                    "Render tab in front first")
+        return None
+
+    def paste_layers(self) -> Optional[str]:
+        """The Render tab's *Paste settings*: the clipboard's layers alone."""
+        from .. import handoff
+        settings = self._clipboard_layers()
+        if settings is None:
+            return None
+        handoff.apply_view_settings(self.session, settings)
+        n = len(settings["layers"])
+        said = f"pasted: {n} layer{'s' if n != 1 else ''} and the merging of blinks"
+        self.statusBar().showMessage(said, 10000)
+        return said
+
+    def _clipboard_values(self, path: str) -> Optional[Dict]:
+        from .. import handoff
+        settings = handoff.parse_view_settings(QApplication.clipboard().text())
+        for entry in (settings or {}).get("plugins") or []:
+            if entry.get("plugin") == path:
+                return entry.get("values") or {}
+        return None
+
+    def cannot_paste_into(self, panel) -> Optional[str]:
+        """Why a plugin's own *Paste settings* is greyed, or None."""
+        source = self._source_of_panel(panel)
+        if source is None:
+            return "this panel is not one of this window's"
+        if self._clipboard_values(source[1]) is None:
+            return (f"the clipboard holds no settings of {self._plugin_title(source[1])}: "
+                    "Copy settings in its menu or with it in front first")
+        return None
+
+    def paste_into_panel(self, panel) -> Optional[str]:
+        """A plugin's own *Paste settings*: the clipboard's settings of that
+        plugin into this panel only -- two instances of one plugin are set
+        apart this way, where the Edit menu's paste reaches every place."""
+        source = self._source_of_panel(panel)
+        values = None if source is None else self._clipboard_values(source[1])
+        if values is None:
+            return None
+        _, path, panel, instance, where = source
+        panel.form.restore(values)
+        panel.refresh_derived()
+        if instance is not None:
+            instance.values = panel.form.values()
+        said = f"pasted: {self._plugin_title(path)} into {where}"
+        self.statusBar().showMessage(said, 10000)
+        return said
+
+    def add_panel_to_batch(self, panel) -> Optional[str]:
+        """A plugin's own menu, *Add to batch*: the plugin with its settings as they stand, as a step
+        at the end of the batch window's chain, opened; a chain's steps, as its panel shows them."""
+        from .batch_window import plugin_step
+        from .chain_panel import ChainPanel
+        source = self._source_of_panel(panel)
+        if source is None:
+            return None
+        _, path, panel, instance, _ = source
+        holder = panel.parentWidget()
+        while holder is not None and not isinstance(holder, ChainPanel):
+            holder = holder.parentWidget()
+        if instance is not None and instance.chain and holder is not None:
+            steps = holder.current_spec().steps
+        else:
+            steps = [plugin_step(path, panel.form.values())]
+        self.open_batch()
+        self.batch_window.add_steps(steps)
+        said = f"added to the batch: {self._plugin_title(path)}"
+        self.statusBar().showMessage(said, 10000)
+        return said
+
+    def _plugin_title(self, path: str) -> str:
+        ref = plugins.refs().get(path)
+        return ref.name if ref is not None else path.rsplit("/", 1)[-1]
+
+    def copy_settings(self, front: Optional[QWidget] = None) -> str:
+        """*Edit > Copy settings*: the settings of what is in front, as text
+        on the clipboard -- the layers with the Render tab in front, else
+        the open section's plugin or the plugin window's.  What was copied,
+        said in the status line and returned; ValueError when nothing is."""
+        from .. import handoff
+        source = self._settings_in_front(front)
+        if source is None:
+            raise ValueError("nothing to copy: bring the Render tab, a plugin's "
+                             "open section or a plugin's window to the front")
+        return self._copy_source(source)
+
+    def _copy_source(self, source) -> str:
+        from .. import handoff
+        if source[0] == "layers":
+            settings = handoff.view_settings(self.session)
+            n = len(settings["layers"])
+            said = f"copied: {n} layer{'s' if n != 1 else ''} and the merging of blinks"
+        else:
+            _, path, panel, instance, where = source
+            values = panel.form.values()
+            settings = handoff.plugin_settings(
+                [(path, values, instance.id if instance is not None else "")])
+            said = f"copied: {self._plugin_title(path)}, from {where}"
+        QApplication.clipboard().setText(handoff.settings_text(settings))
+        self.statusBar().showMessage(said, 10000)
+        return said
+
+    def paste_settings(self, text: Optional[str] = None) -> str:
+        """*Edit > Paste settings*: what the clipboard (or ``text``) holds,
+        put where it belongs whatever is in front -- the layers onto the
+        session, a plugin's settings into its pinned section and its open
+        window.  What was pasted, said and returned; ValueError when the
+        text holds no settings or nothing here takes them."""
+        from .. import handoff
+        if text is None:
+            text = QApplication.clipboard().text()
+        settings = handoff.parse_view_settings(text)
+        if settings is None:
+            raise ValueError("the clipboard holds no settings: Edit > Copy "
+                             "settings in a window first")
+        said, missing = [], []
+        if isinstance(settings.get("layers"), list):
+            handoff.apply_view_settings(self.session, settings)
+            n = len(settings["layers"])
+            said.append(f"{n} layer{'s' if n != 1 else ''} and the merging of blinks")
+        for entry in settings.get("plugins") or []:
+            path, values = entry.get("plugin", ""), entry.get("values") or {}
+            places = self._paste_plugin(path, entry.get("id", ""), values)
+            name = self._plugin_title(path)
+            if places:
+                said.append(f"{name} into {' and '.join(places)}")
+            else:
+                missing.append(name)
+        if not said:
+            names = ", ".join(missing)
+            raise ValueError(f"pasted nothing: {names} is pinned to no tab here and "
+                             f"has no window open -- pin it with a tab's + or open it "
+                             f"from the Plugins menu, then paste again")
+        line = "pasted: " + "; ".join(said)
+        if missing:
+            line += f" -- not {', '.join(missing)}: pinned to no tab and no window open"
+        self.statusBar().showMessage(line, 10000)
+        return line
+
+    def _paste_plugin(self, path: str, ident: str, values: Dict) -> List[str]:
+        """``values`` into the pinned instance of ``path`` -- the same one
+        (``ident``), else the open section, else the first -- and into its
+        window if one is open.  Where they went."""
+        from .plugin_panel import PluginPanel
+        places = []
+        candidates = []                    # (tab, widget, instance)
+        for tab, widget in zip(self.workspace.tabs, self._tab_widgets()):
+            if isinstance(widget, PluginTab):
+                candidates += [(tab, widget, i) for i in widget.tab.instances
+                               if i.plugin == path and not i.chain]
+        chosen = next((c for c in candidates if ident and c[2].id == ident), None) \
+            or next((c for c in candidates if c[1].open_instance() == c[2].id), None) \
+            or (candidates[0] if candidates else None)
+        if chosen is not None:
+            tab, widget, instance = chosen
+            slot = widget.slots.get(instance.id)
+            if slot is not None and isinstance(slot.panel, PluginPanel):
+                slot.panel.form.restore(values)
+                slot.panel.refresh_derived()
+                instance.values = slot.values()
+            else:                          # never opened: used when it is
+                instance.values = {**instance.values, **values}
+            places.append(f"the {tab.name} tab")
+        window = self._plugin_windows.get(path)
+        if window is not None and window.isVisible() \
+                and isinstance(window.panel, PluginPanel):
+            window.panel.form.restore(values)
+            window.panel.refresh_derived()
+            places.append("its window")
+        return places
+
+    # On Windows and Linux only this window has the menu bar, and a click on
+    # it makes this window the active one: chosen from the menu, Copy settings
+    # would always mean this window's tab.  The same press activates the
+    # window and opens the menu, milliseconds apart, so the window that was
+    # in front until just before the menu opened is the one meant; from the
+    # keyboard this window was active already and nothing is read into it.
+    MENU_CLICK_S = 0.5           # activated this long before the menu opened
+
+    def _note_front(self, widget: QWidget) -> None:
+        """A real window came to the front (`_on_focus_window`)."""
+        if widget is not self._front_now:
+            self._front_before, self._front_now = self._front_now, widget
+            self._front_since = time.monotonic()
+
+    def _edit_menu_shown(self) -> None:
+        self._menu_front = None
+        before = self._front_before
+        if self._front_now is self and before is not None \
+                and time.monotonic() - self._front_since < self.MENU_CLICK_S:
+            try:
+                if before.isVisible():
+                    self._menu_front = before
+            except RuntimeError:                  # closed and deleted since
+                pass
+
+    def _edit_menu_hidden(self) -> None:
+        self._menu_hidden_at = time.monotonic()
+
+    def _front_from_menu(self) -> Optional[QWidget]:
+        """The window the Edit menu was opened over, if Copy settings comes
+        from that menu -- an action is triggered just after its menu hides;
+        a shortcut pressed later must not find it."""
+        front, self._menu_front = self._menu_front, None
+        if front is None or self.edit_menu.isVisible() \
+                or time.monotonic() - self._menu_hidden_at > 1.0:
+            return None
+        return front
+
+    def _copy_settings_asked(self, front: Optional[QWidget] = None) -> None:
+        try:
+            self.copy_settings(front if front is not None else self._front_from_menu())
+        except ValueError as e:
+            self.statusBar().showMessage(str(e), 10000)
+
+    def _paste_settings_asked(self) -> None:
+        try:
+            self.paste_settings()
+        except ValueError as e:
+            QMessageBox.information(self, "Paste settings", str(e))
+        except Exception as e:
+            traceback.print_exc()
+            QMessageBox.warning(self, "Paste settings",
+                                f"the settings could not be applied:\n{e}")
 
     # ------------------------------------------------- a new instance
     def open_in_new_window(self, start: bool = True, run=None) -> Optional[object]:
@@ -1061,6 +1900,7 @@ class ControlWindow(QMainWindow):
         handoff.apply_state(self.session, locs, state, grouped)
         gui = state.get("gui_state")
         if gui:
+            self._close_tab_windows()        # the old workspace's
             self.workspace = Workspace.from_dict(gui)
             self.workspace.prune(list(plugins.refs()))
             # for files to come: the layers came over as they were
@@ -1164,6 +2004,7 @@ class ControlWindow(QMainWindow):
         A file that does not read gives the shipped default, and is not
         remembered, so the next start is not a broken one.
         """
+        self._close_tab_windows()        # the old workspace's
         self.workspace = workspace_module.load(path)
         missing = self.workspace.prune(list(plugins.refs()))
         self.tabs.clear()               # start on File, not on the tab one was on
@@ -1181,6 +2022,28 @@ class ControlWindow(QMainWindow):
                 "loaded, without plugins that are not installed here:\n"
                 + "\n".join(sorted(set(missing))))
 
+    def _fill_recent_files(self) -> None:
+        """The localization files last opened or saved, newest first; one
+        opens as File > Open does, asking to replace or add when a table is
+        open."""
+        menu = self.recent_files_menu
+        menu.clear()
+        paths = config.recent_files()
+        names = [p.name for p in paths]
+        for path, name in zip(paths, names):
+            if names.count(name) > 1:          # two "locs.h5" in different runs
+                name = f"{name} ({path.parent.name})"
+            action = menu.addAction(name)
+            action.setToolTip(str(path))
+            action.triggered.connect(lambda _=False, p=path: self.open_dropped([str(p)]))
+        if not paths:
+            menu.addAction("(none yet)").setEnabled(False)
+            return
+        menu.addSeparator()
+        # a lambda: `triggered` hands on `checked`, which forget would refuse
+        menu.addAction("Clear the list").triggered.connect(
+            lambda _=False: config.forget_recent_files())
+
     def _fill_recent_guis(self) -> None:
         """The workspaces last saved or loaded, newest first, one click each."""
         menu = self.recent_gui_menu
@@ -1196,6 +2059,24 @@ class ControlWindow(QMainWindow):
         if not paths:
             menu.addAction("(none saved yet)").setEnabled(False)
 
+    def add_tab_set(self, name: str) -> List[str]:
+        """The tab set ``name`` (`workspace.tab_sets`) beside the tabs there
+        are, and shown; a tab of that name already here is shown -- as it was
+        left -- instead of added twice.  The tabs added."""
+        sets = workspace_module.tab_sets()
+        if name not in sets:
+            raise ValueError(f"no tab set {name!r}: there are {', '.join(sets)}")
+        extra = workspace_module.load(sets[name])
+        extra.prune(list(plugins.refs()))
+        self.collect_workspace()
+        added = self.workspace.add_tabs(extra)       # shows one that was hidden
+        self.build_tabs()
+        wanted = added[0] if added else (extra.tabs[0].name if extra.tabs else "")
+        names = [t.name for t in self.workspace.tabs]
+        if wanted in names:
+            self.show_tab(names.index(wanted))
+        return added
+
     def load_default_gui(self) -> None:
         """The shipped GUI, and the shipped GUI at the next start too."""
         self.load_gui_from(None)
@@ -1205,6 +2086,7 @@ class ControlWindow(QMainWindow):
         windows = {"control": self, "render": self.render_window}
         if self.view3d_window is not None:
             windows["3d"] = self.view3d_window
+        windows.update({f"tab:{name}": w for name, w in self._tab_windows.items()})
         return windows
 
     def window_geometries(self) -> Dict[str, str]:
@@ -1272,6 +2154,12 @@ class ControlWindow(QMainWindow):
         # a chain over many files: beside the plugins it runs, not in a Tools
         # menu of its own that held nothing else
         self._action(menu, "Batch...", None, self.open_batch)
+        # the microscope database, beside the other windows that are tools
+        # rather than plugins; File held it, where it read as a file of the data
+        self._action(menu, "Microscope manager...", None,
+                     lambda: self.open_microscope_manager()).setToolTip(
+            "the microscope entries: which devices set the pixel and the optics; "
+            "EMU configurations to start them from")
         # the user's own plugins (`smappy.user_plugins`): where they are
         # written, by hand or by an assistant, and appear under User
         self._action(menu, "New plugin...", None, self.new_user_plugin)
@@ -1295,12 +2183,41 @@ class ControlWindow(QMainWindow):
         # forced: a file saved into a plugin folder since the last opening is
         # in the menu without a restart, and the scan parses, never imports
         registry.discover(force=True)
-        for path, ref in sorted(registry.refs().items()):
+        # a plugin maintained in a package of its own and not installed
+        # (`optional_plugins`) at the place it will have, to install there
+        from .. import optional_plugins
+        items = sorted([*registry.refs().items(),
+                        *((f"{e.group}/{e.name}", e) for e in optional_plugins.missing())],
+                       key=lambda item: item[0])
+        for path, ref in items:
+            if isinstance(ref, optional_plugins.OptionalPlugin):
+                action = group_for(ref.group).addAction(f"{ref.name} (not installed)")
+                action.setToolTip(f"{ref.description}; opens a window to install it")
+                action.triggered.connect(lambda _=False, e=ref: self.open_optional_install(e))
+                continue
+            if ref.chain_only:           # done by hand elsewhere (`Plugin.chain_only`)
+                continue
             action = group_for(ref.group).addAction(ref.name)
             action.setToolTip(ref.description or path)
             action.triggered.connect(lambda _=False, p=path: self.open_plugin_window(p))
         if len(groups) == 1:
             menu.addAction("no plugins found").setEnabled(False)
+
+    def open_optional_install(self, entry):
+        """The install window of an optional plugin (`gui.optional_install`),
+        one per plugin: a second click brings it forward, an install in it
+        still running."""
+        from .optional_install import OptionalInstallWindow
+        windows = getattr(self, "_install_windows", None)
+        if windows is None:
+            windows = self._install_windows = {}
+        window = windows.get(entry.name)
+        if window is None:
+            window = windows[entry.name] = OptionalInstallWindow(entry, self)
+        window.show()
+        window.raise_()
+        window.activateWindow()
+        return window
 
     def choose_plugin_window(self) -> None:
         from .chooser import choose_plugin
@@ -1383,6 +2300,9 @@ class ControlWindow(QMainWindow):
             self._picture_window = widget
         if widget is not None and widget is not self and widget.windowType() == Qt.Window:
             self._last_window = widget
+        if widget is not None and widget.windowType() in (Qt.Window, Qt.Dialog) \
+                and not isinstance(widget, QMenu):
+            self._note_front(widget)
 
     def _copy_window(self) -> QWidget:
         """The window Copy is about: the one in front if it has a picture,
@@ -1485,11 +2405,30 @@ class ControlWindow(QMainWindow):
         """The Render tab in front, its player open on ``path``."""
         for index, widget in enumerate(self._tab_widgets()):
             if isinstance(widget, RenderTab):
-                self.tabs.setCurrentIndex(index)
+                self.show_tab(index)
                 widget.show_view_path(path)
                 self.show()
                 self.raise_()
                 return
+
+    def open_player(self, settings=None) -> None:
+        """The Render tab in front, its player playing *Save stack*'s
+        ``settings`` (`ScanPlayer.take_stack`)."""
+        for index, widget in enumerate(self._tab_widgets()):
+            if isinstance(widget, RenderTab):
+                self.show_tab(index)
+                widget.show_stack(settings)
+                self.show()
+                self.raise_()
+                return
+
+    def open_save_stack(self, settings=None) -> None:
+        """*Save stack* in its window, set to ``settings`` when given: the
+        player's *Save as stack...* (`plugins.file.stack_settings_for_scan`)."""
+        from ..plugins.file import STACK_PATH
+        window = self.open_plugin_window(STACK_PATH)
+        if window is not None and settings is not None:
+            window.panel.form.set(settings)
 
     def draw_line(self) -> None:
         """Start drawing a line ROI on the picture, which comes to the front."""
@@ -1515,26 +2454,9 @@ class ControlWindow(QMainWindow):
         window.show()
         window.raise_()
 
-    def open_calibration(self, dual: Optional[bool] = None) -> None:
-        """The calibration window: bead stacks in, a spline calibration out.
-
-        A window of its own, like the 3D viewer, but in this process, so a
-        saved calibration can go straight into the Spline 3D fitter.  ``dual``
-        sets the mode; None leaves it as it was.
-        """
-        from ..calibrate.qt_gui import CalibrationWindow
-        if self.calibration_window is None:
-            self.calibration_window = CalibrationWindow(parent=self)
-            self.calibration_window.calibrated.connect(self.use_calibration)
-        if dual is not None:
-            self.calibration_window.mode_box.setCurrentText(
-                "Dual colour" if dual else "Single channel")
-        self.calibration_window.show()
-        self.calibration_window.raise_()
-
     def open_psf_calibration(self) -> None:
         """The PSF calibration window, made once and opened as it was left; what it saves goes to the
-        fitter it belongs to, as the bead calibration's does."""
+        fitter it belongs to."""
         from ..calibrate.psf_window import PSFCalibrationWindow
         if self.psf_calibration_window is None:
             self.psf_calibration_window = PSFCalibrationWindow(parent=self)
@@ -1542,6 +2464,95 @@ class ControlWindow(QMainWindow):
             self.psf_calibration_window.open_manager = self.open_microscope_manager
         self.psf_calibration_window.show()
         self.psf_calibration_window.raise_()
+
+    def open_decode_training(self, settings=None, set_values=None) -> None:
+        """The DECODE training window, made once and opened as it was left; a model it is asked to use
+        goes to the fitter or workflow that last opened it (``set_values``), else to a pinned fitter of its
+        kind (`use_decode_model`)."""
+        from .train_window import TrainWindow
+        if set_values is not None:
+            self._training_asker = (settings, set_values)
+        if self.decode_training_window is None:
+            self.decode_training_window = TrainWindow(
+                settings, parent=self, open_hosts=lambda: self.open_preferences("Training hosts"))
+            self.decode_training_window.model_chosen.connect(self.use_decode_model)
+        elif settings is not None:
+            self.decode_training_window.take_fitter(settings)
+        self.decode_training_window.show()
+        self.decode_training_window.raise_()
+
+    def open_decode_model(self, settings=None) -> None:
+        """*Model info...*: the DECODE fitter's model as its file describes it -- what it was
+        trained on and for, how far, how well -- with how the data's conditions differ first."""
+        from html import escape
+
+        from PySide6.QtWidgets import QDialog, QTextBrowser, QVBoxLayout
+
+        from ..plugins import fit_decode
+        path = getattr(getattr(settings, "model", None), "path", "")
+        try:
+            meta = fit_decode.read_model(path)
+        except ValueError as error:
+            QMessageBox.information(self, "Model info", str(error))
+            return
+        data = fit_decode.DecodeFit().data_conditions(settings) if settings is not None else None
+        rows = fit_decode.model_summary(meta, data)
+        cells = "".join(
+            f"<tr><td style='padding-right:12px'><b>{escape(k)}</b></td><td"
+            + (" style='color:#e0453a'" if k == "differs from the data" else "") + f">{escape(str(v))}</td></tr>"
+            for k, v in rows)
+        dialog = QDialog(self)
+        dialog.setAttribute(Qt.WA_DeleteOnClose, True)
+        dialog.setWindowTitle(f"Model info: {Path(path).name}")
+        text = QTextBrowser()
+        text.setHtml(f"<p>{escape(path)}</p><table>{cells}</table>")
+        QVBoxLayout(dialog).addWidget(text)
+        dialog.resize(620, 460)
+        dialog.show()
+
+    def use_decode_model(self, path: str) -> None:
+        """Put a trained model into the fitter that asked for it, as `use_calibration` puts a calibration into
+        Spline 3D: a tracking model (trained with *molecules move*) into *Fit moving spots (network)* -- the
+        second colour's when its job is a split camera's other half (`train_window.write_jobs`) -- or a
+        workflow's step of it, any other into the DECODE fitter."""
+        from ..plugins.fit_tracks_net import tracking_model_problem
+        tracking = tracking_model_problem(path) is None
+        field = "model.path_2" if tracking and Path(path).parent.name.endswith("_other") else "model.path"
+        which = "second colour's model" if field.endswith("_2") else "model"
+        asked, set_values = getattr(self, "_training_asker", None) or (None, None)
+        if set_values is not None and hasattr(getattr(asked, "tracks", None), "still_memory") == tracking:
+            try:
+                set_values({field: str(path)})
+                self.statusBar().showMessage(f"{Path(path).name} is now the {which} of the fitter that asked "
+                                             "for it", 8000)
+                return
+            except RuntimeError:          # that panel is gone (its tab closed, its chain rebuilt)
+                self._training_asker = None
+        if tracking:
+            self._use_model_in("Localize/Track fit network", field, path, "Fit moving spots (network)", which)
+        else:
+            self._use_model_in("Localize/DECODE", field, path, "DECODE fitter", which)
+
+    def _use_model_in(self, plugin: str, field: str, path: str, name: str, which: str) -> None:
+        """The first pinned ``plugin`` gets the model at ``path`` in ``field``, its tab and section shown."""
+        for index in range(self.tabs.count()):
+            tab = self.tab_page(index)
+            slots = getattr(tab, "slots", None)
+            if not slots:
+                continue
+            for instance in tab.tab.instances:
+                if instance.plugin != plugin:
+                    continue
+                panel = slots[instance.id].ensure()
+                if panel is None:
+                    break
+                self.show_tab(index)
+                tab.open_section(instance.id)
+                panel.form.set_values({field: str(path)})
+                self.statusBar().showMessage(f"the {name} now uses {Path(path).name} as its {which}", 8000)
+                return
+        self.statusBar().showMessage(f"{Path(path).name} is trained, but no {name} is pinned to a tab - "
+                                     "add one with + and set its model", 12000)
 
     def use_calibration(self, path: str, dual: bool = False) -> None:
         """Put a fresh calibration into the fitter it belongs to.
@@ -1559,7 +2570,7 @@ class ControlWindow(QMainWindow):
         if is_fourpi_calibration(path):
             # a 4Pi model: its maps between the channels come with it
             wanted, values, name = ("Localize/Spline 4Pi", {
-                "model.calibration": str(path), "model.channels.registration": "model"},
+                "model.calibration": str(path), "model.registration.source": "model"},
                 "Spline 4Pi fitter")
         elif is_calibration(path):
             # the elliptical Gaussian's curves: for the fit that measures the
@@ -1573,7 +2584,7 @@ class ControlWindow(QMainWindow):
             values = {"model.calibration": str(path)}
             name = f"{wanted.split('/')[-1]} fitter"
         for index in range(self.tabs.count()):
-            tab = self.tabs.widget(index)
+            tab = self.tab_page(index)
             slots = getattr(tab, "slots", None)
             if not slots:
                 continue
@@ -1583,7 +2594,7 @@ class ControlWindow(QMainWindow):
                 panel = slots[instance.id].ensure()
                 if panel is None:
                     break
-                self.tabs.setCurrentIndex(index)
+                self.show_tab(index)
                 tab.open_section(instance.id)
                 panel.form.set_values(values)
                 self.statusBar().showMessage(f"the {name} now uses {Path(path).name}", 8000)
@@ -1674,7 +2685,7 @@ class ControlWindow(QMainWindow):
             return one(layers[0])
         return "; ".join(f"{l.name}: {one(l)}" for l in layers)
 
-    def open(self, append: Optional[bool] = None) -> None:
+    def open(self, append: Optional[bool] = None, columns: Optional[str] = None) -> None:
         """*File > Open*: localization tables, images and stacks, sorted by
         `open_dropped` as a drop is -- a table loads, an image is a layer, a
         long stack goes to a fitter.  ``append`` None asks, when a table is
@@ -1685,30 +2696,76 @@ class ControlWindow(QMainWindow):
         would change the session underneath a running task is disabled while it
         runs; everything else -- panning, the filters, the other windows --
         keeps working on the file that is already open.
+
+        ``columns`` is how the tables are read (`import_columns`); None takes
+        the File tab's *Load* line's (`columns_policy`).
         """
         paths, _ = QFileDialog.getOpenFileNames(self, "Add" if append else "Open",
                                                 folders.start(), open_filter())
         if paths:
-            self.open_dropped(paths, append=append)
+            self.open_dropped(paths, append=append, columns=columns)
 
-    def load_paths(self, paths, append: bool = False, reset_view: bool = False) -> None:
+    def columns_policy(self) -> str:
+        """How a localization file is read (`import_columns`): the *columns*
+        of the *Load* line pinned to a tab, as its form shows it now, or the
+        default when none is pinned.  One setting for every way of opening --
+        the line's buttons, File > Open, a drop, the command line."""
+        from ..import_columns import STANDARD
+        found = self._pinned("File/Load/Load")
+        if found is None:
+            return STANDARD
+        _, tab, instance = found
+        slot = tab.slots.get(instance.id)
+        values = slot.values() if slot is not None else instance.values
+        return str((values or {}).get("columns") or STANDARD)
+
+    def _columns_args(self, path, policy: str) -> Optional[dict]:
+        """``{"columns": ...}`` for reading ``path`` under ``policy``, asking
+        in `ColumnsDialog` when the plan says to; None if that was cancelled."""
+        from ..import_columns import plan
+        try:
+            chosen = plan(path, policy)
+        except Exception as e:           # noqa: BLE001 -- the reader will say what is wrong
+            print(f"columns of {Path(path).name}: {e}")
+            return {}
+        if not chosen.ask:
+            return {"columns": chosen.columns}
+        from .columns_dialog import ColumnsDialog
+        dialog = ColumnsDialog(chosen.found, chosen.why, chosen.available, self)
+        if dialog.exec() != QDialog.Accepted:
+            return None
+        return {"columns": dialog.columns()}
+
+    def load_paths(self, paths, append: bool = False, reset_view: bool = False,
+                   columns: Optional[str] = None, ask: bool = True) -> None:
         """Queue files for the loader.  ``reset_view`` frames the first one,
-        which is what starting with a file on the command line wants."""
+        which is what starting with a file on the command line wants;
+        ``columns`` is how they are read, the *Load* line's if None.  Without
+        ``ask`` -- the assistant, which cannot answer a dialog -- a file too
+        large for its standard columns is read with them, unasked."""
         folders.remember(paths)      # however it came: dialog, drop, command line
         if paths:
             self.load_error.hide()   # the last failure is old news
+        policy = columns or self.columns_policy()
         queued = 0
         for path in paths:
             loads = [{}]
+            if not self._needs_parts(path):
+                chosen = (self._columns_args(path, policy) if ask
+                          else {"columns": "all" if policy == "all" else "standard"})
+                if chosen is None:                   # cancelled: this file only
+                    continue
+                loads = [chosen]
             if self._needs_mapping(path):
                 dialog = CsvMappingDialog(path, self)
                 if dialog.exec() != QDialog.Accepted:
                     continue
-                loads = [dialog.reader_args()]
+                loads = [{**loads[0], **dialog.reader_args()}]
             elif self._needs_parts(path):
                 loads = self._ask_parts(path)
                 if loads is None:
                     continue
+            config.remember_file(path)        # File > Open recent
             for args in loads:
                 self._queue.append((str(path), args, append or queued > 0,
                                     reset_view and queued == 0))
@@ -1775,10 +2832,13 @@ class ControlWindow(QMainWindow):
         self._loading = on
         for action in self._load_locked:
             action.setEnabled(False if on else True)
+        from .activity import activity
         if on:
             self._ticker.start(500)
+            activity().begin(("load", id(self)), "loading")
         else:
             self._ticker.stop()
+            activity().end(("load", id(self)))
             self._refresh_undo()
 
     def _loading_progress(self, text: str) -> None:
@@ -1800,7 +2860,10 @@ class ControlWindow(QMainWindow):
         bar = self.statusBar()
         if self._loading_name:
             metrics = bar.fontMetrics()
-            room = bar.width() - 24 - metrics.horizontalAdvance(message + "  ")
+            # the room the message has: the bar less the mark and the chip at
+            # its right, which the bar's whole width had counted in
+            width = bar.message_room() if hasattr(bar, "message_room") else bar.width() - 24
+            room = width - metrics.horizontalAdvance(message + "  ")
             name = metrics.elidedText(self._loading_name, Qt.ElideMiddle, max(room, 0))
             if name:
                 message = f"{message}  {name}"
@@ -1810,6 +2873,9 @@ class ControlWindow(QMainWindow):
         self.session.add_file(locs, info, append=append)
         if reset_view:
             self.render_window.view.reset()
+        from .activity import activity
+        activity().finish(f"open {self._loading_name}", "done",
+                          self._elapsed.elapsed() // 1000, f"{len(locs):,} localizations")
 
     def _load_failed(self, message: str, details: str = "") -> None:
         """Say it under the tabs, in red, with the traceback behind
@@ -1820,6 +2886,9 @@ class ControlWindow(QMainWindow):
         self.load_error_text.setText(self._load_failure[0])
         self.load_error_text.setToolTip(self._load_failure[0])
         self.load_error.show()
+        from .activity import activity
+        activity().finish(f"open {name}", "failed", self._elapsed.elapsed() // 1000,
+                          message, self.show_load_error)
 
     def show_load_error(self) -> None:
         if self._load_failure is None:
@@ -1871,7 +2940,8 @@ class ControlWindow(QMainWindow):
         _drop(event, self.open_dropped)
 
     def open_dropped(self, paths, append: Optional[bool] = None,
-                     open_as: str = "auto", ask: bool = True) -> List[str]:
+                     open_as: str = "auto", ask: bool = True,
+                     columns: Optional[str] = None) -> List[str]:
         """Files dropped on either main window, sorted by `drops.kind_of`.
 
         Localization files go to `load_paths` together, which is *File >
@@ -1913,7 +2983,8 @@ class ControlWindow(QMainWindow):
                 if append is None:
                     append = self.replace_or_add(tables)
                 if append is not None:
-                    self.load_paths([str(p) for p in tables], append=append)
+                    self.load_paths([str(p) for p in tables], append=append,
+                                    columns=columns, ask=ask)
         # after the tables, which load on a thread: a table opened after the
         # image would replace the session the image was added to
         self._pending_images.extend(images)
@@ -2008,7 +3079,11 @@ class ControlWindow(QMainWindow):
         try:
             path = write_recipe(settings, recipe_of(settings))
         except (OSError, ValueError) as e:
-            self.statusBar().showMessage(f"the simulation could not be written: {e}", 12000)
+            from .activity import activity
+            activity().finish("Fit this", "failed",
+                              detail=f"the simulation could not be written: {e}",
+                              open=lambda e=e: QMessageBox.warning(
+                                  self, "Fit this", f"the simulation could not be written: {e}"))
             return False
         return self.fit_file(path, elliptical=astigmatic_note(settings),
                              after=astigmatic_values(settings))
@@ -2049,7 +3124,7 @@ class ControlWindow(QMainWindow):
                 f"{path.name} is an image stack, but no fitter is pinned to a "
                 "tab - add one to the Localize tab with +", 12000)
             return False
-        self.tabs.setCurrentIndex(index)
+        self.show_tab(index)
         tab.open_section(instance.id)
         field = panel.form.fields["source"].fields["path"]
         field.set(str(path))
@@ -2105,8 +3180,7 @@ class ControlWindow(QMainWindow):
             # opened from another program's format: saving over it would
             # replace that file with HDF5, so ask where instead
             return self.save_as()
-        self.session.save()
-        self.statusBar().showMessage(f"saved {self.session.path}")
+        self._save_to(None)
 
     def save_as(self) -> None:
         start = str(self.session.path) if self.session.path else folders.start()
@@ -2117,12 +3191,30 @@ class ControlWindow(QMainWindow):
                                               "HDF5 (*.h5 *.hdf5)")
         if path:
             folders.remember(path)
-            try:
-                self.session.save(path)
-            except ValueError as error:
-                QMessageBox.warning(self, "Not saved", str(error))
+            if not self._save_to(path):
                 return
+            config.remember_file(path)            # File > Open recent
             self._on_session("locs")
+
+    def _save_to(self, path) -> bool:
+        """Save the session (to ``path``, or where it came from), its outcome
+        the status bar's mark: a proper action, as a run is.  A failure in red
+        there and in a box -- a file that is not written must not pass by."""
+        from .activity import activity
+        name = Path(str(path or self.session.path)).name
+        clock = QElapsedTimer()
+        clock.start()
+        try:
+            self.session.save(path) if path else self.session.save()
+        except (OSError, ValueError) as error:
+            activity().finish(f"save {name}", "failed", detail=str(error),
+                              open=lambda e=str(error): QMessageBox.warning(self, "Not saved", e))
+            QMessageBox.warning(self, "Not saved", str(error))
+            return False
+        activity().finish(f"save {name}", "done", clock.elapsed() // 1000,
+                          str(self.session.path))
+        self.statusBar().showMessage(f"saved {self.session.path}", 10000)
+        return True
 
     # ------------------------------------------------------------ quitting
     def closeEvent(self, event) -> None:              # noqa: N802 (Qt's name)
@@ -2274,10 +3366,35 @@ def _start_log() -> None:
     qInstallMessageHandler(qt_message)
 
 
-def main(argv: Optional[List[str]] = None) -> int:
-    argv = sys.argv if argv is None else argv
+def start_with(control: "ControlWindow", files: Sequence[str] = (),
+               handoff: Optional[str] = None, workspace: Optional[str] = None,
+               restore: bool = False, open_plugins: Sequence[str] = ()) -> None:
+    """What the command line asked for, done as the menus do it, in the
+    windows `main` has shown."""
+    if workspace:                # before the files: a workspace's filters apply to them
+        control.load_gui_from(workspace)
+    if handoff:                  # started by *Open in a new window* elsewhere
+        control.take_handoff(handoff)
+    if restore:                  # the one file, and once read, its session
+        control.open_and_restore(files[0])
+    elif files:
+        control.load_paths(list(files), reset_view=True)
+    for path in open_plugins:
+        control.open_plugin_window(path)
+
+
+def main(argv: Optional[List[str]] = None, files: Sequence[str] = (),
+         handoff: Optional[str] = None, workspace: Optional[str] = None,
+         restore: bool = False, open_plugins: Sequence[str] = ()) -> int:
+    """The windows.  The options are `cli.gui`'s, checked there: ``argv``
+    is Qt's alone, so no file name is ever taken for one of its flags."""
+    argv = sys.argv[:1] if argv is None else argv
     app = make_app(argv)
     _start_log()
+    # an error in a button's or a menu's code that nobody caught: in red in
+    # the status bar, not only in the terminal (`activity.install_excepthook`)
+    from .activity import install_excepthook
+    install_excepthook()
     session = Session()
     install_identity(app, session)
     render = RenderWindow(session)
@@ -2297,18 +3414,51 @@ def main(argv: Optional[List[str]] = None) -> int:
     render.show()
     control.raise_()             # in front, as before, with the focus
     control.activateWindow()
-    args = list(argv[1:])
-    if "--handoff" in args:      # started by *Open in a new window* elsewhere
-        at = args.index("--handoff")
-        if at + 1 < len(args):
-            control.take_handoff(args[at + 1])
-        del args[at:at + 2]
-    if args:                     # after the windows: a big file takes minutes,
-        control.load_paths(args, reset_view=True)   # and says so as it goes
+    # after the windows: a big file takes minutes, and says so as it goes
+    start_with(control, files, handoff, workspace, restore, open_plugins)
     control.updates.start()      # once a day at most, and a few seconds in
+    if handoff is None:          # the desktop icon, asked once at the first start
+        from .desktop_icon import FirstStartOffer
+        control.desktop_icon = FirstStartOffer(control)
+        control.desktop_icon.start()
+    from .. import usage_log     # every few days, if the user asked for it
+    usage_log.send_in_background(
+        lambda sent, error: error is not None and print(f"usage log not sent: {error}"))
     control.listen_if_asked()    # the assistant's, if its settings say so
+    from . import warmup         # scipy and matplotlib before the first click
+    warmup.start_later()
     return app.exec()
 
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+def _tab_place(workspace, name: str) -> int:
+    """The place of the tab called ``name``; a ValueError naming the tabs there are."""
+    names = [tab.name for tab in workspace.tabs]
+    if name not in names:
+        raise ValueError(f"no tab {name!r}: the tabs are {', '.join(names)}")
+    return names.index(name)
+
+
+class TabWindow(QWidget):
+    """A detached tab's page in a window of its own (*Detach* on a tab's
+    right click); closing it puts the tab back in the strip, unless the
+    strip is being rebuilt (``quiet``), which makes the window again."""
+
+    closed = Signal()
+
+    def __init__(self, name: str, page: QWidget, parent: QWidget):
+        super().__init__(parent, Qt.Window)
+        self.setWindowTitle(name)
+        self.page = page
+        self.quiet = False
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(page)
+
+    def closeEvent(self, event) -> None:
+        super().closeEvent(event)
+        if not self.quiet:
+            self.closed.emit()

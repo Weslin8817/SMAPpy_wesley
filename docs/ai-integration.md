@@ -60,6 +60,18 @@ why they cannot be made, and when a SMAPpy listens again it attaches to it and
 replays the client's `initialize`, so the conversation -- which knows what
 was analysed -- goes on across a restart.
 
+There is one assistant for all of SMAPpy's windows: *Start assistant* in a
+second window writes a hand-over request beside the windows' files
+(`attach.request_handover`), and the forwarder, which looks for one every
+second, moves there once no call is in flight; the window it left stays
+open.  The model is told -- the next tool answer starts with a line naming
+the window it is in now and the one it left (`_Forwarder.note`), and
+`session_state` names it (`window`).  SMAPpy closes the terminal when the
+last window that allows connections quits (`launch.close_terminal`, the
+setting *close its terminal when SMAPpy quits*, on by default), because the
+forwarder, running from SMAPpy's Python, held an update or a restart of
+SMAPpy up; while another listens the assistant goes there instead.
+
 The tools are the same `Assistant`, over the GUI's session.  Every line from
 the socket is queued and handled on the GUI thread, one per tick of a timer
 whose `timeout` is a connected signal -- not `QTimer.singleShot`, and with
@@ -143,11 +155,18 @@ tests, when it is installed, to check that a real client talks to it.
 Plain functions on an `Assistant` over a `Session` (`assistant/tools.py`),
 Qt-free, returning JSON; the protocol layer only lists and calls them.
 
-* **reading** -- `session_state`, `list_plugins`, `find_plugins` (the
-  generated index), `describe_plugin` (fields, grouping, what the form says
-  about them now), `read_doc` (a plugin's or a panel's page), `read_source`
-  (a plugin's module or any `smappy` module), `figure` (a result's figure as
-  PNG), `picture` (the view as PNG).
+* **reading** -- `session_state`, `list_plugins` (the catalog),
+  `find_plugins` (the search, both under "The plugin index"),
+  `describe_plugin` (fields, grouping, what the form says about them now),
+  `read_doc` (a plugin's or a panel's page), `read_source` (a plugin's
+  module or any `smappy` module), `find_functions` (the function index,
+  below), `figure` (a result's figure as
+  PNG), `picture` (the view as PNG).  The results `figure` draws are kept
+  whole, so they are held to `MAX_RESULT_BYTES` (2 GB) of arrays as well as
+  `MAX_RESULTS` of them, the newest always kept -- a PSF calibration's holds
+  its bead stacks and model, and fifty of those had taken a GUI to 71 GB
+  (issue #172); `session_state` says what they hold and `forget_results`
+  lets them go.
 * **trying** -- `run_plugin` with `apply=false` runs on a copy of the
   session (`Session.scratch`) and hands back its text, numbers and figures,
   changing nothing; `scan` does it over a list of values of one field.
@@ -181,6 +200,14 @@ Qt-free, returning JSON; the protocol layer only lists and calls them.
   the model in a sentence after a detour), and zipped into *Save a bug
   report*.  The tools are written by hand, through review; this is how a
   conversation's gap reaches whoever writes them.
+* `record_own_code` -- a step the model computed with code of its own
+  rather than a plugin: what, why no plugin did it, the plugins it built
+  on, its script.  A line in the session's history (`Session.log`, "own
+  code"), an entry in `<config dir>/assistant/own-code.md` and the script
+  copied to `own-code/` beside it -- without asking, because it is a record
+  of what was done, as the history is, where `note_missing_tool` is a wish.
+  Not zipped into a bug report: it describes the user's analysis.  See
+  "Plugins first" below.
 * `list_actions`, `do_action` -- the GUI only (`needs="actions"`): what
   the menus and buttons do, by name -- *File/Open*, *File/Add* (the Load
   plugin's buttons), the Render tab's *+ > image layer* and layer buttons,
@@ -194,14 +221,101 @@ Qt-free, returning JSON; the protocol layer only lists and calls them.
   button is in `WINDOW_BUTTONS`: the GUI tests walk the real menus and the
   shipped plugins, so a new item that is neither fails there.  Before them
   "add this image and show it in a layer" had no way in but the screen.
+* **inside the windows** -- the same two tools reach the controls of the
+  windows a button opens (`gui/window_actions.py`), named by the window:
+  *Bead calibration/Add files*, */Settings*, */Detect and calibrate*,
+  */Exclude beads*, */Save*; *PSF calibration/Choose* (sample, method,
+  mode), */Settings* (one part at a time), */Detect*, */Calibrate*,
+  */Mark beads*, */Save as*.  Each is the method the click calls, on the
+  window the user sees; what a dialog would ask is an argument, and a
+  window's */State* reads it back -- its files, settings by dotted name,
+  status, the bead table.  A job runs in the window's worker and the action
+  returns at once; one the assistant started fails into *State* and the
+  status line, never a modal box, which would hold the queue
+  (`quiet_job`).  Setting the inputs and computing inside the window is
+  made in suggest mode; writing a file or handing a calibration to a fitter
+  is a proposal there.  `open_window` alone had opened the bead
+  calibration and left the assistant outside it (a user's report,
+  2026-11-12), so every window `open_window` opens has actions or a reason
+  in `WINDOWS_WITHOUT_ACTIONS` -- the batch window, DECODE training, the
+  microscope manager and the camera editor so far -- and
+  `tests/test_window_actions.py` fails on one that has neither.
+  Without a window the same calibrations are `run_plugin`'s:
+  *Localize/PSF calibration* (the old *Bead calibration* was retired in 2026-11) runs from
+  their settings (`Plugin.form_in_window`: the window's settings, which the
+  panel does not show), detect, calibrate and save as the window does with
+  nothing marked by hand, through the same code (`calibrate/psf_run.py`),
+  their pages the result's figures -- so headless `smappy-mcp`, a chain and
+  a batch calibrate too.
+* **what the windows show** -- `read_gui`, `set_gui`, `focus_gui`, the GUI
+  only (`needs="gui"`, `gui/gui_read.py`'s `GuiAccess`).  Before them the
+  assistant could open a form but not read it: asked which calibration the
+  open Spline 3D form used, it searched the disk for one (a usage log,
+  2026-11).  `read_gui` without a name lists the tabs with their pinned
+  plugins, the open windows and what is in front; with a name -- *Localize >
+  Spline 3D*, a plugin's path, *Render*, *ROI manager* -- it reads that one.
+  A plugin's panel is read as its settings: the values the form shows by
+  `run_plugin`'s dotted names, which differ from the defaults, what
+  `Plugin.describe` says of them now (*auto* resolved, fields not read, the
+  notice), the status line, and its last run, kept as a result for
+  `figure`.  Every other tab and window is read generically, by walking its
+  widgets in their layouts' order: a control is named by its label (a form
+  row's, the label before it in its row, its own text, its tooltip) under
+  the sections, groups and pages it is in, with its value, its choices and
+  whether it is greyed; tables by their first rows, read-only text, notes,
+  buttons; a `SettingsForm` met on the way by dotted names, a `PluginPanel`
+  by what differs from its defaults.  Generic on purpose: a window written
+  later is read without a line for it -- the price is that a name is only
+  as good as the window's label.  `set_gui` sets fields by those names as
+  typing does (the edit's own signal, so a plugin's `react` fills a preset's
+  settings), leaving the rest; not buttons, which stay `do_action`'s, curated.
+  A dialog a field opens is closed unanswered and said (`_NoDialogs`): it
+  would hold the queue.  A plugin's form, the Render tab and the windows
+  whose fields are inputs to a later run are set in suggest mode, as
+  `open_plugin` fills a form; the ROI manager and the Regions tab change
+  the ROIs as they are set, so there it is a proposal (`CHANGES_SESSION`).
+  `focus_gui` brings a panel or window forward and, given fields, unfolds
+  their sections, scrolls to them and outlines them for three seconds, taking no
+  keyboard: the step a guided mode is built on -- propose a step, point at
+  where it is set, read it back once the user has set it.
+* **the drawn ROI and what is in it** -- `session_state` reports the ROI
+  drawn in the 2D view (`Session.roi`, the one shape every plugin's
+  selection is cut to) as `roi`, its shape as `set_roi` takes it and how
+  many each layer shows inside it, and counts the ROI manager's apart
+  (`roi_manager_rois`); the two were one number before, and the model could
+  not tell "in the ROI" from "in the ROI manager".  `set_roi` draws or
+  clears it, a change to what is shown and so made in suggest mode with the
+  GUI attached.  `read_values` reads columns of the rows a plugin would read
+  -- the layer's table as it shows it, its filter, the drawn ROI and the 3D
+  box (`Context.table`); `where="all"` the whole table; `roi=` an ROI of the
+  ROI manager through `ROIProject.region_context` -- as statistics, a
+  histogram (a bin per value for an integer column with few) and the number
+  of distinct values, which answers "how many clusters in the ROI" from
+  `cluster_id`; `plot=true` draws the histograms.  Before it, "a histogram
+  of the frames in the ROI" had no answer but a plugin that did not ask.
+* **guiding** -- the GUI only (`needs="guides"`): `write_guide` shows a
+  larger task as steps the user makes, `read_guide` reads back where they
+  are, what they changed and what the checks said ("Guided suggestions"
+  below).
 * `show` -- the GUI only (a tool `needs="viewer"`, not listed headless):
   moves the user's 2D view onto a point, an ROI or everything.
-* `open_plugin` -- the GUI only (`needs="panels"`): opens a plugin's window
-  with its settings filled in, for the user to run; made in suggest mode
-  too.  Without it, "open Tracking analysis" was answered by a proposal to
-  run it and an explanation of why it could not simply be opened.
+* `open_plugin` -- the GUI only (`needs="panels"`): shows a plugin where the
+  user works -- its section in its tab where it is pinned, the tab brought
+  forward, else its window (`guide_panel.open_in_panel`) -- with its
+  settings filled in and those outlined, for the user to run; made in
+  suggest mode too.  Without it, "open Tracking analysis" was answered by a
+  proposal to run it and an explanation of why it could not simply be
+  opened.  Given a `reason` (and `look`, `check`) it is a suggestion
+  already opened: a proposal whose card says why and whose run is the
+  user's, as *Open* on a proposal does.  It answers where it opened (`the
+  Analysis tab`) for the assistant to say.  Before 2026-12 it opened a
+  window of its own even for a pinned plugin, and a user asked "what is the
+  resolution" got numbers from a run on a copy and, asked to show it, a
+  second panel beside the one in the tab with nothing said about why: the
+  GUI's note now asks the assistant to answer from the copy, offer to show
+  it, and on a yes to open it with its settings and a reason.
 
-A refused call -- an unknown setting, a file outside the output folder, a
+A refused call -- an unknown setting, a file in a system folder, a
 plugin that does not exist -- answers with why and what exists instead, as
 `smappy-batch validate` does, so the model corrects the call itself.
 
@@ -214,26 +328,257 @@ One switch, `mode`:
   plugin's panel filled in for the user to run.  Exports, which write files
   even on a copy, are proposals too.  In the GUI the changes to what is
   shown rather than to the data -- `set_filter`, `set_grouped`,
-  `set_layer`, `show`, an action that only shows --
-  are made at once: the user sees them, and a proposal to look somewhere
+  `set_layer`, `show`, an action that only shows, `set_gui` on a form or
+  the Render tab -- are made at once: the user sees them, and a proposal to look somewhere
   would be a click to make a click.  Headless they stay proposals.
-* **act** -- changes are made.  A file is written only under the allowed
-  folder (`--output`, the session's folder by default); elsewhere the call is
-  refused and says where it may write.
+* **act** -- changes are made.  A file is written where the user asks -- a
+  relative path under the output folder (`--output`, the session's folder by
+  default) -- but only a file of the kinds SMAPpy writes (data, pictures,
+  tables, movies) and never in a hidden or a system folder (`tools._allowed`):
+  a path read from a page or a log must not become a script or a setting
+  that runs later.  A file already there is overwritten only on the user's
+  click in SMAPpy's own dialog (`Assistant.ask_overwrite`, set by the GUI's
+  server; never the model's `confirm`); headless, or when the user keeps it,
+  the run writes under the next free name (`picture_2.png`) and says so in
+  its answer (`_settle_writes`).  A file this session wrote is written again
+  without asking; the files the session reads or has open are never written
+  over.  Until 2026-12 a file had to be under the output folder or new beside
+  the data: a folder the user chose was refused, and the script the
+  assistant wrote around that overwrote the user's pictures (a usage log).
+  The GUI asks the same at Run for any plugin (`smappy/overwrite.py`).
 
 Headless, the default is *act*: there is nobody to propose to.
 
+### Guided suggestions
+
+Decided in 2026-11, built in 2026-12 (`smappy/guide.py`, the plan and its
+checks, Qt-free; `gui/guide_panel.py`, the window; the tools `write_guide`
+and `read_guide`; `tests/test_guide.py`).  It builds on the assistant's
+read and write access to the open GUI (`read_gui`, `set_gui`, and
+`focus_gui`, which outlines the fields a step explains).  A proposal is one
+change, accepted or not.  A larger task -- "analyse this DNA-PAINT
+measurement" -- is several plugins and GUI actions in a row, each with
+settings, and is better learnt by doing it in the GUI than by accepting a
+result.
+
+**The assistant writes the plan; SMAPpy runs it, without the assistant.**
+The plan is a *guided chain*: the chain format (`docs/batch.md`) with, per
+step, a few more keys -- the plugin or a GUI action (show a tab, set a
+filter, draw an ROI: what `do_action` and the GUI tools do), its suggested
+values, a sentence or two of why, what to look at afterwards and, where it
+can be, a check.  A step is a unit of meaning ("correct the drift with
+RCC"), not one per field.  Nothing in it waits for the model: MCP answers
+calls and cannot be woken by a click, and a plan that runs in the GUI needs
+no waking.
+
+**In the GUI** it is a list beside the panels, the chain panel shown as a
+guide: each step with its explanation, a tick when done and *Do next*,
+which brings its tab or window forward, opens its panel filled in with the
+values the step explains highlighted, and leaves the run to the user, who
+may change any value first.  After the run the step's checks show, and the
+list moves on.  A finished guide saves as an ordinary chain, which runs
+again in the GUI and in a batch without guidance.
+
+**Checks**, three kinds side by side:
+
+* *text*, always: what a good result looks like, for the user to judge;
+* *the plugin's own warnings* -- `ctx.warn`, its notice, a `preflight`
+  question -- shown on the step, with nothing written for them;
+* *a condition on the result's numbers* (`drift_max_nm < 50`, in Filter
+  ROIs' syntax), only where the assistant has run the step on a copy and
+  knows the result's names and typical values: a condition on a name the
+  result lacks would only confuse.
+
+And one before a step, which SMAPpy works out itself from what a plugin
+needs: "this step needs `cluster_id`, which step 3 makes".  A failed check
+shows its text and *Ask the assistant*, which sends the step, the user's
+values and the result to the assistant's window: troubleshooting is the
+assistant's, there.
+
+**Dependencies between steps are left out of SMAPpy.**  Most settings are
+local.  Where one step's result should set another's -- a cluster radius
+from the measured precision, *merge blinks*' dark time from the blinking
+statistics, the drift's time windows from how many localizations there are,
+filter bounds from a histogram -- the plugin's *auto* usually does it from
+the data at run time (`describe` says what it resolves to), so the
+assistant leaves such settings on *auto* and fixes a value only with a
+reason, and a value follows the data, the user's changes in earlier steps
+included.  The few without an *auto* are said in the step's text ("about
+twice the precision step 2 measured: 9 nm, so 18 nm").  When an earlier
+change makes a later step clash, the user asks the assistant, which reads
+the guide's state -- the steps run, their values, what differs from its
+suggestion -- through the GUI tools and explains it.  References between
+steps (`step2.precision_nm * 2`) come only if such links prove common.
+
+**As built**, where it says more than the plan or departs from it:
+
+* *The file* is `smappy-guide-v1`: a title, a description and steps, each a
+  title and one of `plugin` (with `values`), `action` (with `arguments`) or
+  `window` (a look: brought forward, `focus_gui`'s outline, done once
+  shown), and `why`, `look`, `good`, `check`, `fields` (outlined; by default
+  the values' names) and `needs`.  Where the user is -- `status`,
+  `ran_with`, `outcome`, `made`, `result` -- is kept in the same dict, so a
+  guide written out holds its progress.  `write_guide` refuses a step whose
+  plugin, setting, field, action or window does not exist, naming the step,
+  and writes a loosely named choice or preset as the entry it means.
+* *What a step needs* is declared, not worked out: plugins do not say which
+  columns they read, so the assistant, which knows, lists them in `needs`;
+  SMAPpy checks them against the table when the step is opened and names
+  the earlier step whose run added the column (`made`, the columns a run
+  added), or the plugin and action steps before it that are not done.
+* *The result's numbers* for a condition are `Result.values` and the
+  scalars of `Result.data`, one level of a nested mapping as `a.b`
+  (`guide.numbers_of`).  A condition naming what the result lacks is not
+  checked, and says what the result has instead.
+* *Ask the assistant* cannot send: MCP has no way to wake the model.  It
+  puts a question on the clipboard -- the step, its failed check and
+  warnings, the values the user changed -- and brings the assistant's
+  terminal forward (`launch.raise_terminal`, a Mac); the assistant then
+  reads the rest with `read_guide`.  The same holds for a guide finished:
+  nothing tells the assistant, which learns of it when it next asks.
+* *The warnings* a step shows are what its run's `ctx.warn` said
+  (`PluginPanel.run_warnings`), and its notice the panel's after the run.
+* *A guide is held by the window that shows it*, one at a time; a new one
+  replaces it (`write_guide` says so).  It is not kept across a restart, and
+  *Save as chain...* is the way to keep what it did.
+
+**A proposal is a guide's step of one** (2026-12).  *Open* and *Do next*
+were the same act done twice, and the proposal's was the poorer: a window
+of its own even for a pinned plugin, nothing pointed at.  So a proposal
+holds a step (`Proposal.step`): *Open* goes through the guide's
+`open_in_panel` -- the pinned section, else the window, the settings given
+outlined -- the card is `step_html` with the values folded after three,
+and `run_plugin` and `run_chain` take `look` and `check`, judged after the
+user's run as a step's are (`Assistant.ran`, the warnings and notice from
+the panel).  A done proposal whose checks are troubled stays on the list
+with *Ask the assistant* until dismissed (`Proposal.seen`); a clean one
+goes.  What it does not borrow -- a list, progress, *Save as chain* -- is
+what makes a guide a lesson, and a proposal often arrives unasked from
+suggest mode.  A guide is not shown in the proposals' overlay: a list of
+steps needs room, and the overlay sits over the picture.
+
+Open: a guide saved and reopened as a guide (the file format holds it,
+nothing reads it back yet); the suggested values shown by the form's labels
+rather than their dotted names; a step that is a chain or a block; telling
+the assistant when a step's check fails, should a client one day take
+messages (step 5).
+
 ## The plugin index
 
-`find_plugins` searches a generated index: each plugin's path, name, summary
-and the first paragraph of its page's *What it does* -- where the page says
-what the plugin is for and when not to use it.  Generated, not written, so
-it cannot go stale; the pages and the code stay the authority, and the index
-only says which page to read.
+Two things, both generated from the plugins and their pages, so neither can
+go stale; the pages and the code stay the authority, and the index only
+says which page to read (`assistant/index.py`).
+
+**The catalog** -- every plugin and chain on a line: its path as
+`run_plugin` takes it, the name the GUI shows where it differs, its summary
+and, where it holds several methods, its choice of them (*Segment regions*'
+*method: circle template · beads · ... · like examples*; `index.catalog`).
+About 17,000 characters for 88 plugins.  It is the overview a question is
+matched against, by the model, which knows that "is my sample moving" may
+be drift or vibration where no word is shared.  It is written into the
+assistant folder's AGENTS.md (`launch.prepare_folder`), which a client
+started from SMAPpy reads whole, and `list_plugins` returns it for every
+other client.
+
+**The search** -- `find_plugins` ranks every section of every plugin's and
+panel's page, and every setting's label, help and choices, by BM25: a
+plugin by its best section and a share of its next two, its name, path and
+summary counting more.  The first index held only each page's opening, and a
+plugin's modes are further down: "undrift from picked", Picasso's name for
+Fiducials' *markers*, found nothing (2026-11).  Word endings are stripped
+(`index.stem`), a Glossary entry's other names are searched at half weight
+(`index.synonyms`), and words a query negates ("drift correction without
+beads") count for none (`index.wanted_words`): they had put the bead
+plugins above COMET.  It takes several phrasings at once -- the user's
+words, the field's terms, the question's parts -- and says how many found
+each plugin (`found_by`), with the sentences that matched, by section: the
+model sees why a plugin was found without reading its page, and a word
+those sentences use (*markers*, *picked*) is its next query.  Building it
+takes about three seconds, once per process, most of it importing the
+plugins for their settings.
+
+Embeddings, which would find meaning where no word is shared, were left
+out: a model of a hundred megabytes to ship and keep, against the model at
+the other end of the call, which rephrases for nothing.  Whether the search
+is good enough is measured, not argued: `tests/test_plugin_search.py` holds
+questions -- from the usage logs and written to cover other programs' names,
+modes inside plugins and vague questions -- each with the plugin that
+answers it, which must be among the first five.  Questions the logs bring
+are added there.
+
+Every plugin a search finds comes with its main settings and defaults
+(`tools._sketch`), enough for a first `run_plugin` without
+`describe_plugin` -- see the next section; every one, because a plugin
+cheaper to try than its neighbours in the list is the one tried.
+
+### The instructions' length
+
+Claude Code keeps only the first 4096 characters of a server's
+instructions (`INSTRUCTIONS_LIMIT`).  `INSTRUCTIONS` with `source_note` and
+the GUI's `GUI_NOTE` had grown to 5900, and the end -- where SMAPpy's code
+is, and all the GUI's note -- never reached the model (2026-11).  So the
+instructions say only how to work across the tools; what one tool needs is
+in its description, and a test keeps the three under the limit.
+
+### Plugins first
+
+A coding agent has Python against `smappy` at hand, and in use (2026-11)
+it often computed in numpy what a plugin already gives -- the analysis an
+AI without SMAPpy would have written, untested and recorded nowhere.  Its
+own code is wanted where it joins what SMAPpy does -- to explore, to pass
+one plugin's numbers to the next, for a plot or a summary statistic -- and
+that needs no asking.  Anything more is the user's to decide (2026-12):
+a new algorithm, a fit, a correction, a plugin of the user's, is proposed
+-- what it would compute and why no plugin does -- and written only on a
+yes, in *act* mode too, since *act* lets it change the data with SMAPpy's
+plugins, not write new methods; and what a plugin or one of SMAPpy's
+functions computes is never written again.  The rest leans it towards the
+plugins and makes its own code visible:
+
+* the instructions (`INSTRUCTIONS`, and the assistant folder's AGENTS.md)
+  say to ask `find_plugins` first and to build on the plugins' numbers, and
+  to tell the user in two parts what SMAPpy's plugins did and what its own
+  code did;
+* `find_plugins` is a list of candidates, and its description says so: the
+  model chooses among them from their pages, judges whether one is usable
+  on this data at all (its needs against `session_state`), says why it
+  chose it over a close alternative, and says so when none fits -- a
+  ranking of words cannot know that drift without beads is COMET's;
+* the path from a question to a run is shorter: `find_plugins` carries the
+  settings, `run_plugin` answers with the result's `data` and `values`;
+* code of its own builds on SMAPpy's functions: `find_functions` (below)
+  finds the module-level functions behind the plugins, which it called
+  rarely because only reading the code found them;
+* `record_own_code` puts each step of its own into the history beside the
+  plugins' runs and into `own-code.md`, whose recurring entries are the
+  plugins to write next.  A script worth keeping is offered as a plugin of
+  the user's (their plugin folder), written only on a yes.
 
 What is not in the code -- a lab's preferences, typical values, failure modes
 people have learnt to recognise -- is written down only once test tasks show
 an assistant needs it, and then where possible in the plugins' pages.
+
+### The function index
+
+Every shipped plugin is a thin wrapper over module-level functions that
+take arrays, and an agent writing code of its own rewrote them in numpy
+(which beads to trust, a table collapsed per id) because nothing pointed
+it at them.  `find_functions` searches an index of them
+(`assistant/functions.py`): every public function and class at the top of a
+`smappy` module -- not `gui`, `assistant`, `tutorial`, `docs`, `cli`, a
+private module, nor the plugins' classes, which `find_plugins` finds --
+with its dotted name (what `read_source` takes), its signature without the
+parameters' annotations and its docstring's first sentence.  Built by
+parsing the source with `ast`, never importing it, so torch and Qt stay
+unloaded; about 2700 entries, two or three seconds once per process.  A
+word counts by where it was found: the name, the module's name and first
+sentence, the first sentence of the docstring, the rest of it, and the
+paragraphs of the module's docstring that name the function in backticks --
+in this code base the module's docstring often explains a function better
+than its own (`beads`: "which ones to trust").  One call takes several
+queries and answers each with its list.  The tool's description,
+`INSTRUCTIONS` and the assistant folder's AGENTS.md say to ask it before
+writing code of one's own.
 
 ## The knowledge base
 
@@ -249,6 +594,37 @@ than none, because the next session takes it for the lab's practice.
 A workflow is kept as a chain (`save_chain`), which is runnable, rather than
 as a note that describes it.  Notes that hold solutions -- how a problem was
 solved, with its chain -- come later.
+
+## The usage log
+
+What the assistant tried is the clearest record of what SMAPpy lacks: a
+`find_plugins` that found nothing, a `read_source` because a page did not
+say, a script of its own where a plugin existed.  `smappy/usage_log.py`
+collects it from colleagues who agree, for the developers to read with a
+model.  Off by default (Preferences > Usage log; *Help > Send usage log...*).
+When on, `protocol.Server.tools_call` writes each tool call -- the tool,
+its arguments, failure, time, the start of its answer -- and the Help
+window each page opened, as JSON lines in `<config dir>/usage-log`.  The
+rest is gathered when a bundle is made rather than recorded twice: the
+plugin runs of `smappy.log`, `own-code.md` with its scripts,
+`missing-tools.md`, and the client's own transcripts of conversations in
+the assistant's folder (Claude Code's `~/.claude/projects/<folder>`,
+Codex's `~/.codex/sessions` by their `cwd`), which hold what the user asked
+-- the one part SMAPpy never sees.  Pictures are removed and long texts cut.
+
+A bundle holds what is new since the last send and goes by one WebDAV `PUT`
+to a Nextcloud upload-only share link (u:cloud's *file drop*): no account on
+the sender's side, and a link that lets a lab add files but not read each
+other's.  The link stays in the configuration until cleared; *Send now*, or
+every seven days at startup in the background.  Nothing goes without a
+link, and nothing is written while the log is off.
+
+The bundles are read by the `usage-logs` skill (`.claude/skills/usage-logs`):
+its `digest.py` turns them into an overview and one timeline per
+conversation, standard library only, and the skill has a model read those,
+check each finding against the code and write a ranked report, kept on the
+developer's computer -- the conversations are colleagues' and stay out of
+the repository.
 
 ## Steps
 
@@ -270,6 +646,13 @@ solved, with its chain -- come later.
 5. **Typing in SMAPpy's pane**: Claude Code's *channels* can push a message
    from an MCP server into a running session (a research preview); the other
    route is running the user's own agent CLI per message.  Later.
+6. **Read and write the open GUI** (built, 2026-11): every panel, window and
+   control as it stands, read in any mode, set where only a form changes,
+   a field pointed at -- `read_gui`, `set_gui`, `focus_gui`
+   (`gui/gui_read.py`, "what the windows show" under "The tools").
+7. **Guided suggestions** (built, 2026-12): the assistant's plan as a guide
+   the GUI runs step by step, the user making each step
+   ("Guided suggestions" above).
 
 ## Using it now
 

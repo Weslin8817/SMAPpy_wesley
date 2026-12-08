@@ -5,7 +5,7 @@ import pytest
 from smappy import plugins
 from smappy.locs import Localizations
 from smappy.plugins import Context, settings_from, settings_values
-from smappy.plugins.roi import HistogramSettings, Histograms, histograms
+from smappy.plugins.histogram import Histogram, HistogramSettings, region_histograms
 from smappy.plugins.segment import CircleSettings, SegmentRegions, SegmentSettings
 from smappy.segmentation import find_circles
 
@@ -39,19 +39,24 @@ def test_the_region_plugins_are_registered_under_regions():
     found = plugins.refs("Analysis/Regions/")
     assert set(found) == {"Analysis/Regions/Segment regions",
                           "Analysis/Regions/Find clusters",
-                          "Analysis/Regions/Regions to column",
+                          "Analysis/Regions/Write results",
                           "Analysis/Regions/Sort ROIs",
                           "Analysis/Regions/Filter ROIs",
                           "Analysis/Regions/Filter regions",
                           "Analysis/Regions/Remove double ROIs",
                           "Analysis/Regions/Centre ROIs",
+                          "Analysis/Regions/Accept proposals",
                           "Analysis/Regions/Average ROIs",
-                          "Analysis/Regions/Summarize/Histograms",
                           "Analysis/Regions/Summarize/Curves",
+                          "Analysis/Regions/Summarize/Compare groups",
                           "Analysis/Regions/Summarize/Export table",
                           "Analysis/Regions/Summarize/NPC labelling efficiency",
-                          "Analysis/Regions/Summarize/qPAINT",
                           "Analysis/Regions/Workflow/NPC Analysis"}
+    # the DNA-PAINT plugins have a group of their own
+    assert set(plugins.refs("Analysis/DNA-PAINT/")) == {
+        "Analysis/DNA-PAINT/Binding kinetics", "Analysis/DNA-PAINT/qPAINT",
+        "Analysis/DNA-PAINT/Molecular mapping", "Analysis/DNA-PAINT/SPINNA",
+        "Analysis/DNA-PAINT/Workflow"}
     found = {**found, **plugins.refs("Analysis/Measure/")}
     # per_region is what marks an evaluator, not the folder it sits in
     assert found["Analysis/Measure/NPC Corners"].per_region
@@ -60,8 +65,8 @@ def test_the_region_plugins_are_registered_under_regions():
 
 def test_the_defaults_dict_became_a_typed_settings_class():
     specs = plugins.get("Analysis/Regions/Segment regions").specs()
-    assert set(specs) == {"preset", "method", "circle", "beads", "ids", "file", "keep",
-                          "keep_rejected", "replace"}
+    assert set(specs) == {"use_layer", "preset", "method", "circle", "beads", "ids", "file",
+                          "similar", "keep", "keep_rejected", "replace"}
     circle = specs["circle"].children
     assert set(circle) == {"shape", "min_radius_nm", "max_radius_nm", "ring_width_nm",
                            "precision_nm", "bin_nm"}
@@ -75,8 +80,8 @@ def test_statistics_measures_one_site_through_the_context():
     roi = project.add_roi(source.id, [0.0, 0.0])
     result = LocalizationStatistics().run(project.region_context(roi),
                                           StatisticsSettings(precision_fit="none"))
-    assert result.values["n_localizations"] == 30       # this site's, not the file's
-    assert result.values["mean_precision_nm"] == 11.0
+    assert result.values["n_locs"] == 30       # this site's, not the file's
+    assert result.values["precision_mean_nm"] == 11.0
     assert np.isnan(result.values["sigma_c_nm"])        # the fit was switched off
 
 
@@ -85,17 +90,19 @@ def test_a_bad_setting_is_refused_rather_than_silently_odd():
         find_circles(table([(0, 0)]), "disc", 20.0, 80.0, bin_nm=0.0)
 
 
-def test_histograms_needs_a_site_table():
+def test_histogram_of_region_results_needs_a_site_table():
     with pytest.raises(ValueError, match="nothing measured in the regions yet"):
-        Histograms().run(Context(), HistogramSettings())
+        Histogram().run(Context(), HistogramSettings(source="regions"))
 
 
-def test_histograms_picks_the_numeric_columns_itself():
+def test_histogram_of_region_results_picks_the_numeric_columns_itself():
     rows = [{"roi_id": "a", "file_id": "f", "n": 3, "name": "x"},
             {"roi_id": "b", "file_id": "f", "n": 5, "name": "y"}]
-    out = histograms(rows, HistogramSettings(bins=2))
+    result = Histogram().run(Context(site_table=rows), HistogramSettings(source="regions"))
+    out = result.data["histograms"]
     assert set(out) == {"n"}                # roi_id, file_id and text are skipped
-    assert out["n"]["counts"].sum() == 2
+    assert sum(h.counts.sum() for h in out["n"]["groups"]) == 2
+    assert set(region_histograms(rows, ["n"])) == {"n"}
 
 
 # ------------------------------------------------------------ the pipeline
@@ -104,7 +111,7 @@ def test_a_step_of_the_projects_block_is_a_chains_step():
     instance = ChainStep(plugin="Analysis/Measure/Localization Statistics",
                          values={"bins": 40})
     step, = pipeline_module.block_steps(Block(steps=[instance]))
-    assert step.label == "Localization Statistics" and step.version == "6"
+    assert step.label == "Localization Statistics" and step.version == "8"
     assert step.settings.bins == 40
     assert step.as_record()["plugin"] == "Analysis/Measure/Localization Statistics"
 
@@ -147,8 +154,8 @@ def test_running_a_two_step_pipeline_over_a_project():
     rows = project.results()
     assert len(rows) == 2
     # both steps produce every column, so every one is qualified
-    assert rows[0]["Localization Statistics.mean_precision_nm"] == 11.0
-    assert rows[0]["Localization Statistics 2.mean_precision_nm"] == 11.0
+    assert rows[0]["Localization Statistics.precision_mean_nm"] == 11.0
+    assert rows[0]["Localization Statistics 2.precision_mean_nm"] == 11.0
 
 
 def test_the_block_travels_with_the_project():
@@ -159,11 +166,11 @@ def test_the_block_travels_with_the_project():
     project.add_roi(next(iter(project.sources)), [0, 0])
     project.block = pipeline_module.default_block()
     project.block.steps[0].label = "my statistics"
-    project.block.write_values = ["n_localizations"]
+    project.block.write_values = ["n_locs"]
     project.evaluate()
     project.from_dict(project.to_dict())
     assert [s.label for s in project.block.steps] == ["my statistics"]
-    assert project.block.write_values == ["n_localizations"]
+    assert project.block.write_values == ["n_locs"]
     assert project.runs[0]["pipeline"][0]["label"] == "my statistics"
 
 
@@ -330,7 +337,8 @@ def app():
 def test_the_evaluation_window_offers_only_evaluators(app):
     from smappy.gui.chooser import PluginTree
     tree = PluginTree(per_region=True)
-    assert sorted(tree.refs) == ["Analysis/Measure/Binding kinetics",
+    assert sorted(tree.refs) == ["Analysis/DNA-PAINT/Binding kinetics",
+                                 "Analysis/DNA-PAINT/SPINNA",
                                  "Analysis/Measure/Blinking",
                                  "Analysis/Measure/Circle fit",
                                  "Analysis/Measure/Cluster shape",
@@ -340,6 +348,9 @@ def test_the_evaluation_window_offers_only_evaluators(app):
                                  "Analysis/Measure/NPC Corners",
                                  "Analysis/Measure/Spatial statistics",
                                  "Analysis/Measure/Stability",
+                                 "Analysis/Tracking/Find steps",
+                                 "Analysis/Tracking/Trace inspector",
+                                 "Analysis/Tracking/Track view",
                                  "Analysis/Tracking/Tracking analysis"]
     assert set(tree.refs) < set(PluginTree().refs)
 
@@ -353,24 +364,27 @@ def test_the_region_steps_edit_the_projects_block(app, monkeypatch):
     session = Session(table([(0, 0)]))
     window = RegionSteps(session)
     project = session.rois
-    tree = window.panel.steps.invisibleRootItem()
-    assert tree.childCount() == 1                       # the block's steps, at the top
-    assert tree.child(0).text(0).startswith("Localization Statistics")
+    sections = window.panel.step_sections()
+    assert len(sections) == 1                           # the block's steps, at the top
+    assert sections[0][3].title.startswith("Localization Statistics")
     window.panel.form.set_values({"for_each_roi.localization_statistics.bins": 50})
     assert project.block.steps[0].values["bins"] == 50
     # a step added with nothing selected goes into the block
-    window.panel.steps.setCurrentItem(None)
+    window.panel.select(())
     monkeypatch.setattr(chooser, "choose_plugin",
                         lambda *a, **k: "Analysis/Measure/NPC Corners")
     window.panel.add_step()
     assert [i.plugin for i in project.block.steps] == [
         "Analysis/Measure/Localization Statistics", "Analysis/Measure/NPC Corners"]
     assert project.block.steps[0].values["bins"] == 50     # what the form held survives
-    window.panel.steps.invisibleRootItem().child(1).setCheckState(0, Qt.Unchecked)
+    # the tick in a step's title switches it off; its section and values stay
+    window.panel.step_sections()[1][3].tick.setChecked(False)
     assert not project.block.steps[1].enabled
+    assert len(window.panel.step_sections()) == 2
     assert [s.label for s in project.block_steps()] == ["Localization Statistics"]
-    # what it repeats over is the block's own field
-    window.panel.form.set_values({"for_each_roi.write_back": "n_here"})
+    # what it repeats over and writes back: the block's own fields, set here
+    window.write_back.setText("n_here")
+    window.write_back.editingFinished.emit()
     assert project.block.write_back == ["n_here"]
 
 
@@ -411,11 +425,78 @@ def test_find_evaluate_and_analyse_through_the_session(app):
     assert entry["steps"][0]["plugin"] == "Chain/Block"
     assert entry["steps"][0]["values"]["localization_statistics.precision_fit"] == "histogram"
     rows = project.results()
-    assert len(rows) == 4 and rows[0]["n_localizations"] == 100
+    assert len(rows) == 4 and rows[0]["n_locs"] == 100
 
-    analysis = plugins.get("Analysis/Regions/Summarize/Histograms")()(ctx=session.context())
+    analysis = plugins.get("Analysis/Measure/Histogram")()(ctx=session.context(),
+                                                           source="regions")
     assert "4 ROIs" in analysis.text
     assert analysis.plot is not None
+
+
+def _recording(label, monkeypatch):
+    """Every text the label is given, in order."""
+    shown = []
+    set_text = label.setText
+    monkeypatch.setattr(label, "setText", lambda text: (shown.append(text), set_text(text)))
+    return shown
+
+
+def test_the_region_steps_show_their_progress_while_they_run(app, monkeypatch):
+    """The progress line went only into the hidden output box, so a run over
+    many ROIs of a slow step showed nothing until it ended."""
+    from smappy.gui.region_steps import RegionSteps
+    from smappy.session import Session
+
+    session = Session(table([(0, 0), (3000, 0), (0, 3000), (3000, 3000)], per=40))
+    session.show_grouped(0, False)
+    project = session.rois
+    project.set_geometry(400)
+    project.find(next(iter(project.sources)), plugin=SegmentRegions(), settings=discs())
+    assert len(project.rois) == 4
+
+    window = RegionSteps(session)
+    shown = _recording(window.status, monkeypatch)
+    window.run()
+    progress = [t for t in shown if "of 4 ROIs)" in t]
+    assert len(progress) >= 2                         # on the way, and at the end
+    assert "100% (4 of 4 ROIs)" in progress[-1] and "a second" in progress[-1]
+    assert "4 ROIs, 1 step(s)" in window.status.text()       # how it ended, as before
+
+
+def test_the_region_steps_count_the_regions_of_an_id_column(app, monkeypatch):
+    from smappy.gui.region_steps import RegionSteps
+    from smappy.session import Session
+
+    locs = table([(0, 0), (3000, 0), (0, 3000)], per=20)
+    cluster_id = np.repeat(np.arange(1, 4), 20)
+    session = Session(Localizations({**locs.columns, "cluster_id": cluster_id}))
+    session.show_grouped(0, False)
+    session.rois.block = Block(regions="cluster_id",
+                               steps=pipeline_module.default_block().steps)
+    window = RegionSteps(session)
+    shown = _recording(window.status, monkeypatch)
+    window.run()
+    assert any("100% (3 of 3 regions)" in t for t in shown)
+
+
+def test_a_stopped_or_failed_run_leaves_no_percentage_behind(app, monkeypatch):
+    """The progress comes through the panel's own signals, and still does
+    after an edit has built a new panel."""
+    from smappy.gui import chooser
+    from smappy.gui.region_steps import RegionSteps
+    from smappy.session import Session
+
+    window = RegionSteps(Session(table([(0, 0)])))
+    monkeypatch.setattr(chooser, "choose_plugin",
+                        lambda *a, **k: "Analysis/Measure/NPC Corners")
+    window.panel.select(())
+    window.panel.add_step()                     # a new inner panel, wired again
+    line = "37% (37 of 100 ROIs), 2.1 a second, about 30 s left"
+    for how in ("stopped", "failed"):
+        window.panel.panel.progressed.emit(line)
+        assert window.status.text() == line
+        window.panel.panel.ended.emit(how, "")
+        assert window.status.text().startswith(how) and "%" not in window.status.text()
 
 
 def test_the_manager_draws_a_preview_and_run_turns_it_into_rois(app):
@@ -520,21 +601,166 @@ def test_the_manager_undoes_a_removal_with_its_own_undo(app):
     project.add_roi(file_id, (3000.0, 0.0))
     window = ROIManagerWindow(session)
     assert not window.undo_button.isEnabled()
-    assert window.undo_button.text() == "Undo ROI edit"
+    assert window.undo_button.toolTip() == "nothing to undo"
 
     window.select(first.id)
     window._remove()
     assert first.id not in project.rois and window.table.model().rowCount() == 1
+    # the tooltip names the edit, as the main window's names "Undo RCC"
     assert window.undo_button.toolTip() == "undo: Remove ROI 1"
-    # the button names the edit, so it is not the main window's "Undo RCC"
-    assert window.undo_button.text() == "Undo remove ROI 1"
     window.undo_button.click()
     assert first.id in project.rois and window.table.model().rowCount() == 2
     assert "undid Remove ROI 1" in window.status.currentMessage()
     assert window.redo_button.toolTip() == "redo: Remove ROI 1"
-    assert window.redo_button.text() == "Redo remove ROI 1"
-    assert window.undo_button.text() == "Undo ROI edit"
+    assert window.undo_button.toolTip() == "nothing to undo"
     # the table's undo is another stack, and has nothing to undo
     assert not session.can_undo
     window.redo_button.click()
     assert window.table.model().rowCount() == 1 and window.active is None
+
+
+def _manager_of_six(app):
+    from smappy.gui.roi_window import ROIManagerWindow
+    from smappy.session import Session
+    centres = [(1000.0 * k, 0.0) for k in range(6)]
+    session = Session(table(centres, per=20))
+    session.show_grouped(0, False)
+    project = session.rois
+    file_id = next(iter(project.sources))
+    rois = [project.add_roi(file_id, c) for c in centres]
+    window = ROIManagerWindow(session)
+    window.resize(1300, 850)
+    window.show()
+    app.processEvents()
+    return window, project, rois
+
+
+def _click_row(window, row, modifier=None):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    rect = window.table.visualRect(window.rows.index(row, 0))
+    QTest.mouseClick(window.table.viewport(), Qt.LeftButton,
+                     modifier if modifier is not None else Qt.NoModifier, rect.center())
+
+
+def test_a_shift_click_selects_a_range_and_the_panes_show_the_clicked_roi(app):
+    from PySide6.QtCore import Qt
+    window, _, rois = _manager_of_six(app)
+    _click_row(window, 1)
+    assert window.selected_ids() == [rois[1].id] and window.active == rois[1].id
+    _click_row(window, 4, Qt.ShiftModifier)
+    assert window.selected_ids() == [r.id for r in rois[1:5]]
+    assert window.active == rois[4].id           # the current row, one ROI
+    # Ctrl (Cmd on a Mac) takes one out, and the panes stay where they were
+    _click_row(window, 2, Qt.ControlModifier)
+    assert window.selected_ids() == [rois[1].id, rois[3].id, rois[4].id]
+    assert window.active == rois[4].id
+    # Down steps from the selected ROI and selects the next alone, as before
+    window.step_roi(1)
+    assert window.selected_ids() == [rois[5].id] and window.active == rois[5].id
+    window.table.selectAll()
+    assert len(window.selected_ids()) == 6 and window.active == rois[5].id
+    window.close()
+
+
+def test_space_excludes_and_includes_every_selected_roi_in_one_undo_step(app):
+    from PySide6.QtCore import Qt
+    window, project, rois = _manager_of_six(app)
+    _click_row(window, 0)
+    _click_row(window, 2, Qt.ShiftModifier)
+    window._toggle()                             # all used: all excluded
+    assert [r.use for r in rois] == [False, False, False, True, True, True]
+    assert window.undo_button.toolTip() == "undo: Exclude 3 ROIs"
+    # the selection survives the list's refresh, for the next key
+    assert window.selected_ids() == [r.id for r in rois[:3]]
+    window.set_use([rois[1].id], True)
+    window._toggle()                             # partly used: all included
+    assert all(r.use for r in rois)
+    assert window.undo_button.toolTip() == "undo: Include 2 ROIs"
+    # an undo puts copies back: the ROIs are looked up again
+    used = lambda: [project.rois[r.id].use for r in rois]
+    window.undo()
+    assert used() == [False, True, False, True, True, True]
+    window.undo()
+    window.undo()
+    assert all(used())
+    window.close()
+
+
+def test_the_lists_menu_uses_selects_and_sorts_by_a_keyword_in_one_undo_step(app):
+    window, project, rois = _manager_of_six(app)
+    project.set_annotation_lists({"quality": ["good", "bad"]})
+    for roi, word in zip(rois, ["bad", "good", None, "good", "bad", None]):
+        project.annotate(roi.id, "quality", word)
+    window._fill_table()
+    used = lambda: [project.rois[r.id].use for r in rois]
+    assert window._keywords_of(rois[1].id) == [("quality", "good")]
+    assert window._keywords_of(rois[2].id) == []
+    # the menus: the clicked ROI's keyword, and every list
+    texts = lambda menu: [(x.text(), [y.text() for y in x.menu().actions()]
+                           if x.menu() else None) for x in menu.actions()]
+    assert ("quality: good", ["Sort good first", "", "Use only these", "Use these too",
+                              "Don't use these", "Select these"]) in texts(
+        window.list_menu([rois[1].id], rois[1].id))
+    assert not any(t.startswith("quality") for t, _ in texts(
+        window.list_menu([rois[2].id], rois[2].id)))
+    assert texts(window.header_menu()) == [
+        ("Save ROIs to a file...", None), ("Load ROIs from a file...", None), ("", None),
+        ("Sort by quality", ["good first", "bad first", "", "in the list's order",
+                             "reversed"]),
+        ("", None), ("Order by number", None)]
+    # the keyword buttons' right click is the same menu
+    assert [a.text() for a in window.keyword_menu("quality", "bad").actions()] == [
+        "Sort bad first", "", "Use only these", "Use these too", "Don't use these",
+        "Select these"]
+
+    window.use_keyword("quality", "good", "only")    # every other ROI off
+    assert used() == [False, True, False, True, False, False]
+    assert window.undo_button.toolTip() == "undo: Use only quality = good"
+    window.use_keyword("quality", "bad", "also")     # the good ones stay
+    assert used() == [True, True, False, True, True, False]
+    window.use_keyword("quality", "good", "not")     # the rest as they were
+    assert used() == [True, False, False, False, True, False]
+    window.undo()
+    window.undo()
+    window.undo()
+    assert all(used())
+
+    window.select_keyword("quality", "bad")
+    assert window.selected_ids() == [rois[0].id, rois[4].id]
+
+    # in the list's order, ROIs without a keyword last either way
+    window.sort_by_list("quality", False)
+    assert window.rows.ids == [rois[i].id for i in (1, 3, 0, 4, 2, 5)]
+    window.sort_by_list("quality", True)
+    assert window.rows.ids == [rois[i].id for i in (0, 4, 1, 3, 2, 5)]
+    # one keyword first, whatever its place in the list; the first selected,
+    # so Down steps through them
+    window.sort_keyword_first("quality", "bad")
+    assert window.rows.ids == [rois[i].id for i in (0, 4, 1, 3, 2, 5)]
+    assert window.active == rois[0].id
+    window.sort_keyword_first("quality", "good")
+    assert window.rows.ids == [rois[i].id for i in (1, 3, 0, 4, 2, 5)]
+    window.unsort()
+    assert window.rows.ids == [r.id for r in rois]
+    window.close()
+
+
+def test_remove_takes_every_selected_roi_in_one_undo_step(app):
+    from PySide6.QtCore import Qt
+    window, project, rois = _manager_of_six(app)
+    _click_row(window, 1)
+    _click_row(window, 2, Qt.ShiftModifier)
+    window._remove()
+    assert [r.id in project.rois for r in rois] == [True, False, False, True, True, True]
+    assert window.undo_button.toolTip() == "undo: Remove 2 ROIs"
+    window.undo()
+    assert all(r.id in project.rois for r in rois)
+
+    window.table.selectAll()
+    window._remove()                             # no question: Undo is the answer
+    assert not project.rois and window.rows.rowCount() == 0
+    window.undo()                                # one step brings all six back
+    assert len(project.rois) == 6 and window.rows.rowCount() == 6
+    assert [project.numbers()[r.id] for r in rois] == [1, 2, 3, 4, 5, 6]
+    window.close()

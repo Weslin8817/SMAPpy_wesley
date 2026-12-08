@@ -32,6 +32,21 @@ def default_device() -> torch.device:
     return torch.device("cpu")
 
 
+def describe(device=None) -> str:
+    """Where the learning runs, for a person: "on the graphics card (NVIDIA GeForce RTX 3070 Ti)", "on Apple's
+    GPU" or "on the CPU".  The PSF calibration window says it after *Detect*: a CPU build of torch on a
+    machine with a card learnt on the CPU, several times slower, and nothing said so."""
+    d = default_device() if device is None else torch.device(device)
+    if d.type == "cuda":
+        try:
+            return f"on the graphics card ({torch.cuda.get_device_name(d)})"
+        except Exception:                  # a name is a courtesy, never a reason to fail
+            return "on the graphics card"
+    if d.type == "mps":
+        return "on Apple's GPU"
+    return "on the CPU"
+
+
 def resolve(device=None, dtype: torch.dtype = torch.float32) -> tuple[torch.device, torch.dtype]:
     """The device to use, refusing float64 where the hardware has none (MPS)."""
     device = default_device() if device is None else torch.device(device)
@@ -97,6 +112,21 @@ def on_model_device(batch, model):
 
 _AVAILABLE: list = [None, -1e9]          # (bytes, when): one answer per few seconds, `available_memory_bytes`
 AVAILABLE_SECONDS = 5.0
+
+
+def release_memory() -> None:
+    """Hand back what torch's allocators keep after a run: freed GPU blocks are kept for reuse and never
+    returned otherwise (3.3 GB after one M6 calibration on Apple's GPU, 4.2 after a second, counted as the
+    program's memory), and macOS' malloc keeps freed pages (the footprint stayed at 2.7 GB with every
+    tensor gone).  For the end of a run, not inside one: the next run allocates them again."""
+    if torch.backends.mps.is_available():
+        torch.mps.synchronize()
+        torch.mps.empty_cache()
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
+        torch.cuda.empty_cache()
+    from .memory import _METER
+    if _METER is not None:
+        _METER.release()
 
 
 def available_memory_bytes() -> int | None:

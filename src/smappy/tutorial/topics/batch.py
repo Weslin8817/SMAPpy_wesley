@@ -72,7 +72,8 @@ def _run_batch(d, window) -> None:
 
 
 def _statuses(window):
-    return [window.table.item(r, 4).text() for r in range(window.table.rowCount())]
+    return [window.tree.topLevelItem(r).text(2)
+            for r in range(window.tree.topLevelItemCount())]
 
 
 def make(d) -> None:
@@ -102,10 +103,9 @@ def make(d) -> None:
     d.settle()
     from ...gui.chain_panel import ChainPanel
     panel = [p for p in analysis.findChildren(ChainPanel) if p.isVisible()][-1]
-    add = _button(panel.editor, "add...")
-    d.shot("Add puts a plugin in, from the same tree as the tabs; up and down "
-           "change the order.",
-           spot=[add, panel.steps], point=add, click=True, zoom=d.around(panel.editor, 760))
+    add = panel.add_button
+    d.shot("Add, in the build line, puts a plugin in, from the same tree as the tabs.",
+           spot=[add], point=add, click=True, zoom=d.around(panel.build, 760))
     from ... import plugins
     from ...chain import Step
     spec = panel.current_spec()
@@ -113,14 +113,17 @@ def make(d) -> None:
         spec.steps.append(Step(plugin=path, label=label, version=plugins.get(path).version))
     assert panel._apply(spec), "the chain did not take its steps"
     d.settle()
-    d.shot("Here: drift correction, then Localization Statistics. The tick "
-           "turns a step off without removing it.",
-           spot=[panel.steps], zoom=d.around(panel.steps, 760))
     panel.edit.setChecked(False)
     d.settle()
-    d.shot("Each step is a section with that plugin's own settings, set as in "
-           "the plugin itself.",
+    d.shot("Here: drift correction, then Localization Statistics. Each step is a "
+           "section; the tick in its title turns it off without removing it.",
            spot=[panel.panel.form], zoom=d.around(panel.panel.form, 760))
+    first = panel.step_sections()[0][3]
+    first.set_expanded(True)
+    d.settle()
+    d.shot("Opened, a step shows that plugin's own settings. A right click on its "
+           "title moves, renames or removes it.",
+           spot=[first], zoom=d.around(first, 760))
 
     d.chapter("Run it once")
     run = panel.panel.run_button
@@ -137,11 +140,13 @@ def make(d) -> None:
     from ...chain import SUFFIX
     target = plugins.chains_dir() / f"drift_and_statistics{SUFFIX}"
     target.parent.mkdir(parents=True, exist_ok=True)
-    d.shot("Save chain keeps it as a file. Saved, it is a plugin like any other, "
-           "under Analysis, Chains.",
-           spot=[panel.save], point=panel.save, click=True, zoom=d.around(panel.save, 700))
+    menu_button = panel.menu_button
+    d.shot("The menu in the chain's title bar saves it as a file. Saved, it is a "
+           "plugin like any other, under Analysis, Chains.",
+           spot=[menu_button], point=menu_button, click=True,
+           zoom=d.around(menu_button, 700))
     with answering(save=str(target)):
-        panel.save.click()
+        panel.save_action.trigger()
     d.settle()
     assert target.exists(), f"the chain was not saved to {target}"
 
@@ -156,15 +161,19 @@ def make(d) -> None:
     window.resize(900, 860)
     d.place(window, 350, 20)
     d.settle()
-    add_folder = _button(window, "add folder...")
-    d.shot("Add the files: one by one, or a whole folder, searched for "
-           "localization files.",
-           spot=[add_folder, window.table], point=add_folder, click=True,
-           zoom=d.around(window.table, 800))
+    add = window.add_button
+    d.shot("Add the data: files, or whole folders. On a Mac Add takes both; "
+           "its arrow selects several folders at once.",
+           spot=[add, window.tree], point=add, click=True,
+           zoom=d.around(window.tree, 800))
     with answering(folder=str(cells)):
-        add_folder.click()
+        add.choose_folders()          # what "Select several folders..." does
     d.settle()
-    assert window.table.rowCount() == 1, "the folder was not added"
+    assert window.tree.topLevelItemCount() == 1, "the folder was not added"
+    assert window.tree.topLevelItem(0).childCount() == 4, "the folder's cells were not found"
+    d.shot("A folder stays a folder, and shows the data sets in it. Untick one to "
+           "leave it out; the filter narrows the folder by name.",
+           spot=[window.tree, window.kind_line], zoom=d.around(window.tree, 800))
     window.refresh_chains()
     index = next(i for i in range(window.chooser.count())
                  if "Drift And Statistics" in window.chooser.itemText(i).title())
@@ -204,7 +213,7 @@ def make(d) -> None:
                        for f in figures) for _, label in STEPS), figures
     d.shot("Each file is loaded, run and saved in turn. The status says which "
            "are done; the log below says what each step did.",
-           spot=[window.table, window.log], zoom=None)
+           spot=[window.tree, window.log], zoom=None)
     d.card("What is written",
            "<p>A folder per file, with its processed table, its figures and "
            "every number each step gave; and one summary with a row per "
@@ -218,7 +227,7 @@ def make(d) -> None:
     assert all("skipped" in s for s in _statuses(window)), _statuses(window)
     d.shot("Run again, and the files already done with the same settings are "
            "skipped. Change a setting, and those files are redone.",
-           spot=[window.table, window.rerun], point=window.rerun, zoom=None)
+           spot=[window.tree], zoom=None)
     d.card("Without the window",
            "<p>The job is a small text file. <code>smappy-batch run</code> runs "
            "it on a server, with no window at all.</p>"

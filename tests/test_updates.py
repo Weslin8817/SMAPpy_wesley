@@ -1,6 +1,7 @@
 """Checking for a newer SMAPpy: the comparison, the command for each kind of
 installation, the once-a-day schedule, and the GUI's request and button."""
 import json
+import shlex
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -56,29 +57,137 @@ def test_how_it_was_installed_is_read_from_the_package_metadata(tmp_path):
     assert updates.how_installed(tmp_path / "venv", Dist(INSTALLER="uv")) == "uv"
     assert updates.how_installed(tmp_path / "venv", Dist(INSTALLER="pip")) == "pip"
     assert updates.how_installed(tmp_path / "venv", Dist()) == "pip"
+    pixi = _pixi_env(tmp_path / "ws" / ".pixi" / "envs" / "default", tmp_path / "ws" / "pixi.toml")
+    assert updates.how_installed(pixi, Dist(INSTALLER="uv-pixi")) == "pixi"
+    assert updates.how_installed(pixi, editable) == "checkout"      # pixi installs it again, below
 
 
-def test_the_command_runs_pip_through_this_python_in_each_shell():
-    posix = updates.update_command("pip", windows=False, python="/opt/my env/bin/python", dist=Dist())
+def _pixi_env(prefix, manifest, name="default"):
+    """An environment as pixi leaves it: its workspace and name in conda-meta/pixi."""
+    (prefix / "conda-meta").mkdir(parents=True)
+    (prefix / "conda-meta" / "pixi").write_text(json.dumps(
+        {"manifest_path": str(manifest), "environment_name": name, "pixi_version": "0.81.0"}))
+    return prefix
+
+
+def test_a_pixi_environment_names_its_workspace_wherever_it_is(tmp_path):
+    # detached: in pixi's cache, nowhere near the workspace it belongs to
+    detached = _pixi_env(tmp_path / "cache" / "analysis-1a2b" / "envs" / "smlm",
+                         tmp_path / "analysis" / "pixi.toml", "smlm")
+    assert updates.pixi_environment(detached) == (tmp_path / "analysis" / "pixi.toml", "smlm")
+    # an older pixi's, without the file: the environment's place says it
+    workspace = tmp_path / "project"
+    (workspace / ".pixi" / "envs" / "gpu").mkdir(parents=True)
+    (workspace / "pyproject.toml").write_text("[tool.pixi.workspace]\n")
+    assert updates.pixi_environment(workspace / ".pixi" / "envs" / "gpu") == (
+        workspace / "pyproject.toml", "gpu")
+    assert updates.pixi_environment(tmp_path / "venv") is None
+
+
+def test_the_command_runs_pip_through_this_python_in_each_shell(monkeypatch):
+    posix = updates.update_command("pip", windows=False, python="/opt/my env/bin/python",
+                                   dist=Dist(), pip=True)
     assert posix == "'/opt/my env/bin/python' -m pip install --upgrade smappy-smlm"
     # PowerShell runs a quoted program only after `&`
-    spaced = updates.update_command("pip", windows=True, python=r"C:\Users\J R\python.exe", dist=Dist())
+    spaced = updates.update_command("pip", windows=True, python=r"C:\Users\J R\python.exe",
+                                    dist=Dist(), pip=True)
     assert spaced == r'& "C:\Users\J R\python.exe" -m pip install --upgrade smappy-smlm'
-    plain = updates.update_command("pip", windows=True, python=r"C:\py\python.exe", dist=Dist())
+    plain = updates.update_command("pip", windows=True, python=r"C:\py\python.exe",
+                                   dist=Dist(), pip=True)
     assert plain == r"C:\py\python.exe -m pip install --upgrade smappy-smlm"
-    assert updates.update_command("uv tool", dist=Dist()) == (
-        "uv tool upgrade --refresh-package smappy-smlm smappy-smlm")
+    # a uv tool without a receipt to read: the plain upgrade is all there is to say
+    assert updates.update_command("uv tool", dist=Dist(), prefix="/nowhere") == (
+        "uv tool upgrade smappy-smlm")
 
 
-def test_a_checkout_is_pulled_where_it_is_and_installed_again():
-    dist = Dist(**{"direct_url.json": json.dumps(
-        {"url": "file:///home/me/SMAPpy", "dir_info": {"editable": True}})})
-    command = updates.update_command(windows=False, python="/v/bin/python", dist=dist)
+def test_the_command_for_a_uv_tool_is_its_install_quoted_for_each_shell(tmp_path):
+    _receipt(tmp_path, '{ name = "smappy-smlm", extras = ["uipsf"], specifier = "==0.7.1" }')
+    posix = updates.update_command("uv tool", windows=False, dist=Dist(), prefix=str(tmp_path),
+                                   extras=[], torch="2.9.0+cu126", version="0.7.5")
+    assert posix == ("uv tool install --refresh-package smappy-smlm 'smappy-smlm[uipsf]>=0.7.5' "
+                     "--torch-backend cu126")
+    windows = updates.update_command("uv tool", windows=True, dist=Dist(), prefix=str(tmp_path),
+                                     extras=[], torch=None, version="0.7.5")
+    # PowerShell's > is a redirection: the requirement is quoted there too
+    assert windows == 'uv tool install --refresh-package smappy-smlm "smappy-smlm[uipsf]>=0.7.5"'
+
+
+def _editable(url="file:///home/me/SMAPpy", installer=None):
+    files = {"direct_url.json": json.dumps({"url": url, "dir_info": {"editable": True}})}
+    if installer:
+        files["INSTALLER"] = installer + "\n"
+    return Dist(**files)
+
+
+def test_a_checkout_is_pulled_where_it_is_and_installed_again(tmp_path):
+    dist = _editable()
+    command = updates.update_command(windows=False, python="/v/bin/python", dist=dist,
+                                     prefix=tmp_path, pip=True)
     if sys.platform != "win32":             # there the file URL is a Windows path, \home\me
-        assert command == "cd /home/me/SMAPpy && git pull && /v/bin/python -m pip install -e ."
-    assert command.endswith(" && git pull && /v/bin/python -m pip install -e .")
+        assert command == "cd /home/me/SMAPpy && git pull --ff-only && /v/bin/python -m pip install -e ."
+    assert command.endswith(" && git pull --ff-only && /v/bin/python -m pip install -e .")
     # Windows PowerShell 5.1 has no &&
-    assert "; git pull; " in updates.update_command(windows=True, python="py.exe", dist=dist)
+    assert "; git pull --ff-only; " in updates.update_command(windows=True, python="py.exe", dist=dist,
+                                                    prefix=tmp_path, pip=True)
+
+
+def test_a_checkout_is_installed_again_by_the_tool_that_installed_it(tmp_path):
+    # neither a pixi environment nor a uv one has pip, which the command named
+    # whatever had installed the checkout
+    manifest = tmp_path / "my analysis" / "pixi.toml"
+    pixi = _pixi_env(tmp_path / "env", manifest, "smlm")
+    command = updates.update_command(windows=False, python="/v/bin/python",
+                                     dist=_editable(installer="uv-pixi"), prefix=pixi, pip=False)
+    assert command.endswith(f" && git pull --ff-only && pixi reinstall --manifest-path "
+                            f"{shlex.quote(str(manifest))} -e smlm smappy-smlm")
+    command = updates.update_command(windows=False, python="/v/bin/python",
+                                     dist=_editable(installer="uv"), prefix=tmp_path, pip=False)
+    assert command.endswith(" && git pull --ff-only && uv pip install --python /v/bin/python -e .")
+    # installed by something else, and no pip to fall back on: no command at all
+    assert updates.update_command(windows=False, dist=_editable(installer="hatch"),
+                                  prefix=tmp_path, pip=False) == ""
+
+
+def test_a_pixi_environment_upgrades_in_its_workspace_and_installs_the_environment(tmp_path):
+    from smappy import updater
+    manifest = tmp_path / "analysis" / "pixi.toml"
+    pixi = _pixi_env(tmp_path / "env", manifest, "smlm")
+    # upgrade, not update: it moves the manifest's range (">=0.6.2, <0.7" as
+    # `pixi add` writes it) past a new minor version; and it installs only the
+    # default environment
+    assert updates.update_command(windows=False, dist=Dist(INSTALLER="uv-pixi"), prefix=pixi,
+                                  pip=False) == (
+        f"pixi upgrade --manifest-path {shlex.quote(str(manifest))} smappy-smlm"
+        f" && pixi install --manifest-path {shlex.quote(str(manifest))} -e smlm")
+    workspace = updates.pixi_environment(pixi)
+    assert updater.commands("pixi", "/env/bin/python", pixi="/bin/pixi", workspace=workspace) == [
+        ["/bin/pixi", "upgrade", "--manifest-path", str(manifest), "smappy-smlm"],
+        ["/bin/pixi", "install", "--manifest-path", str(manifest), "-e", "smlm"]]
+    assert updater.commands("pixi", "/env/bin/python", pixi="", workspace=workspace) is None
+
+
+def test_pixi_is_found_where_smappy_was_started_from_or_where_its_installer_put_it(
+        tmp_path, monkeypatch):
+    from smappy import updater
+    monkeypatch.setenv("PATH", "")                  # a launcher's: no ~/.pixi/bin
+    monkeypatch.delenv("PIXI_EXE", raising=False)
+    monkeypatch.setenv("PIXI_HOME", str(tmp_path / "nowhere"))
+    assert updater.find_pixi() is None
+    installed = tmp_path / "home" / "bin" / ("pixi.exe" if sys.platform == "win32" else "pixi")
+    installed.parent.mkdir(parents=True)
+    installed.write_text("")
+    monkeypatch.setenv("PIXI_HOME", str(tmp_path / "home"))
+    assert updater.find_pixi() == str(installed)
+    started = tmp_path / "pixi-that-ran-us"
+    started.write_text("")
+    monkeypatch.setenv("PIXI_EXE", str(started))
+    assert updater.find_pixi() == str(started)
+
+
+def test_without_pip_or_a_known_installer_there_is_no_command_to_give(tmp_path):
+    from smappy import updater
+    assert updates.update_command(dist=Dist(), prefix=tmp_path, pip=False) == ""
+    assert updater.commands("pip", "/env/bin/python", pip=False) is None
 
 
 def test_a_check_is_due_once_a_day_and_not_at_all_when_switched_off(own_config):
@@ -173,23 +282,30 @@ def test_a_failed_check_answers_none_and_why(own_config):
     assert "Could not ask PyPI" in message(None, got[0][1])
 
 
-def test_a_newer_release_puts_a_button_in_the_status_bar(own_config):
+def test_a_newer_release_puts_a_button_in_the_status_bar(own_config, monkeypatch):
     _app()
     from PySide6.QtWidgets import QMainWindow
-    from smappy.gui.updates import Updates, message
+    from smappy.gui.updates import NO_COMMAND, Updates, message
     window = QMainWindow()
     found = Updates(window)
     found._answered("0.0.1", "")
     assert found.button is None                  # older: nothing to say
     found._answered("99.2", "")
     assert found.button.text() == "SMAPpy 99.2 is available"
+    # the command is this installation's: pin one
+    monkeypatch.setattr(updates, "update_command", lambda: "pip install --upgrade smappy-smlm")
     assert "99.2 is available" in message("99.2") and "pip install" in message("99.2")
     assert "is the newest version" in message("0.0.1")
+    monkeypatch.setattr(updates, "update_command", lambda: "")
+    assert NO_COMMAND in message("99.2") and "<pre>" not in message("99.2")
     window.deleteLater()
 
 
-def test_startup_offers_what_an_earlier_check_found_without_asking_again(own_config):
+def test_startup_offers_what_an_earlier_check_found_without_asking_again(own_config, monkeypatch):
     _app()
+    # a release install: a checkout is asked of git, not PyPI (and the tests
+    # often run from one)
+    monkeypatch.setattr(updates, "how_installed", lambda *a, **k: "pip")
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QMainWindow
     from smappy.gui.updates import Updates
@@ -205,32 +321,97 @@ def test_startup_offers_what_an_earlier_check_found_without_asking_again(own_con
 
 # ------------------------------------------------------- update and restart
 
-def test_update_and_restart_is_offered_where_pip_or_uv_can_do_it():
+def test_update_and_restart_is_offered_where_pip_or_uv_can_do_it(tmp_path):
     from smappy import updater
     py = "/env/bin/python"
     assert updater.commands("pip", py) == [[py, "-m", "pip", "install", "--upgrade", "smappy-smlm"]]
-    assert updater.commands("uv tool", py, uv="/bin/uv")[0][:3] == ["/bin/uv", "tool", "upgrade"]
+    assert updater.commands("uv tool", py, uv="/bin/uv", prefix=_receipt(
+        tmp_path, '{ name = "smappy-smlm" }'))[0][:3] == ["/bin/uv", "tool", "install"]
+    assert updater.commands("uv tool", py, uv="/bin/uv", prefix=tmp_path / "none") is None
     assert updater.commands("uv", py, uv="/bin/uv")[0][:3] == ["/bin/uv", "pip", "install"]
     assert updater.commands("uv tool", py, uv="") is None          # no uv on the PATH
-    assert updater.commands("checkout", py) is None                # git pull is the user's
+    assert updater.commands("checkout", py, git="/bin/git") is None   # no folder to pull
     assert updater.commands("uvx", py) is None
 
 
-@pytest.mark.skipif(sys.platform.startswith("win"), reason="the stand-in uv is a shell script")
-def test_a_uv_whose_tool_upgrade_has_no_refresh_package_gets_no_cache_instead(tmp_path):
+def _receipt(folder, *requirements, extra=""):
+    """A uv tool's environment as uv 0.12.4 writes its receipt."""
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "uv-receipt.toml").write_text(
+        "[tool]\nrequirements = [\n" + "".join(f"    {r},\n" for r in requirements) + "]\n"
+        'entrypoints = [\n    { name = "smappy-gui", install-path = "/bin/smappy-gui", '
+        'from = "smappy-smlm" },\n]\n' + extra)
+    return folder
+
+
+def test_a_uv_tool_is_updated_by_one_install_that_keeps_everything_it_has(tmp_path):
+    """Issue 189: `uv tool upgrade` kept the pin of `smappy-smlm[uipsf]==0.7.1`
+    and fetched PyPI's torch over the CUDA build uv had not recorded.  The
+    install names the new version, repeats the receipt -- which it replaces --
+    and adds what the receipt cannot hold."""
     from smappy import updater
-    new, old = tmp_path / "new" / "uv", tmp_path / "old" / "uv"
-    for uv, help in ((new, "--refresh-package <PKG>  Refresh cached data"),
-                     (old, "--prerelease-package <PKG>")):
-        uv.parent.mkdir()
-        uv.write_text(f"#!/bin/sh\necho '{help}'\n")
-        uv.chmod(0o755)
-    assert updater.commands("uv tool", "py", uv=str(new)) == [
-        [str(new), "tool", "upgrade", "--refresh-package", "smappy-smlm", "smappy-smlm"]]
-    # an older uv refused --refresh-package and the update failed before it began
-    assert updater.commands("uv tool", "py", uv=str(old)) == [
-        [str(old), "tool", "upgrade", "--no-cache", "smappy-smlm"]]
-    assert updater.refresh_args(str(tmp_path / "missing")) == ["--no-cache"]
+    prefix = _receipt(
+        tmp_path, '{ name = "smappy-smlm", extras = ["uipsf"], specifier = "==0.7.1" }',
+        '{ name = "rich", specifier = ">=13" }',
+        extra='python = "3.13"\n\n[tool.options]\nprerelease = "allow"\n'
+              'index = [{ name = "lab", url = "https://pypi.lab.org/simple", explicit = false, '
+              'default = false }]\nextra-index-url = ["https://more.org/simple"]\n')
+    assert updater.tool_install(prefix, "0.7.5", extras=["decode"], torch="2.9.0+cu126") == [
+        "tool", "install", "--refresh-package", "smappy-smlm", "smappy-smlm[decode,uipsf]>=0.7.5",
+        "--with", "rich>=13", "--python", "3.13", "--prerelease", "allow",
+        "--index", "lab=https://pypi.lab.org/simple", "--extra-index-url", "https://more.org/simple",
+        "--torch-backend", "cu126"]
+    # torch added afterwards by Install PyTorch, which the receipt never heard of
+    plain = _receipt(tmp_path / "plain", '{ name = "smappy-smlm" }')
+    assert updater.tool_install(plain, None, extras=["uipsf"], torch="2.9.0") == [
+        "tool", "install", "--refresh-package", "smappy-smlm", "smappy-smlm[uipsf]@latest"]
+    # SMAPpy from a folder or git: nothing an index could update
+    local = _receipt(tmp_path / "local", '{ name = "smappy-smlm", directory = "/src/SMAPpy" }')
+    assert updater.tool_install(local, "0.7.5", extras=[], torch=None) is None
+    assert updater.tool_install(tmp_path / "no receipt", "0.7.5", extras=[], torch=None) is None
+
+
+def test_the_torch_backend_is_read_from_the_installed_build():
+    from smappy import updater
+    assert updater.torch_backend("2.9.0+cu126") == "cu126"
+    assert updater.torch_backend("2.9.0+cpu") == "cpu"
+    assert updater.torch_backend("2.9.0+rocm6.3") == "rocm6.3"
+    assert updater.torch_backend("2.9.0") is None              # PyPI's own
+    assert updater.torch_backend("2.9.0+g1234") is None        # a local build of anything else
+    assert updater.torch_backend(None) is None
+
+
+def test_the_extras_kept_are_those_whose_packages_are_all_here():
+    from smappy import updater
+    requires = ["numpy>=1.24", "matplotlib>=3.7", 'matplotlib>=3.7.3; extra == "drift"',
+                'torch>=2.4; extra == "uipsf"', 'torch>=2.4; extra == "decode"',
+                'tqdm>=4.60; extra == "decode"', "pillow>=10.0 ; extra == 'image'"]
+    here = {"numpy", "torch", "pillow"}.__contains__
+    assert updater.extras_present(requires, here) == ["image", "uipsf"]
+    assert updater.extras_present(requires, lambda name: True) == ["decode", "image", "uipsf"]
+
+
+def test_a_uv_older_than_the_command_needs_is_said_before_the_update():
+    from smappy import updater
+    assert "0.9.19" in updater.uv_too_old("uv", (0, 8, 4))
+    assert updater.uv_too_old("uv", (0, 9, 19)) is None
+    assert updater.uv_too_old("uv", (0, 12, 4)) is None
+    assert updater.uv_too_old(None) is None                   # cannot tell: the install says
+
+
+def test_an_update_that_loses_torch_says_so_at_the_next_start(tmp_path):
+    from smappy import updater
+    plan = {"wait_for": [], "commands": [_python("pass")], "relaunch": [],
+            "checks": [_python("import torch_that_is_gone")],
+            "result": str(tmp_path / "r.json"), "log": str(tmp_path / "u.log"), "from_version": "0.7.1"}
+    result = updater.run_plan(plan, retry_pause_s=0)
+    assert result["ok"] and result["lost"] == ["import torch_that_is_gone"]
+    assert "after the update this fails" in (tmp_path / "u.log").read_text()
+    said = updates.lost_message(result["lost"], "0.7.1", "0.7.5")
+    assert said.startswith("SMAPpy was updated from 0.7.1 to 0.7.5, but torch_that_is_gone")
+    assert "Install PyTorch" in said
+    assert updater.torch_check("py", torch="2.9.0") == [["py", "-I", "-c", "import torch"]]
+    assert updater.torch_check("py", torch=None) == []
 
 
 def _python(code):
@@ -369,6 +550,42 @@ def test_a_failed_update_is_shown_with_pips_output(own_config, monkeypatch):
     window.deleteLater()
 
 
+def test_an_update_that_lost_torch_says_so_and_how_to_put_it_back(own_config, monkeypatch):
+    _app()
+    from PySide6.QtWidgets import QMainWindow, QMessageBox
+    from smappy.gui.updates import Updates
+    updates.log_file().write_text("after the update this fails: -I -c import torch\n")
+    updates.result_file().write_text(json.dumps({"ok": True, "from_version": "0.0.1",
+                                                 "lost": ["import torch"],
+                                                 "log": str(updates.log_file())}))
+    shown = []
+    monkeypatch.setattr(QMessageBox, "exec", lambda box: shown.append(box.text()))
+    window = QMainWindow()
+    Updates(window).report_last_update()
+    assert shown and "torch no longer imports" in shown[0] and "Install PyTorch" in shown[0]
+    window.deleteLater()
+
+
+def test_a_uv_too_old_is_said_before_smappy_closes(own_config, monkeypatch):
+    _app()
+    from PySide6.QtWidgets import QApplication, QMainWindow, QMessageBox
+    from smappy import updater
+    from smappy.gui import updates as gui_updates
+    monkeypatch.setattr(gui_updates, "install_commands", lambda: [["/old/uv", "tool", "install"]])
+    monkeypatch.setattr(updates, "how_installed", lambda *a, **k: "uv tool")
+    monkeypatch.setattr(updater, "uv_version", lambda uv: (0, 8, 0))
+    started, quits, shown = [], [], []
+    monkeypatch.setattr(updater, "start_helper", started.append)
+    monkeypatch.setattr(QApplication, "quit", lambda: quits.append(1))
+    monkeypatch.setattr(QMessageBox, "exec", lambda box: shown.append(box.text()))
+    window = QMainWindow()
+    window.may_close = lambda: True
+    gui_updates.Updates(window).update_and_restart()
+    assert not started and not quits
+    assert "0.9.19" in shown[0] and "uv self update" in shown[0]
+    window.deleteLater()
+
+
 def test_update_and_restart_starts_the_helper_and_quits_only_if_the_window_agrees(
         own_config, monkeypatch):
     _app()
@@ -390,4 +607,96 @@ def test_update_and_restart_starts_the_helper_and_quits_only_if_the_window_agree
     plan = started[0]
     assert plan["commands"] == [["pip", "install"]] and plan["relaunch"][-2:] == ["-m", "smappy.cli.gui"]
     assert plan["result"] == str(updates.result_file())
+    assert plan["checks"] == updater.torch_check(sys.executable)
+    window.deleteLater()
+
+
+# ---------------------------------------------------------------- a checkout
+
+def test_a_checkout_is_pulled_fast_forward_only_and_installed_by_its_own_tool(tmp_path):
+    from smappy import updater
+    py, src = "/v/bin/python", tmp_path / "SMAPpy"
+    pull = ["/bin/git", "-C", str(src), "pull", "--ff-only"]
+    assert updater.commands("checkout", py, git="/bin/git", source=src) == [
+        pull, [py, "-m", "pip", "install", "-e", str(src)]]
+    assert updater.commands("checkout", py, git="/bin/git", source=src, installer="uv",
+                            uv="/bin/uv") == [pull, ["/bin/uv", "pip", "install", "--python", py,
+                                                     "-e", str(src)]]
+    assert updater.commands("checkout", py, git="/bin/git", source=src,
+                            workspace=(tmp_path / "pixi.toml", "smlm"), pixi="/bin/pixi")[1][:2] \
+        == ["/bin/pixi", "reinstall"]
+    assert updater.commands("checkout", py, git="", source=src) is None      # no git
+    assert updater.commands("checkout", py, git="/bin/git", source=src, pip=False) is None
+
+
+def test_the_commit_a_checkout_started_from_reaches_the_result(tmp_path):
+    from smappy import updater
+    plan = updater.write_plan(tmp_path, [], [], tmp_path / "r.json", tmp_path / "u.log",
+                              "0.7.11", from_commit="abc123")
+    written = json.loads(plan.read_text())
+    assert written["from_commit"] == "abc123"
+    written["wait_for"] = []                     # it would wait for this very process
+    result = updater.run_plan(written, retry_pause_s=0)
+    assert result["ok"] and result["from_commit"] == "abc123"
+
+
+def test_a_refused_fast_forward_is_explained_and_its_fatal_line_quoted(own_config):
+    updates.log_file().write_text(
+        "SMAPpy update\n\n$ git -C /me/SMAPpy pull --ff-only\n"
+        "hint: Diverging branches can't be fast-forwarded\n"
+        "fatal: Not possible to fast-forward, aborting.\n\nthe update failed\n")
+    assert updates.log_error() == "fatal: Not possible to fast-forward, aborting."
+    assert "Nothing was touched" in updates.failure_advice()
+
+
+def test_the_checkout_message_says_new_commits_a_moved_checkout_or_up_to_date():
+    assert "3 new commits" in updates.checkout_message(3, False, command="git pull --ff-only")
+    assert "1 new commit</b>" in updates.checkout_message(1, False, command="x")
+    assert "restart to use it" in updates.checkout_message(0, True, command="x")
+    assert updates.checkout_message(0, False) == "This checkout is up to date with its branch."
+    assert "Could not ask git" in updates.checkout_message(None, False, "offline")
+    assert "Update and restart" in updates.checkout_message(2, False, command="x", restart=True)
+
+
+def _git(*args, cwd):
+    import subprocess
+    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True,
+                   env=updates.git_env({**__import__("os").environ,
+                                        "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                                        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}))
+
+
+@pytest.mark.skipif(__import__("shutil").which("git") is None, reason="needs git")
+def test_a_checkout_behind_its_branch_is_counted_and_offered(own_config, monkeypatch, tmp_path):
+    _app()
+    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtWidgets import QMainWindow
+    from smappy.gui import updates as gui_updates
+    upstream, clone = tmp_path / "upstream", tmp_path / "clone"
+    upstream.mkdir()
+    _git("init", "-q", "-b", "main", cwd=upstream)
+    (upstream / "a").write_text("1")
+    _git("add", "a", cwd=upstream)
+    _git("commit", "-qm", "one", cwd=upstream)
+    _git("clone", "-q", str(upstream), str(clone), cwd=tmp_path)
+    for n in (2, 3):
+        (upstream / "a").write_text(str(n))
+        _git("commit", "-qam", str(n), cwd=upstream)
+    monkeypatch.setattr(updates, "checkout_source", lambda: clone)
+    monkeypatch.setattr(updates, "how_installed", lambda *a, **k: "checkout")
+    window = QMainWindow()
+    found = gui_updates.Updates(window)
+    assert isinstance(found.checker, gui_updates.CheckoutChecker)
+    got = []
+    loop = QEventLoop()
+    found.checker.answered.connect(lambda n, e: (got.append((n, e)), loop.quit()))
+    QTimer.singleShot(20000, loop.quit)
+    found.checker.check()
+    loop.exec()
+    assert got and got[0] == (2, ""), got
+    assert found.button.text() == "2 new commits"
+    # a landing fast-forwards the checkout under the running SMAPpy: restart
+    monkeypatch.setattr(updates, "_STARTED_AT", updates.head(clone))
+    _git("pull", "-q", "--ff-only", cwd=clone)
+    assert gui_updates.checkout_moved()
     window.deleteLater()

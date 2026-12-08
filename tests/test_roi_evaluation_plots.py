@@ -63,6 +63,19 @@ class Failing(Plugin):
         raise ValueError("not this site")
 
 
+class Proposing(Plugin):
+    """An evaluator that proposes an angle for its ROI, as Find steps does."""
+    changes_locs = False
+    name = "Proposing"
+    path = "ROIManager/Evaluate/Proposing"
+    per_region = True
+    Settings = DrawingSettings
+
+    def run(self, ctx, settings):
+        return Result(text="", values={"n": len(ctx.selection)},
+                      proposals={"angle": 30})
+
+
 def table(centers, per=10, seed=0):
     rng = np.random.default_rng(seed)
     x = np.concatenate([rng.normal(cx, 20, per) for cx, _ in centers])
@@ -133,7 +146,7 @@ def test_the_pipeline_on_the_project_is_what_runs_by_default():
     project.block = pipeline_module.default_block()
     record, results, _ = project.evaluate_one(rois[0].id)
     assert "Localization Statistics" in results
-    assert record["steps"]["Localization Statistics"]["values"]["n_localizations"] == 10
+    assert record["steps"]["Localization Statistics"]["values"]["n_locs"] == 10
 
 
 # ------------------------------------------------------------------ the window
@@ -407,3 +420,159 @@ def test_an_roi_shown_in_the_2d_view_becomes_its_roi_along_its_line_on_its_own_f
     assert session.slab.angle == pytest.approx(0.0)
     assert all(layer.files == [1] for layer in session.layers if not layer.is_image)
     header.manager.close()
+
+
+def test_the_figures_show_without_taking_the_keyboard_and_step_with_every_arrow(app, monkeypatch):
+    """Stepping the ROIs from the figures, or from the manager, redraws them
+    in place: their window shows without activating, so the arrows stay with
+    the window they are pressed in; and all four arrows work from it."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QShortcut
+    monkeypatch.setattr(pipeline_module, "block_steps", lambda block: steps(Drawing))
+    window, project = a_window(app)
+    window.set_plotting(True)
+    site = window._site
+    assert site.testAttribute(Qt.WA_ShowWithoutActivating)
+    keys = {s.key().toString() for s in site.findChildren(QShortcut)}
+    assert {"Up", "Down", "Left", "Right"} <= keys
+    ids = list(project.rois)
+    window.select(ids[0])
+    for shortcut in site.findChildren(QShortcut):
+        if shortcut.key().toString() == "Down":
+            shortcut.activated.emit()
+    assert project.navigation.get("roi") == ids[1]
+
+
+def test_stepping_the_rois_makes_no_widget_a_window_of_its_own(app, monkeypatch):
+    """A widget taken out with `setParent(None)` is a window for a moment; on
+    macOS each one deleted handed the keyboard to the main window, so the
+    arrows pressed in the ROI manager went there after one step (2026-11: the
+    Regions tab's proposal lines, rebuilt for every ROI).  The offscreen
+    platform moves no focus, so what is checked is that no widget becomes a
+    window while the ROIs are stepped through."""
+    from PySide6.QtCore import QEvent, QObject
+
+    from smappy.gui.roi_tab import ROIHeader
+    monkeypatch.setattr(pipeline_module, "block_steps",
+                        lambda block: steps(Drawing, Proposing))
+    session = Session(table([(0, 0), (1000, 1000)]))
+    session.show_grouped(0, False)
+    project = session.rois
+    project.set_geometry(200)
+    file_id = next(iter(project.sources))
+    for center in ([0, 0], [1000, 1000]):
+        project.add_roi(file_id, center)
+    header = ROIHeader(session)
+    header.plot.setChecked(True)
+    manager = header.manager
+    ids = list(project.rois)
+    manager.select(ids[0])             # the figures made: their toolbars reparent
+    app.processEvents()
+    assert header.proposals_layout.count() == 1
+
+    windows = []
+
+    class Watch(QObject):
+        def eventFilter(self, obj, event):          # noqa: N802 (Qt's name)
+            if (event.type() == QEvent.ParentChange and obj.isWidgetType()
+                    and obj.isWindow()):
+                windows.append(type(obj).__name__)
+            return False
+
+    watch = Watch()
+    app.installEventFilter(watch)
+    try:
+        for roi_id in ids[1:] + ids[:1] + ids[1:]:
+            manager.select(roi_id)
+            app.processEvents()
+    finally:
+        app.removeEventFilter(watch)
+    assert header.proposals_layout.count() == 1      # rebuilt, and still there
+    assert not windows
+    manager._site.close()
+    manager.close()
+
+
+def test_a_step_added_with_the_figures_open_draws_without_recursing(app, monkeypatch):
+    # the tabs rebuilt for the new step each said "shown", and the manager,
+    # measuring for it, rebuilt them again before they were stored: a
+    # RecursionError and a frozen window when Find steps was added (2026-11)
+    import sys
+    pipeline = [steps(Drawing)]
+    monkeypatch.setattr(pipeline_module, "block_steps", lambda block: pipeline[0])
+    window, project = a_window(app)
+    window.set_plotting(True)
+    ids = list(project.rois)
+    window.select(ids[0])
+    site = window._site
+    shown = []
+    site.shown.connect(shown.append)
+    pipeline[0] = two_steps()
+    limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(400)              # a loop fails at once, not after 1000 levels
+    try:
+        window.select(ids[1])
+    finally:
+        sys.setrecursionlimit(limit)
+    assert [site.tabs.tabText(i) for i in range(site.tabs.count())] == ["Drawing", "Failing"]
+    assert not shown                        # the rebuild said nothing
+    assert "ROI 2" in site.windowTitle()
+
+
+def test_a_draft_is_measured_before_add_and_add_does_not_measure_it_again(app, monkeypatch):
+    """With *measure the selected ROI* on a draft's numbers come before *Add*,
+    in the Regions tab, so they decide whether it is added; *Add* keeps them
+    and runs nothing (Jonas, 2026-11-30)."""
+    from smappy.gui.render_view import RenderView
+    from smappy.gui.roi_tab import ROIHeader
+    monkeypatch.setattr(pipeline_module, "block_steps", lambda block: steps(Drawing))
+    session = Session(table([(0, 0), (1000, 1000)]))
+    session.show_grouped(0, False)
+    project = session.rois
+    project.set_geometry(200)
+    file_id = next(iter(project.sources))
+    project.add_roi(file_id, [0, 0])
+    header = ROIHeader(session, RenderView(session))
+    header.open_manager()
+    window = header.manager
+    window.refresh(files=True)
+    tables = {label: dict(t.rows) if hasattr(t, "rows") else None
+              for label, t in project.tables.items()}
+    window._zoom_clicked(1000.0, 1000.0)
+    assert window._draft_timer.isActive()               # measured a moment later
+    window._measure_draft()                             # what the timer calls
+    assert window.draft_result() is not None
+    assert header.results.horizontalHeaderItem(0).text() == "draft, not added"
+    shown = {header.results.item(r, 0).text(): header.results.item(r, 1).text()
+             for r in range(header.results.rowCount())}
+    assert shown == {"n": "10"}
+    assert len(project.rois) == 1 and not project.runs    # nothing kept yet
+    assert {label: dict(t.rows) if hasattr(t, "rows") else None
+            for label, t in project.tables.items()} == tables
+    ran = []
+    original = project._one_step
+    monkeypatch.setattr(project, "_one_step",
+                        lambda *a, **k: ran.append(a) or original(*a, **k))
+    window._add()
+    assert ran == []                                     # the draft's record kept
+    assert len(project.rois) == 2
+    added = window.active
+    assert not project.stale_steps(added, steps(Drawing))
+    assert project.entries(added)["Drawing"][0]["values"] == {"n": 10}
+    assert header.results.horizontalHeaderItem(0).text() == "ROI 2"
+    # moving the draft drops its numbers
+    window._zoom_clicked(3000.0, 3000.0)
+    assert window.draft_result() is None
+    window.close()
+
+
+def test_with_measuring_off_a_draft_is_not_measured(app, monkeypatch):
+    monkeypatch.setattr(pipeline_module, "block_steps", lambda block: steps(Drawing))
+    window, _project = a_window(app)
+    window.refresh(files=True)
+    window.set_measuring(False)
+    window._zoom_clicked(500.0, 0.0)
+    assert not window._draft_timer.isActive()
+    window._measure_draft()
+    assert window.draft_result() is None
+    window.close()

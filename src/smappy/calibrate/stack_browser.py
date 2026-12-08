@@ -23,10 +23,32 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QCheckBox, QHBoxLayout, QLabel, QSizePolicy, QSlider, QSpinBox, QVBoxLayout,
                                QWidget)
 
+from ..gui.layout_items import widget_at
+
 #: a ring's colour by the bead's state; a bead not yet calibrated is "found"
 COLOURS = {"found": "#00e5ff", "used": "#1f77b4", "accepted": "#1f77b4", "held out": "#2ca02c",
            "excluded": "#7f7f7f", "manual exclusion": "#7f7f7f", "candidate": "#00e5ff", "not drawn": "#bbbbbb"}
 REJECTED = "#d62728"
+#: a state's suffix for a choice made in the table that the next Calibrate applies: its ring dashed
+MARKED = " (marked)"
+
+
+def _show_plane(ax, plane, log: bool) -> None:
+    """One plane on its own contrast: its 1st to 99.95th percentile, or the log above the 1st."""
+    low, high = np.percentile(plane, (1, 99.95))
+    if log:
+        shown = np.log1p(np.maximum(plane - low, 0))
+        ax.imshow(shown, cmap="gray", vmin=0, vmax=max(float(shown.max()), 1e-9))
+    else:
+        ax.imshow(plane, cmap="gray", vmin=low, vmax=max(high, low + 1))
+
+
+def ring_style(state: str) -> tuple:
+    """A ring's (colour, line style) for a bead's ``state``: `COLOURS`, red for any other (rejected, too
+    dim, a double); dashed for a choice not yet applied (`MARKED`)."""
+    marked = state.endswith(MARKED)
+    state = state[:-len(MARKED)] if marked else state
+    return COLOURS.get(state, REJECTED), "--" if marked else "-"
 #: files kept read
 CACHED = 2
 
@@ -46,9 +68,12 @@ class StackBrowser(QWidget):
         self.states: dict = {}
         self.selected: set = set()
         self.dz_nm = None                    # the detection's z step; None: the files' own
+        self._ranges: dict = {}              # (path, stack, dz) -> (low, high): *same contrast in every plane*
         self.box_px = 15                     # a ring's diameter: the bead box
         self.movie = False                   # movies (in situ): frames read one at a time, rings on their frame
         self._sources: dict = {}             # movie mode: the open acquisitions
+        self.sweeps = False                  # movie mode on z sweeps: each frame's stage z and sweep shown
+        self._z: dict = {}                   # z sweeps: path -> (stage z µm, sweep) per frame, or None
         self.on_pick = None                  # called with a bead when its ring is clicked
         self.figure = Figure(figsize=(8, 6), constrained_layout=True)
         self.canvas = canvas_class()(self.figure)
@@ -63,6 +88,13 @@ class StackBrowser(QWidget):
         self.title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.title.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(self.title)
+        # the region the beads are found in, drawn on the plane as the fitters' Preview takes its fit
+        # region (`gui.region_editor`): its two buttons above the plane, its shapes live on it
+        from ..gui.region_editor import RegionEditor
+        self.region_editor = RegionEditor(self.canvas, self.draw, self)
+        self.region = None                   # a `ShapeEdit` the window set (`set_region`), or None
+        self.region_layout = None            # a split chip's channels: the region's copies drawn too
+        layout.addWidget(self.region_editor)
         layout.addWidget(self.canvas, 1)
 
         def row(caption, tooltip):
@@ -85,11 +117,19 @@ class StackBrowser(QWidget):
         line.insertWidget(2, self.stack_box)
         line, self.plane_slider, self.plane_label = row("plane", "which plane of the stack, or frame of the movie; "
                                                                  "the mouse wheel too")
-        self.plane_caption = line.itemAt(0).widget()
+        self.plane_caption = widget_at(line, 0)
         self.log_box = QCheckBox("log contrast")
         self.log_box.setToolTip("a logarithmic scale, so that faint beads and the rings of bright ones show")
         self.log_box.toggled.connect(self.draw)
-        layout.addWidget(self.log_box)
+        self.global_box = QCheckBox("same contrast in every plane")
+        self.global_box.setToolTip("one contrast for the whole stack, from its brightest plane, so that the "
+                                   "intensity falling off away from focus shows as the planes are scrolled")
+        self.global_box.toggled.connect(self.draw)
+        boxes = QHBoxLayout()
+        boxes.addWidget(self.log_box)
+        boxes.addWidget(self.global_box)
+        boxes.addStretch(1)
+        layout.addLayout(boxes)
 
     # ----------------------------------------------------------------- data
     def set_paths(self, paths, dz_nm=None) -> None:
@@ -111,18 +151,29 @@ class StackBrowser(QWidget):
             self.file_slider.blockSignals(False)
         self.draw()
 
-    def set_movie(self, movie: bool) -> None:
+    def set_movie(self, movie: bool, sweeps: bool = False) -> None:
         """Movies rather than bead stacks: a frame is read when it is shown, never the whole file, and a
-        ring is drawn on its own frame, (stack, x, y, unit, frame) in `set_marks`."""
-        if movie != self.movie:
-            self.movie, self._cache, self._sources = movie, {}, {}
-            self.plane_caption.setText("frame" if movie else "plane")
+        ring is drawn on its own frame, (stack, x, y, unit, frame) in `set_marks`.  ``sweeps``: z sweeps of
+        molecules on the coverslip, each frame labelled with the stage's z and its sweep (`_frame_z`) --
+        read from the metadata only, and never for in situ's movies, whose hundreds of thousands of pages
+        would be walked for a z that does not change."""
+        sweeps = bool(movie and sweeps)
+        if movie != self.movie or sweeps != self.sweeps:
+            if movie != self.movie:
+                self.movie, self._cache, self._sources = movie, {}, {}
+                self.plane_caption.setText("frame" if movie else "plane")
+            self.sweeps = sweeps
             self.draw()
 
     def set_marks(self, positions, sources=(), states: Optional[dict] = None) -> None:
         """Ring the beads at ``positions`` ((stack, x, y, bead), the stack indexing ``sources``), coloured
         by ``states`` ({bead: state}); nothing to clear them."""
         self.positions, self.sources, self.states = list(positions or []), list(sources or []), dict(states or {})
+        self.draw()
+
+    def set_states(self, states: dict) -> None:
+        """Colour the rings anew (`ring_style`), the beads where they are."""
+        self.states = dict(states or {})
         self.draw()
 
     def select(self, beads) -> None:
@@ -168,8 +219,28 @@ class StackBrowser(QWidget):
         return None if self.sources else (acquisition if k == 0 else None)
 
     # ------------------------------------------------------------- drawing
+    def set_region(self, edit, layout=None) -> None:
+        """Take the region drawn on the planes: ``edit`` a `ShapeEdit` whose ``shapes`` the window keeps
+        and whose ``on_change`` it is told by; ``layout`` a split chip's channels, whose copies of the
+        region are drawn thin.  None: no region is drawn here."""
+        self.region, self.region_layout = edit, layout
+        self.draw()
+
+    def _draw_region(self) -> None:
+        """The region on the plane just drawn, and the editor on its axis."""
+        if self.region is None or not self.figure.axes:
+            self.region_editor.attach(None, None)
+            return
+        from ..drawn_region import draw
+        try:
+            draw(self.figure.axes[0], self.region.shapes, self.region_layout)
+        except Exception as error:                   # a layout that does not fit these planes
+            print(f"the region could not be drawn: {error}")
+        self.region_editor.attach(self.region, self.figure)
+
     def draw(self) -> None:
         self.figure.clear()
+        self.region_editor.attach(None, None)
         if not self.acquisitions:
             self.title.setText("add bead stacks: they are shown here")
             self.canvas.draw_idle()
@@ -200,20 +271,23 @@ class StackBrowser(QWidget):
         z = int(np.clip(self.plane_slider.value(), 0, len(images) - 1))
         plane = images[z].astype(float)
         ax = self.figure.subplots()
-        low, high = np.percentile(plane, (1, 99.95))
-        if self.log_box.isChecked():
-            shown = np.log1p(np.maximum(plane - low, 0))
-            ax.imshow(shown, cmap="gray", vmin=0, vmax=max(float(shown.max()), 1e-9))
+        self.global_box.setVisible(True)
+        if self.global_box.isChecked():
+            low, high = self._stack_range(self.acquisitions[a], k, images)
+            if self.log_box.isChecked():
+                ax.imshow(np.log1p(np.maximum(plane - low, 0)), cmap="gray", vmin=0,
+                          vmax=max(float(np.log1p(high - low)), 1e-9))
+            else:
+                ax.imshow(plane, cmap="gray", vmin=low, vmax=max(high, low + 1))
         else:
-            ax.imshow(plane, cmap="gray", vmin=low, vmax=max(high, low + 1))
+            _show_plane(ax, plane, self.log_box.isChecked())
         stack = self._stack_index(a, k)
         here = [p for p in self.positions if p[0] == stack]
         from matplotlib.patches import Circle
         radius = self.box_px / 2
         for s, x, y, bead in here:
-            state = self.states.get(bead, "found")
-            colour = COLOURS.get(state, REJECTED)
-            ring = Circle((x, y), radius, fill=False, edgecolor=colour, picker=True,
+            colour, style = ring_style(self.states.get(bead, "found"))
+            ring = Circle((x, y), radius, fill=False, edgecolor=colour, picker=True, linestyle=style,
                           linewidth=2.5 if bead in self.selected else 1.0)
             ring.pair_ids = np.array([bead])
             ax.add_patch(ring)
@@ -227,12 +301,40 @@ class StackBrowser(QWidget):
         found = len({p[3] for p in here})
         self.title.setText(f"{self.acquisitions[a]}" + (f" - stack {k + 1}/{len(stacks)}" if len(stacks) > 1 else "")
                            + (f" - {found} beads ringed" if self.positions else ""))
+        self._draw_region()
         self.canvas.draw_idle()
 
+    def _stack_range(self, path: str, k: int, images) -> tuple:
+        """(low, high) of the whole stack for *same contrast in every plane*: the darkest plane's 1st
+        percentile and the brightest plane's 99.95th, the per-plane contrast's own numbers, so the plane in
+        focus looks as it does alone and the others dimmer.  Every plane is read once, then kept."""
+        key = (path, k, self.dz_nm)
+        if key not in self._ranges:
+            per = np.array([np.percentile(np.asarray(images[i], float), (1, 99.95)) for i in range(len(images))])
+            self._ranges[key] = (float(per[:, 0].min()), float(per[:, 1].max()))
+        return self._ranges[key]
+
+    def _frame_z(self, path: str, frame: int, n_frames: int) -> str:
+        """", sweep 2, stage z 1.250 µm" for a frame of a z sweep (`molecule_stack.frame_z_um`, split as the
+        calibration splits it, `split_sweeps`); "" for a movie, or a file whose metadata records no z or not
+        one per frame (the z step typed under *more* is the calibration's, not shown here)."""
+        if not self.sweeps:
+            return ""
+        if path not in self._z:
+            from .molecule_stack import frame_z_um, split_sweeps
+            z = frame_z_um(path)
+            self._z[path] = (z, split_sweeps(z)) if z is not None and len(z) == n_frames else None
+        if self._z[path] is None:
+            return ""
+        z, sweep = self._z[path]
+        return f", sweep {int(sweep[frame]) + 1}, stage z {float(z[frame]):.3f} µm"
+
     def _draw_frame(self, a: int) -> None:
-        """Movie mode: only the frames molecules were found on, once they are, each read when shown; before
-        detection the first frame alone, to see that the movie is the right one.  A slider over every frame
-        of a movie of 300 000 was a slider nobody could aim, over frames mostly never read."""
+        """Movie mode: once molecules are found, only the frames they were found on, each read when shown --
+        a slider over every frame of a movie of 300 000 is one nobody can aim, over frames mostly never
+        read.  Before detection every frame, read as it is shown: the files are looked through before
+        anything is found in them, whichever sample was chosen (it once showed the first frame alone, so a
+        z sweep loaded and then called molecules could not be scrolled)."""
         from matplotlib.patches import Circle
 
         from ..io.tiff import open_stack
@@ -244,7 +346,7 @@ class StackBrowser(QWidget):
                     self._sources.pop(next(iter(self._sources)))
                 self._sources[path] = open_stack(path)
             src = self._sources[path]
-            shown = found or [0]
+            shown = found or range(int(src.n_frames))
             self.plane_slider.blockSignals(True)
             if self.plane_slider.maximum() != len(shown) - 1:
                 self.plane_slider.setRange(0, len(shown) - 1)
@@ -259,29 +361,26 @@ class StackBrowser(QWidget):
             self.canvas.draw_idle()
             return
         self.stack_box.setVisible(False)
+        self.global_box.setVisible(False)          # a movie is never read whole for its range
         ax = self.figure.subplots()
-        low, high = np.percentile(plane, (1, 99.95))
-        if self.log_box.isChecked():
-            shown = np.log1p(np.maximum(plane - low, 0))
-            ax.imshow(shown, cmap="gray", vmin=0, vmax=max(float(shown.max()), 1e-9))
-        else:
-            ax.imshow(plane, cmap="gray", vmin=low, vmax=max(high, low + 1))
+        _show_plane(ax, plane, self.log_box.isChecked())
         here = [p for p in self.positions if p[0] == a and len(p) > 4 and p[4] == f]
         radius = self.box_px / 2
         for _, x, y, unit, _ in here:
-            colour = COLOURS.get(self.states.get(unit, "found"), REJECTED)
-            ring = Circle((x, y), radius, fill=False, edgecolor=colour, picker=True,
+            colour, style = ring_style(self.states.get(unit, "found"))
+            ring = Circle((x, y), radius, fill=False, edgecolor=colour, picker=True, linestyle=style,
                           linewidth=2.5 if unit in self.selected else 1.0)
             ring.pair_ids = np.array([unit])
             ax.add_patch(ring)
         ax.set_xlabel("x (px)")
         ax.set_ylabel("y (px)")
-        self.plane_label.setText(f"{k + 1}/{len(found)}: frame {f + 1} of {src.n_frames}" if found
-                                 else f"frame 1 of {src.n_frames}")
+        self.plane_label.setText((f"{k + 1}/{len(found)}: frame {f + 1} of {src.n_frames}" if found
+                                  else f"frame {f + 1} of {src.n_frames}") + self._frame_z(path, f, src.n_frames))
         self.file_label.setText(f"file {a + 1}/{len(self.acquisitions)}")
         self.title.setText(f"{path} - {len(here)} molecules ringed on this frame; "
                            f"{len(found)} frames with molecules" if found
-                           else f"{path} - its first frame: Detect molecules shows the frames they are on")
+                           else f"{path} - every frame: Detect molecules shows the frames they are on")
+        self._draw_region()
         self.canvas.draw_idle()
 
     def _picked(self, event) -> None:

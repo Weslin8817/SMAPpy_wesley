@@ -72,14 +72,13 @@ speed one.  30 columns are read from that file and 13 are read by anything
 downstream; the four `bg*` ones are float64.  Opening it peaks at 20 GB, so it
 does not open at all on the 8-16 GB a microscope PC usually has.  Keeping only
 the columns that are used would take that to about 8 GB, the 31 s read to about
-13, and `combine` -- one pass per column -- with it.  See NOTES.md: which
+13, and `combine` -- one pass per column -- with it.  See docs/NOTES.md: which
 columns those are is per format and belongs in a setting, not in a constant.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-import os
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
@@ -127,6 +126,9 @@ COMBINE_MODES: Dict[str, str] = {
     "frame": "min",
     "iterations": "max",
     "tid": "min",           # one trace per group: its id, kept an integer
+    # a file's own numbers where its ids were moved beside another file's
+    # (`file_ids`): one per group too
+    "tid_file": "min", "track_id_file": "max",
     # a localization's number in its trace (`io.minflux.trace_index`): a
     # trace's row starts where it starts
     "trace_index": "min",
@@ -153,12 +155,18 @@ COMBINE_MODES: Dict[str, str] = {
 
 # Ids: integers after merging too, so they compare and draw as ids
 INTEGER_COLUMNS = ("tid", "trace_index", "track_id_true", "state_true", "track_id",
-                   "track_length")
+                   "track_length", "tid_file", "track_id_file")
 
 # Where Link tracks lists the id columns it wrote under another name than
 # `track_id` (its *output column*, `plugins/link_tracks.py`)
 TRACK_COLUMNS_KEY = "track_columns"
 
+
+
+def _allowed() -> int:
+    """The threads a step may start: every core, or the shared profile's (`resources`)."""
+    from .resources import threads
+    return threads()
 
 def length_column(column: str) -> str:
     """Where a track id column's lengths go: ``track_id`` -> ``track_length``,
@@ -185,18 +193,19 @@ DROP_ON_GROUPING = ("logl",)
 
 # Columns grouping itself writes, on both tables.  `n_in_group` is the on-time
 # in frames and `group_id` says which group a localization went into -- 1-based,
-# as `connect` numbers them, and on the grouped table simply its own row.
+# as `connect` numbers them, and on the grouped table simply its own row; -1
+# for a row in none (`ids.NONE`).
 # Keeping the id on the *ungrouped* table is what makes a column computed later
 # combinable without linking again: the expensive part of grouping is the walk,
 # and it has already been done.  It costs 4 bytes a localization.
 GROUP_COLUMNS = ("group_id", "n_in_group")
 
 # Which localizations take part in grouping: where the table has the column,
-# a row with 0 there is in no group -- `group_id` 0, in no row of the grouped
+# a row with 0 there is in no group -- `group_id` -1, in no row of the grouped
 # table -- and stays in the localizations, for every layer that shows them.
 # Usually absent, and then every row is grouped.  Made by the user, as a
 # recipe (`group_use = trace_index > 20`: a MINFLUX trace merged without its
-# creeping start, NOTES.md), so it follows the table; it means nothing on the
+# creeping start, docs/NOTES.md), so it follows the table; it means nothing on the
 # grouped table and is not kept there.
 USE = "group_use"
 
@@ -362,7 +371,9 @@ def _radix_order(x, frame, keys, workers) -> Optional[np.ndarray]:
 
     if len(edges) <= 2:
         return one(0)
-    with ThreadPoolExecutor(max_workers=workers or min(16, (os.cpu_count() or 4))) as pool:
+    from .resources import carry
+    with ThreadPoolExecutor(max_workers=workers or min(16, _allowed()),
+                            initializer=carry()) as pool:
         return np.concatenate(list(pool.map(one, range(len(edges) - 1))))
 
 
@@ -810,13 +821,88 @@ def attach(locs: Localizations, grouped: Localizations,
     would cost every layer its state.
     """
     gi = np.asarray(group_index, np.int64)
-    locs.columns["group_id"] = gi.astype(np.int32)
+    # the index is 1-based with 0 for "left out"; the column says -1 there
+    locs.columns["group_id"] = np.where(gi > 0, gi, -1).astype(np.int32)
     counts = np.asarray(grouped["n_in_group"])
     # a row left out of grouping (`USE`) is in no group, of no size
     locs.columns["n_in_group"] = np.where(gi > 0, counts[np.maximum(gi, 1) - 1]
                                           if len(counts) else 0, 0).astype(counts.dtype)
     # a recipe in `n_in_group` can only now be computed -- see `mathparse`
     apply_recipes(locs)
+
+
+def last_frames(locs: Localizations, ids) -> np.ndarray:
+    """The last frame of each merged blink ``ids`` names (`group_id`), read
+    from the localizations ``locs`` that `attach` numbered; -1 for an id none
+    of them has.
+
+    The grouped table keeps where a blink starts (``frame``, the min) and how
+    many localizations it has (`n_in_group`), not where it ends: with dark
+    frames allowed the two do not give it, and a column per blink that only
+    Picasso's ``len`` reads would cost every merge a pass.  So it is read
+    from the localizations when it is wanted.
+    """
+    ids = np.asarray(ids, np.int64)
+    if "group_id" not in locs or "frame" not in locs:
+        return np.full(len(ids), -1, np.int64)
+    gid = np.asarray(locs["group_id"], np.int64)
+    frame = np.asarray(locs["frame"], np.int64)
+    size = max(int(gid.max()) if gid.size else 0, int(ids.max()) if ids.size else 0) + 1
+    last = np.full(size, -1, np.int64)
+    used = gid > 0                          # -1: in no blink (`USE`, not linked yet)
+    np.maximum.at(last, gid[used], frame[used])
+    out = np.full(len(ids), -1, np.int64)
+    valid = ids > 0
+    out[valid] = last[ids[valid]]
+    return out
+
+
+#: Picasso's constants for binding-event cores
+#: (``postprocess.select_binding_event_cores``): the linking radius in camera
+#: pixels, the dark frames allowed and the localizations an event needs
+CORE_RADIUS_PIX, CORE_DARK_FRAMES, CORE_MIN_LOCS = 0.1, 0, 3
+
+
+def event_cores(x, y, frame, radius: float, dark_frames: int = CORE_DARK_FRAMES,
+                min_locs: int = CORE_MIN_LOCS, blocks: Optional[np.ndarray] = None
+                ) -> Tuple[np.ndarray, np.ndarray]:
+    """The localizations in the cores of binding events, and each one's
+    event: ``(core, event)``, a mask and a 1-based event id.
+
+    Steen et al. 2024 (Nat Methods, doi:10.1038/s41592-024-02374-8), as
+    Picasso writes it (jungmannlab/picasso, MIT;
+    ``postprocess.select_binding_event_cores``): localizations are linked
+    into binding events -- within ``radius`` from one frame to the next, at
+    most ``dark_frames`` frames apart -- and a localization is kept when its
+    event has at least ``min_locs`` localizations and it is in neither the
+    event's first nor its last frame.  In those two frames the imager bound
+    or left during the exposure, so the spot had only part of the photons
+    and a worse precision.  An event of fewer than three has nothing but
+    such frames.
+
+    The linking is `connect`'s, with its precision test given no precision:
+    a circle of ``radius`` about the running position (a two-point mean of
+    the last localizations), where Picasso's is a circle about the last
+    localization alone.  The running position wanders less, so an event
+    breaks slightly less often at the same radius; both join the first
+    localization in range, not the nearest.  ``blocks`` keeps files and
+    channels apart, as Picasso's ``group`` keeps picks apart.
+    """
+    frame = np.asarray(np.rint(np.asarray(frame, np.float64)), np.int64)
+    n = len(frame)
+    if n == 0:
+        return np.zeros(0, bool), np.zeros(0, np.int64)
+    event = connect(x, y, frame, radius, int(dark_frames), blocks,
+                    precision=np.zeros(n), k=1.0, dx_min=radius)
+    size = int(event.max()) + 1
+    count = np.bincount(event, minlength=size)
+    first = np.full(size, np.iinfo(np.int64).max, np.int64)
+    last = np.full(size, -1, np.int64)
+    np.minimum.at(first, event, frame)
+    np.maximum.at(last, event, frame)
+    core = ((count[event] >= int(min_locs)) & (frame != first[event])
+            & (frame != last[event]))
+    return core, event
 
 
 def _link_precision(locs: Localizations) -> np.ndarray:
@@ -831,7 +917,7 @@ def _link_precision(locs: Localizations) -> np.ndarray:
         return xy_err(locs[f"x_err_{unit}"], locs[f"y_err_{unit}"]).astype(np.float64)
     errs = sorted(n for n in locs.keys() if "_err" in n)
     raise KeyError(f"linking by precision needs '{name}' (positions are {x_name}); "
-                   f"the table has {', '.join(errs) or 'no precision column'}")
+                   f"the table has {', '.join(errs) or 'no precision attribute'}")
 
 
 def group(locs: Localizations, settings: Optional[GroupSettings] = None,
@@ -853,7 +939,7 @@ def group(locs: Localizations, settings: Optional[GroupSettings] = None,
     and its `frame` is only the rank in time, so linking by distance and
     consecutive frames would cut a trace wherever it wandered 50 nm.
 
-    Rows with 0 in `USE` are left out: group id 0, no row of the grouped
+    Rows with 0 in `USE` are left out: group id -1, no row of the grouped
     table (a trace or blink of none of them is not there at all).
     """
     settings = settings or GroupSettings()
@@ -880,7 +966,7 @@ def group(locs: Localizations, settings: Optional[GroupSettings] = None,
         return grouped, group_index
     x, y = positions(locs)
     if "frame" not in locs:
-        raise KeyError("grouping needs a 'frame' column")
+        raise KeyError("grouping needs a 'frame' attribute")
     dx, by_precision = settings.dx, {}
     if settings.link == "precision":
         try:

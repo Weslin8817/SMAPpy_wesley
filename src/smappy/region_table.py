@@ -38,6 +38,40 @@ KINDS = ("float", "int", "bool", "str")
 # the attribute prefix of a text column that is the same in every row
 _UNIFORM = "all_"
 
+#: values renamed since they were first written, old name -> new: in 2026-11
+#: every plugin's count of localizations became ``n_locs`` (half of them had
+#: written ``n_localizations``) and *Localization statistics*' statistics
+#: took *Region statistics*' form, ``<quantity>_<statistic>_<unit>``.  A
+#: saved table is read with the new names (`renamed_values`), and a
+#: condition, a sort key or an expression naming an old one reads the new
+#: (`current_name`), so a saved file, chain or filter keeps working.
+RENAMED = {"n_localizations": "n_locs",
+           "mean_photons": "photons_mean", "median_photons": "photons_median",
+           "mean_precision_nm": "precision_mean_nm",
+           "median_precision_nm": "precision_median_nm",
+           "mean_z_precision_nm": "z_precision_mean_nm",
+           "median_z_precision_nm": "z_precision_median_nm"}
+
+
+def current_name(name: str) -> str:
+    """``name`` as values are called now (`RENAMED`); a name qualified with
+    its evaluation, ``Blinking.n_localizations``, keeps its qualifier."""
+    head, dot, last = str(name).rpartition(".")
+    new = RENAMED.get(last)
+    return name if new is None else f"{head}{dot}{new}"
+
+
+def renamed_values(table: "RegionTable") -> "RegionTable":
+    """``table`` with its old value names (`RENAMED`) read as the new, where
+    it does not hold both; its groups follow."""
+    for old, new in RENAMED.items():
+        if old in table.values and new not in table.values:
+            table.values[new] = table.values.pop(old)
+    for members in table.groups.values():
+        for k, name in list(members.items()):
+            members[k] = current_name(name)
+    return table
+
 
 def _kind(values: Iterable[Any]) -> str:
     seen = [v for v in values if v is not None]
@@ -67,6 +101,11 @@ class RegionTable:
         # per row: what the step kept to draw its figure again (plain data),
         # or None (`Plugin.keep`)
         self.kept: List[Optional[Dict[str, Any]]] = []
+        # per row: the shapes the step drew over the region (`Result.overlays`),
+        # or None -- shown in the ROI manager, never measured
+        self.overlays: List[Optional[List[Dict[str, Any]]]] = []
+        # per row: what the step proposed the ROI be (`Result.proposals`)
+        self.proposals: List[Optional[Dict[str, Any]]] = []
         # values that are statistics of one quantity, ``{group: {member:
         # value name}}`` -- ``{"cfr": {"mean": "cfr_mean", "max": "cfr_max"}}``
         # -- so a reader can offer them as a level of their own; the values
@@ -100,6 +139,8 @@ class RegionTable:
         table.data = [str(data or "")] * n
         table.errors = [""] * n
         table.kept = [None] * n
+        table.overlays = [None] * n
+        table.proposals = [None] * n
         for name, column in values.items():
             column = np.asarray(column)
             if column.shape != (n,):
@@ -128,6 +169,8 @@ class RegionTable:
         self.data.append("")
         self.errors.append("")
         self.kept.append(None)
+        self.overlays.append(None)
+        self.proposals.append(None)
         for column in self.values.values():
             column.append(None)
         for column in self.arrays.values():
@@ -154,6 +197,8 @@ class RegionTable:
         self.data[i] = str(data or "")
         self.errors[i] = str(entry.get("error") or "")
         self.kept[i] = entry.get("kept") or None
+        self.overlays[i] = entry.get("overlays") or None
+        self.proposals[i] = entry.get("proposals") or None
         values = entry.get("values") or {}
         for name in values:
             if name not in self.values:
@@ -185,6 +230,10 @@ class RegionTable:
                 out["arrays"] = arrays
             if self.kept[i] is not None:
                 out["kept"] = self.kept[i]
+            if self.overlays[i] is not None:
+                out["overlays"] = self.overlays[i]
+            if self.proposals[i] is not None:
+                out["proposals"] = self.proposals[i]
         if self.signatures[i]:
             out["signature"] = self.signatures[i]
         return out
@@ -209,7 +258,8 @@ class RegionTable:
             return
         self.ids = [self.ids[i] for i in keep]
         self._index = {r: n for n, r in enumerate(self.ids)}
-        for name in ("step_of", "signatures", "data", "errors", "kept"):
+        for name in ("step_of", "signatures", "data", "errors", "kept", "overlays",
+                     "proposals"):
             setattr(self, name, [getattr(self, name)[i] for i in keep])
         self.values = {k: [c[i] for i in keep] for k, c in self.values.items()}
         self.arrays = {k: [c[i] for i in keep] for k, c in self.arrays.items()}
@@ -251,6 +301,8 @@ class RegionTable:
                 "data": [self.data[i] for i in rows],
                 "errors": [self.errors[i] for i in rows],
                 "kept": [self.kept[i] for i in rows],
+                "overlays": [self.overlays[i] for i in rows],
+                "proposals": [self.proposals[i] for i in rows],
                 "values": {k: [_plain(c[i]) for i in rows] for k, c in self.values.items()},
                 "arrays": {k: [None if c[i] is None else c[i].tolist() for i in rows]
                            for k, c in self.arrays.items()}}
@@ -273,11 +325,13 @@ class RegionTable:
         table.data = [str(s or "") for s in column("data", "")]
         table.errors = [str(s or "") for s in column("errors", "")]
         table.kept = [k or None for k in column("kept", None)]
+        table.overlays = [k or None for k in column("overlays", None)]
+        table.proposals = [k or None for k in column("proposals", None)]
         table.values = {k: list(c) for k, c in (doc.get("values") or {}).items()
                         if len(c) == n}
         table.arrays = {k: [None if a is None else np.asarray(a) for a in c]
                         for k, c in (doc.get("arrays") or {}).items() if len(c) == n}
-        return table
+        return renamed_values(table)
 
     # ------------------------------------------------------------- as HDF5
     def to_hdf5(self, group) -> None:
@@ -309,10 +363,12 @@ class RegionTable:
             elif any(column):
                 group.create_dataset(name, data=np.array(column, dtype=object),
                                      dtype=text)
-        if any(k is not None for k in self.kept):
-            group.create_dataset("kept", data=np.array(
-                ["" if k is None else json.dumps(k, default=_plain) for k in self.kept],
-                dtype=object), dtype=text)
+        for name in ("kept", "overlays", "proposals"):
+            rows = getattr(self, name)
+            if any(k is not None for k in rows):
+                group.create_dataset(name, data=np.array(
+                    ["" if k is None else json.dumps(k, default=_plain) for k in rows],
+                    dtype=object), dtype=text)
         values = group.create_group("values")
         # which rows have no value, where any has none: a dataset, since an
         # attribute is bounded by the object header (~64 kB)
@@ -364,9 +420,10 @@ class RegionTable:
             if len(got) != n:
                 got = [str(group.attrs.get(_UNIFORM + name, ""))] * n
             setattr(table, name, got)
-        kept = strings("kept")
-        table.kept = ([json.loads(k) if k else None for k in kept] if len(kept) == n
-                      else [None] * n)
+        for name in ("kept", "overlays", "proposals"):
+            got = strings(name)
+            setattr(table, name, [json.loads(k) if k else None for k in got]
+                    if len(got) == n else [None] * n)
         for name, ds in group.get("values", {}).items():
             kind = str(ds.attrs.get("kind", "float"))
             missing = (group["missing"][name][()] if "missing" in group
@@ -387,7 +444,7 @@ class RegionTable:
             present = sub["present"][()]
             table.arrays[name] = [values[offsets[i]:offsets[i + 1]].copy() if present[i]
                                   else None for i in range(n)]
-        return table
+        return renamed_values(table)
 
 
 def _belongs(region_id: str, wanted) -> bool:

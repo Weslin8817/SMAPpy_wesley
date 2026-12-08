@@ -1,6 +1,6 @@
 ---
-version: "1"
-covers: [smappy.plugins.fit_4pi.FourPiFit, smappy.plugins.fit_4pi.layout_of, smappy.multichannel.MultiChannelEngine, smappy.multichannel.detection_image, smappy.channels.detection_lookup, smappy.channels.onto_reference, smappy.multichannel.channel_candidates, smappy.multichannel.build_link, smappy.multichannel.cut_channel_rois, smappy.channels.ChannelLayout, smappy.channels.from_corners, smappy.channels.maps_from_uipsf_v1, smappy.psf.Global4PiPSF, smappy.fourpi.FourPiCalibration, smappy.fourpi.from_volumes, smappy.fourpi.normalise, smappy.fourpi.load_uipsf_v1, smappy.fourpi.render_frames, smappy.fourpi.spots, smappy.io.quadrants.open_quadrant_frames, smappy.io.dcimg.DcimgFile, smappy.channels.register_channels, smappy.channels.bead_positions, smappy.channels.bead_projections, smappy.multichannel.measure_channel_drift, smappy.multichannel.ChannelDrift, smappy.plugins.fit_4pi.FourPiFit.channel_drift, smappy.group.combine, smappy.channels.ChannelSource, smappy.channels.ChannelLayout.on_camera, smappy.channels.describe_map, smappy.channels.save_registration, smappy.channels.load_registration, smappy.plugins.fit_4pi.registration_from_beads, smappy.plugins.fit_4pi.microscope_layout, smappy.microscope_db.Microscope.channel_layout, smappy.io.dcimg.DcimgSource.watch, smappy.plugins.fit_4pi.FourPiFit.watch_blocks]
+version: "5"
+covers: [smappy.plugins.fit_4pi.FourPiFit, smappy.plugins.fit_4pi.layout_of, smappy.plugins.fit_4pi.learn_insitu, smappy.calibrate.fourpi_insitu.run_insitu, smappy.calibrate.fourpi_insitu.warnings_of, smappy.multichannel.MultiChannelEngine, smappy.multichannel.detection_image, smappy.channels.detection_lookup, smappy.channels.onto_reference, smappy.multichannel.channel_candidates, smappy.multichannel.build_link, smappy.multichannel.cut_channel_rois, smappy.channels.ChannelLayout, smappy.channels.from_corners, smappy.channels.maps_from_uipsf_v1, smappy.psf.Global4PiPSF, smappy.fourpi.FourPiCalibration, smappy.fourpi.from_volumes, smappy.fourpi.normalise, smappy.fourpi.load_uipsf_v1, smappy.fourpi.render_frames, smappy.fourpi.spots, smappy.io.quadrants.open_quadrant_frames, smappy.io.dcimg.DcimgFile, smappy.channels.register_channels, smappy.channels.bead_positions, smappy.channels.bead_projections, smappy.multichannel.measure_channel_drift, smappy.multichannel.ChannelDrift, smappy.plugins.fit_4pi.FourPiFit.channel_drift, smappy.multichannel.cached_drift, smappy.group.combine, smappy.channels.ChannelSource, smappy.channels.ChannelLayout.on_camera, smappy.channels.describe_map, smappy.channels.save_registration, smappy.channels.load_registration, smappy.plugins.fit_4pi.registration_from_beads, smappy.plugins.fit_4pi.microscope_layout, smappy.plugins.fit_4pi.model_geometry, smappy.microscope_db.Microscope.channel_layout, smappy.io.dcimg.DcimgSource.watch, smappy.plugins.fit_4pi.FourPiFit.watch_blocks, smappy.plugins.fit_4pi.brightest_molecule, smappy.plugins.fit_4pi.draw_molecule, smappy.fourpi.molecule_model, smappy.fourpi.roi_photons]
 ---
 
 ## What it does
@@ -68,7 +68,7 @@ frames = fourpi.render_frames(cal, layout, frame, x, y, z, 3000, phase0=0.7,
                               n_frames=n_frames, background=10)
 camera = CameraMetadata(conversion=1.0, offset=0.0, pixelsize_um=0.1)
 engine = MultiChannelEngine(camera, DetectionSettings().finder(), Global4PiPSF(cal),
-                            layout, FitSettings(roisize=13))
+                            layout, FitSettings(roisize=13), keep_rois=True)
 engine.push(layout.cut(frames), 0)
 locs = engine.flush()
 lx, ly = np.asarray(locs["x_nm"]) / 100, np.asarray(locs["y_nm"]) / 100
@@ -151,6 +151,27 @@ for ax, d, err, unit, scale in ((axes[0], dx * 100, locs["x_err_nm"][loc], "x - 
 fourpi.pi_axis(axes[2], "x")
 ```
 
+**4. Optionally, the model learnt from the movie first.**  A bead model is
+measured on beads, on another day, in another medium: the channels' maps
+move, the two arms drift out of line, and each channel's interference
+(how much of its light interferes, and at which phase) changes.  With *in
+situ* on, the Run first fits the first *frames fitted* frames with the bead
+model, chooses *molecules* of those localizations spread over z and the
+movie, and learns from them what *in situ* names: by default the maps, the
+misalignment and each channel's interference, the pupils held; on
+*everything* the pupils and the blur too.  This is the
+[PSF calibration](plugin:Panels/PSF calibration)'s *4Pi in situ* method, run
+for this movie.  A fifth of the molecules are held out of the learning, and
+the learnt model is kept only if they are explained better by it than by the
+bead model, none of them lands on another fringe than the bead model puts it
+(at most 5 %), and the fringe period moved by at most 2 %: a better
+likelihood alone has measured z worse.  Otherwise the fit uses the bead
+model, and warns with the reason.  What was learnt is kept for this movie and
+these settings, so a second Run fits at once; a Preview uses it if a Run has
+learnt it, and the bead model otherwise.  The fit then uses the learnt
+model's own maps (*registration* the model's), and the fitted file keeps the
+learnt model.
+
 ## In detail
 
 **The model.**  Channel $c$ sees
@@ -205,6 +226,15 @@ beads v1 learned its model from, the two agree within 0.0003 pixels,
 0.02 z slices and 0.001 rad.  On v1's Nup96 molecules the median difference
 is 0.11 slices in z and 0.014 rad in phase.
 
+**Two fits of one molecule.**  The sum can show two peaks for one molecule
+-- the two ends of a long astigmatic spot, or a peak and a side lobe -- and
+each becomes a candidate whose box holds the whole spot, so both fits end
+on the one molecule.  A single-molecule fit cannot put two molecules within
+a pixel of each other, so of two fits in one frame closer than 1 pixel only
+the one nearest its own box's centre is kept, as in the other fitters.  On
+6000 frames of a tubulin movie on a 4Pi-SMS this removed 9 % of the fits,
+nearly all of them ones the authors' own analysis has once.
+
 **The envelope's z at the end of the model.**  A fit that ends on the first
 or last plane of the model was held there.  Its true z could be anywhere
 beyond, and its error, taken at the edge, says nothing.  Such a fit gets
@@ -226,8 +256,11 @@ the bead's envelope.  Its centre is fitted with a Gaussian.  The channels
 are put roughly on top of each other by the cross-correlation of these
 images, the beads are paired within 3 pixels, and each channel's map onto
 the first is the robust projective fit of
-[Spline 3D 2C](plugin:Localize/Spline 3D 2C)'s registration.  With fewer than
-8 pairs it is a shift: their mean offset.  A folder of bead files is pooled.
+[Spline 3D 2C](plugin:Localize/Spline 3D 2C)'s registration.  With 3 to 7
+pairs it is an affine map, with fewer a shift: their mean offset.  Beads
+that all sit in one place -- within 3 pixels rms along some direction --
+also give a shift: they cannot show a turn or a scale.  A folder of bead
+files is pooled.
 On uiPSF's 26 bead scans this gave 111 pairs per channel, 0.03 pixels rms
 about the maps.  Where the beads were, the maps were within 0.06 pixels of
 the ones uiPSF v1 learned with its model.
@@ -260,9 +293,11 @@ in-situ models with opposite signs; each is read with its own.
 ### model.calibration
 A 4Pi model made from beads of the same microscope, with the dye's filter.
 uiPSF v1's bead model (`psfmodel_zernike_4pi.h5`) and in-situ model
-(`psfmodel_iter*_insitu_zernike_4pi.h5`) both work.
+(`psfmodel_iter*_insitu_zernike_4pi.h5`) both work.  So does a file fitted
+with Spline 4Pi: every fit keeps its model -- knots, maps and layout -- inside
+the localization file.
 
-### model.channels.layout
+### channels.layout
 *auto* takes the file's own layout where it has one: MATLAB quadrant files
 put the channels side by side.  Otherwise it takes the microscope's: in its
 entry of the microscope database, each channel can have a `region`
@@ -273,15 +308,40 @@ camera, is one: the layout of the 4Pi-SMS consortium's example data.  To try a l
 the chip: SMAP's 4Pi settings file gives them as `x4pi`, `y4pi`,
 `width4pi`, `height4pi` and `mirror4pi`.  *4Pi-SMS* is the Bewersdorf-lab
 design: four 168-pixel images on a 2048 x 168 strip, the last two mirrored.
+Where neither the file nor the microscope's entry gives a layout, *auto*
+takes the model's: a model made in the
+[PSF calibration](plugin:Panels/PSF calibration) keeps the rectangles its
+bead scans were cut by, the movie's chip, so its movie is read with nothing
+typed -- as long as they fit the frames.
 
-### model.channels.registration
+### model.insitu
+Off for data imaged as the beads were, on the same day.  *maps, misalignment,
+channels* (the default when on) for a measurement on another day, or when
+the uncertain fringes are many: on the 2017 tubulin it explained held-out
+molecules better than learning everything, which let the pupils take up the
+neighbours' light.  *everything* rarely.  It costs a fit of *frames fitted*
+frames and minutes of learning, before the first Run asks; it needs torch
+(`pip install smappy-smlm[uipsf]`) and a 4Pi pupil model saved by this
+program's PSF calibration: a bead average or uiPSF v1's model have no pupil
+to start from.  A live fit cannot use it.
+
+### model.insitu_frames
+Enough frames for a few thousand bright, isolated molecules over the whole z
+range: 20000 for typical densities.  More frames choose better spread
+molecules; the learning itself takes *molecules*, whatever the frames.
+
+### model.insitu_molecules
+3000 by default; fewer than a thousand leave the channels' interference
+loose.  A fifth of them is held out to judge the model learnt.
+
+### model.registration.source
 Use the model's: the PSF of each channel was learned centred where its map
 puts the molecule, so the two belong together.  *from beads* is for a model
 without maps, or after the camera has moved.  Tick *channel drift* with it,
 which also corrects the part of the registration that beads cannot see.
 *none* is for channels that were registered before they were saved.
 
-### model.channels.beads
+### model.registration.beads
 A bead z stack taken in the same layout: a DCIMG file or series, a quadrant
 `.mat` file, or a folder of either.  Beads all over the field make a
 projective map.  A few beads make only a shift.  It is measured once and
@@ -289,15 +349,30 @@ kept beside the beads (`<name>_channels.json`, or
 `channel_registration.json` in a folder).  It is measured again when a bead
 file is newer, or the rectangles differ.
 
-### model.channels.path
+### model.registration.path
 A registration that beads left, used for another acquisition.  It is
 readable as text: each channel's map is also given as its shift at the
 channel's centre, its scale and its rotation.
 
+### fit.per_pixel_noise
+Each phase channel's pixels weighted by their own read noise, from the camera's
+noise map ([Camera noise calibration](plugin:Localize/Camera noise calibration)),
+cut into the four channels as the frames are.  The map must cover all four
+rectangles; record the dark frames with the camera ROI of the data, or the
+whole chip.
+
 ### model.channel_drift
 It costs a second fit of *drift blocks* × *frames per block* frames,
-5000 by default.  Worth it for every long acquisition, and whenever the
-registration was not measured on the same day.
+5000 by default -- once: the curve is kept beside the movie, in
+`<movie>.channel_drift.json`, and a later run of the same movie with the
+same model, channels, camera, detection and drift settings reads it from
+there.  Such a run says so, and draws the curve without the offsets it was
+made from.  Delete the file to measure again.  Worth it for every long acquisition, and whenever the
+registration was not measured on the same day.  Each fit's offsets are
+weighed by its error and those that are no pair left out; with *over time*
+(the default) they make a smooth curve over the acquisition, as the
+two-colour fitters' *channel move* does, else one offset per channel.  The
+run draws each channel's offsets and the curve in a tab of its own.
 
 ### model.phase_starts
 1 by default.  2 for the final localizations of a measurement, where 2-5 %
@@ -311,20 +386,44 @@ channel, how far its position is from where the map puts it
 
 ## Output
 
-The localizations, in the first channel's own pixels: the sample's
-coordinates, whatever rectangle of which camera the channel was cut from.
-The raw frames kept with the table are the first channel's.  A fit region is
-drawn on the Preview's *sum* panel, in the same pixels.  Besides the usual
-columns:
+The localizations on the camera chip, where the first channel saw them: its
+own pixels put back on the frame, a mirror undone, the camera ROI's corner
+added -- as every fitter reports positions.  The raw frames kept with the
+table are the first channel's, on its rectangle of the chip.  A fit region
+is drawn on the Preview's *sum* panel, shown where the first channel lies on
+the frame; a shape is a part of the sample, so a part of it lying on another
+channel's rectangle is copied onto the first, through the channels' maps.  Besides the usual
+attributes:
 
 - `z_nm`, `z_err_nm`: the envelope's z.  After *4Pi z*, z from the phase.
 - `z_env_nm`, `z_env_err_nm`: the envelope's z, kept.
 - `phase_rad`, `phase_err_rad`: the interference phase, between -pi and pi.
 - `background_ch0` to `background_ch3`: each channel's background.
+- `roi_photons_ch0` to `roi_photons_ch3`: each channel's photons as its fit
+  box holds them, the box's sum less the fitted background.  The fit itself
+  shares one photon number between the channels; these say how the light
+  was split, which [4Pi z](plugin:Analysis/After fit/4Pi z) draws against
+  the phase to check the model.
 
 The table's metadata keeps the phase's slope in z and the channel layout.
 A good fit has a phase error of a few hundredths of a radian for a bright
 molecule.  The envelope's z then spreads about as far as its error says.
+
+The Preview draws the frame's channels with the molecules found and fitted,
+and, as a second figure, *molecule*: the brightest molecule of the frame
+fitted again on its own, its data, the model the fit found and the
+residual in every channel.  The residual is in units of the noise,
+(data - model) / sqrt(model), from -4 to 4.  A good fit leaves noise.  A ring
+or lobes that repeat from molecule to molecule are a model whose shape is
+not the data's; a channel whose residual has the shape of the spot, all red
+or all blue, has a share of the light or a phase offset the model does not.
+The title gives the fit's photons, z and phase.
+
+```figure The Preview's *molecule* figure on the simulation: the data of one molecule in the four channels (top), the model the fit found (middle) and the residual (bottom).  The data were drawn with the model, so the residual is noise.
+from smappy.plugins.fit_4pi import brightest_molecule, draw_molecule
+fig.set_size_inches(8, 6)
+draw_molecule(fig, *brightest_molecule(Global4PiPSF(cal), engine.rois, camera))
+```
 
 ## Differences from SMAP
 
@@ -338,7 +437,7 @@ SMAP's 4Pi fitter is `MLE_4Pi`, which ran uiPSF's closed-source fitter
   of the circle.  Here the phasor start covers all of it.
 - **Photons.**  SMAP left a photon number free in each channel by default,
   which leaves the phase poorly determined.  Here it is linked.
-- **The combined columns.**  SMAP combined the channels' positions with
+- **The combined attributes.**  SMAP combined the channels' positions with
   weights of one over the error but an error formula for one over its
   square, from channels 1 and 2 only.  There is nothing to combine here: the
   position is one fitted number.

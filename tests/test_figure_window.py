@@ -104,13 +104,22 @@ def test_a_rerun_redraws_what_is_open_and_greys_the_rest(app):
 def test_the_size_hint_sets_the_window_once(app):
     drawn = []
     made = window(app)
-    made.show_plots([counted(drawn, "", size=(12, 4))])
+    made.show_plots([counted(drawn, "", size=(4, 3))])
     dpi = made.panes[""].figure.get_dpi()
-    assert made.width() == int(12 * dpi)
+    assert made.width() == int(4 * dpi)
 
     made.resize(400, 300)                         # the user's size wins now
-    made.show_plots([counted(drawn, "", size=(12, 4))])
+    made.show_plots([counted(drawn, "", size=(4, 3))])
     assert made.width() == 400
+
+
+def test_a_wide_figure_opens_at_most_half_the_screen_wide(app):
+    """Three panels in a row asked for the whole width of a large screen (2026-11)."""
+    from smappy.gui.figures import MAX_SCREEN_SHARE
+    made = window(app)
+    made.show_plots([counted([], "", size=(60, 4))])
+    room = (made.screen() or app.primaryScreen()).availableGeometry()
+    assert made.width() <= int(MAX_SCREEN_SHARE[0] * room.width())
 
 
 def test_a_figure_that_is_gone_takes_its_tab_with_it(app):
@@ -149,3 +158,33 @@ def test_a_canvas_deleted_with_a_redraw_queued_leaves_the_event_loop_alone(app):
     del made                                   # and the canvas with it
     assert not shiboken6.isValid(canvas)
     app.processEvents()                        # raised RuntimeError
+
+
+def test_a_figures_ticks_redraw_it_and_stay_as_clicked_for_the_next_run(app):
+    """`Plot.switches`: ticks beside the toolbar that draw the figure again,
+    without running anything; a click survives the next ROI or run, but a
+    default the plugin's own setting moved wins over it."""
+    from PySide6.QtWidgets import QCheckBox
+    seen = []
+
+    def plot(smoothed=False):
+        def draw(ax, switches):
+            seen.append(dict(switches))
+            ax.plot([0, 1], [0, 1])
+        return Plot(draw=draw, switches={"steps": True, "smoothed": smoothed})
+
+    made = window(app)
+    made.show_plots([plot()])
+    pane = made.figures.panes[""]
+    ticks = {b.text(): b for b in pane.toolbar.findChildren(QCheckBox)}
+    assert set(ticks) == {"steps", "smoothed"}
+    assert seen[-1] == {"steps": True, "smoothed": False}
+    ticks["steps"].setChecked(False)                  # a redraw, nothing run
+    assert seen[-1] == {"steps": False, "smoothed": False}
+    made.show_plots([plot()])                         # the next ROI: as clicked
+    assert seen[-1] == {"steps": False, "smoothed": False}
+    made.show_plots([plot(smoothed=True)])            # the setting moved: it wins
+    assert seen[-1] == {"steps": False, "smoothed": True}
+    assert ticks["smoothed"].isChecked()
+    assert len(pane.toolbar.findChildren(QCheckBox)) == 2
+    made.close()

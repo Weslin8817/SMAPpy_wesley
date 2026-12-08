@@ -2,7 +2,7 @@
 
 smappy reads, uipsf learns, as for beads (`pupil`): the movies are read and their molecules found and
 chosen here (`insitu`), uipsf learns the pupil in rounds (`uipsf.workflows.insitu_rounds`), and the
-result is saved as the bead calibration's are -- a spline the fitter reads, the model file beside it.
+result is saved as the bead calibration's are -- a spline the fitter reads, its model inside it.
 What differs from beads (`docs/uipsf/plan.md` §9, M5):
 
 * **Frames, not stacks.**  A movie is thousands of frames, read in blocks of ``block_frames``, coarse to
@@ -35,7 +35,11 @@ from ..plugins import param
 from .insitu import InSituROIs, InSituSettings, choose, concatenate, insitu_units, select
 
 SPLINE_Z = (("focus", "above the plane in focus"), ("height", "above the coverslip"))
+#: *hold* before 2026-11-27, what of the start was held; now *learn*, what is learnt (`depth.LEARN_CHOICES`, the
+#: fitters' words, less *nothing*: a calibration in situ learns), read through `InSituModelSettings.__post_init__`
 HOLDS = (("start", "the start's"), ("all", "every aberration"), ("nothing", "nothing"))
+HOLD_LEARNS = {"start": "phase", "all": "blur", "nothing": "apodisation"}
+LEARNS = (("blur", "focus and blur"), ("phase", "phase"), ("apodisation", "phase and apodisation"))
 FOCUS_FITS = (("learnt", "learnt"), ("coverslip", "from the coverslip"), ("typed", "typed"))
 #: the spline's z step on auto, nm: a molecule's PSF changes over ~100 nm
 SPLINE_DZ_NM = 20.0
@@ -55,12 +59,13 @@ class InSituModelSettings:
                                             help="the start's vertical astigmatism (Noll 6), with the "
                                                  "microscope's sign; auto: the microscope's, for its 3D lens; "
                                                  "not used with start from")
-    hold: str = param("start", label="hold", choices=HOLDS,
-                      help="the start's: γ (a Zernike model's symmetric magnitude) and the phase above the "
-                           "order held from start from or the microscope's pupil, else the microscope's γ; every "
-                           "aberration: the start "
-                           "model's whole pupil, only the focus and the blur learnt; nothing: γ learnt, the "
-                           "focus then pinned")
+    learn: str = param("phase", label="learn", choices=LEARNS,
+                       help="the focus and the blur alone, the start's whole pupil held; the phase up to the order "
+                            "too, γ (the apodisation) and the phase above it held from start from or the "
+                            "microscope's pupil, else the microscope's γ; or the apodisation too, the focus then "
+                            "pinned")
+    # before 2026-11-27: what was held (`HOLDS`), folded into *learn* when read
+    hold: str = param("", label="hold", hidden=True, help="before 2026-11-27: what was held; now learn")
     focus_fit: str = param("learnt", label="focus fit", choices=FOCUS_FITS,
                            help="learnt with the pupil; from the coverslip: set by the lowest molecules' edge "
                                 "each round, not fitted; typed: held at focus")
@@ -72,6 +77,19 @@ class InSituModelSettings:
                           help="what the spline's z is: the height above the plane in focus, or above the "
                                "coverslip")
 
+    def __post_init__(self):
+        from .depth import learn_key
+        if self.hold:
+            self.learn = HOLD_LEARNS.get(self.hold, self.learn)
+            self.hold = ""
+        self.learn = learn_key(self.learn)
+
+    @property
+    def held(self) -> str:
+        """What of the start is held, the old *hold*'s words: "all", "start" or "nothing"."""
+        from .depth import LEARN_HOLDS
+        return LEARN_HOLDS[self.learn]
+
 
 # ------------------------------------------------------------------ reading the movies
 
@@ -79,6 +97,10 @@ class InSituModelSettings:
 #: movie, so that a movie dense enough to fill every bin from its first block is still sampled through its
 #: whole length -- its bleaching, its drift of focus, the late sparse frames
 MIN_BLOCKS = 10
+#: with *field dependence*: each z bin drawn evenly from this many by this many regions of the field
+#: (`insitu.spread_draw`), and the coverslip's edge measured in 3 × 3 (`edge_over_field`); a focus that moves
+#: by more than `EDGE_SPAN_NM` over the field against the coverslip is warned about
+FIELD_TILES, EDGE_TILES, EDGE_SPAN_NM = 4, 3, 150.0
 #: reading stops, with z bins still short, once one bin has this many times its share passing: the short ones
 #: are short in these data (below the coverslip, the outermost heights), not for want of frames read
 SPARSE_FACTOR = 20
@@ -165,8 +187,9 @@ def movie_rois(paths, settings: InSituSettings | None = None, camera=None, progr
 # ------------------------------------------------------------------ the model and its start
 
 def start_astigmatism(insitu: InSituModelSettings, camera=None) -> tuple[Optional[float], str]:
-    """(the start's vertical astigmatism in nm, where it comes from): typed, else the microscope entry's for
-    the state its 3D lens was in (``astigmatism_nm``, from bead models of it), else (None, why).  It is what
+    """(the start's vertical astigmatism in nm, where it comes from): typed, else the kept pupil's, else the
+    microscope entry's for the state its 3D lens was in (``astigmatism_nm``, from bead models of it), else any
+    earlier model of it in that state (`microscope_psf.earlier_astigmatism`), else (None, why).  It is what
     sets the sign of z: the twin, every even aberration of the other sign, sees the same molecules mirrored."""
     if insitu.astigmatism_nm is not None:
         return float(insitu.astigmatism_nm), "typed"
@@ -175,11 +198,17 @@ def start_astigmatism(insitu: InSituModelSettings, camera=None) -> tuple[Optiona
     kept = (pupil_of(scope) or {}).get("phase_nm") or {}
     if "6" in kept:
         return float(kept["6"]), f"{scope.get('name')}'s objective pupil, for its 3D lens"
-    value = (scope.get("values") or {}).get("astigmatism_nm")
-    if value is not None:
-        return float(value), f"{scope.get('name')}'s, for its 3D lens"
-    return None, (f"{scope.get('name')}'s entry gives none" if scope.get("name")
-                  else "no microscope recognised")
+    if not scope.get("name"):
+        return None, "no microscope recognised"
+    # the entry's, else any earlier model of the same microscope, 3D lens state and camera
+    # (`microscope_psf.earlier_astigmatism`)
+    from ..microscope_db import emission_of
+    from .microscope_psf import earlier_astigmatism
+    value, where = earlier_astigmatism(scope, emission_of(scope))
+    if value is None:
+        return None, f"{scope.get('name')}: {where}"
+    return float(value), (f"{scope.get('name')}'s, for its 3D lens" if where.startswith("the entry")
+                          else where)
 
 
 def start_shared(model, run_start_from: str, astigmatism_nm: float, wavelength_nm: float, pupil=None):
@@ -243,12 +272,14 @@ def used_heights(run) -> tuple[float, float]:
 
 
 def insitu_spline(model, shared: dict, heights_nm: tuple, dz_nm: float, roi_size: int, z: str = "focus",
-                  upsample: Optional[int] = None, camera=None):
+                  upsample: Optional[int] = None, camera=None, extent=None):
     """smappy's `SplineCalibration` of an in situ model: its PSF at the learnt focus, sampled every ``dz_nm``
     through ``heights_nm`` (lowest, highest), normalised as the bead calibrations' (the brightest plane
     sums to 1).  ``z`` "focus": the spline's z is the height above the plane in focus (the sharpest
     plane, z = 0 there), as a bead spline's; "height": the height above the coverslip, the grid then
-    reaching down to it, since the spline's z0 must lie on it."""
+    reaching down to it, since the spline's z0 must lie on it.  ``extent`` ((x, y) lowest, highest chip
+    pixels, `pupil.field_extent`) of a field-dependent model: node splines over it (`pupil.node_splines`), each
+    drawn on the same heights and normalised by the centre's scale; the centre is the field's."""
     from uipsf.export import sample_heights
 
     from ..io.calibration import SplineCalibration
@@ -266,7 +297,16 @@ def insitu_spline(model, shared: dict, heights_nm: tuple, dz_nm: float, roi_size
     sharpest = float(heights[int(np.argmax(psf.max(axis=(1, 2))))])
     reference = 0.0 if z == "height" else sharpest
     z0 = (high - reference) / dz_nm                            # z = -(index - z0)·dz = height - reference
-    psf /= float(psf.sum(axis=(1, 2)).max())
+    scale = float(psf.sum(axis=(1, 2)).max())
+    psf /= scale
+    field = None
+    if extent is not None:
+        from .pupil import node_splines
+
+        def psf_at(x, y):
+            node = sample_heights(model, shared, heights, roi_size, up, field_xy=(x, y)).double().numpy()
+            return np.maximum(node, 0) / scale
+        field = node_splines(psf_at, *extent)
     focus = float(shared["geometry.focus"])
     parameters = {"method": "uipsf2_insitu", "normalization": "maximum plane sum = 1",
                   "z_convention": "emitter_nm = -(index-z0)*dz",
@@ -277,12 +317,18 @@ def insitu_spline(model, shared: dict, heights_nm: tuple, dz_nm: float, roi_size
                                "roi_size": int(roi_size), "upsample": int(up)}}
     if getattr(camera, "microscope", None):
         parameters["microscope"] = dict(camera.microscope)    # the movie's: what the model describes
+    optics = getattr(getattr(getattr(model, "psf", model), "grid", None), "optics", None)
+    if optics is not None:                                    # the sample's index it was learnt at (`pupil.learnt_index`)
+        parameters.update(sample_index=float(optics.n_med), n_immersion=float(optics.n_imm))
     psf = psf.astype(np.float32)
-    return SplineCalibration(spline_coefficients(psf), float(dz_nm), float(z0), x0=(roi_size - 1) / 2, psf=psf,
-                             em_on=None if camera is None else bool(camera.is_em),
-                             pixelsize_um=None if camera is None or camera.pixelsize_um is None
-                             else np.atleast_1d(np.asarray(camera.pixelsize_um, float)),
-                             parameters=parameters)
+    out = SplineCalibration(spline_coefficients(psf), float(dz_nm), float(z0), x0=(roi_size - 1) / 2, psf=psf,
+                            em_on=None if camera is None else bool(camera.is_em),
+                            pixelsize_um=None if camera is None or camera.pixelsize_um is None
+                            else np.atleast_1d(np.asarray(camera.pixelsize_um, float)),
+                            parameters=parameters)
+    from .pupil import _with_field
+    _with_field(out, field)
+    return out
 
 
 # ------------------------------------------------------------------ a whole run
@@ -317,6 +363,8 @@ def run_insitu(paths, optics, model, insitu: InSituModelSettings, detection: InS
     (`microscope_db.gamma_of`: its entry's ``gamma``, or a minimal pupil kept with it) rather than learning
     it, since γ learnt from molecules trades with the focus; with none, a nominal γ (`NOMINAL_GAMMA`), with
     a warning: on M2 holding 0.36 instead of the beads' 0.08 moved the learnt astigmatism by 0.24 rad."""
+    from dataclasses import replace
+
     import torch
 
     from uipsf.workflows import insitu_model
@@ -336,15 +384,25 @@ def run_insitu(paths, optics, model, insitu: InSituModelSettings, detection: InS
     if not len(rois.ids("used")):
         raise ValueError("no molecules chosen: review the detection's settings")
     detection = detection.resolved(rois.pixel_size_nm)
+    field_on = bool(getattr(model, "field_dependence", False))
+    centre = None
+    if field_on:
+        # the field's centre: the middle of the molecules' span, as the beads' (`pupil.field_centre`)
+        xy = np.asarray(rois.units.centre, float)
+        centre = tuple(float(v) for v in (xy.min(0) + xy.max(0)) / 2)
+        if detection.field_tiles <= 1:
+            # every bin drawn evenly over the field, from the first round on: the detection drew without it
+            from .insitu import select
+            detection = replace(detection, field_tiles=FIELD_TILES)
+            rois.state, rois.bins, rois.edges = select(rois.units, detection)
     o = optics.optics(rois.camera, 1)[0]
     roi = int(rois.units.regions.shape[-1])
     guess = 1000.0 if insitu.focus_nm is None else float(insitu.focus_nm)
-    from dataclasses import replace
 
     from ..microscope_db import pupil_of
     from .pupil import load_start
     kept = pupil if pupil is not None else pupil_of(getattr(rois.camera, "microscope", None))
-    every = insitu.hold == "all"
+    every = insitu.held == "all"
     astigmatism, why = start_astigmatism(insitu, rois.camera)
     if every and not (run.start_from or kept):
         raise ValueError("holding every aberration needs a pupil to hold: a bead model to start from, or one "
@@ -357,7 +415,7 @@ def run_insitu(paths, optics, model, insitu: InSituModelSettings, detection: InS
     from uipsf.model.build import Held
     spec = model.psf
     held = Held()
-    if insitu.hold in ("start", "all"):
+    if insitu.held in ("start", "all"):
         held = held_pupil(load_start(run.start_from) if run.start_from else None, kept, spec.order,
                           o.wavelength_nm, every=every)
         if every:
@@ -367,7 +425,7 @@ def run_insitu(paths, optics, model, insitu: InSituModelSettings, detection: InS
             top = max([noll_to_nm(j)[0] for j in held.phase] + [2])
             held.phase = {j: held.phase.get(j, 0.0) for j in sorted(set(zernike_modes(top)) | set(held.phase))}
             spec = replace(spec, zernike_order=top)
-        if not held.source and spec.magnitude == "minimal":
+        if not held.source and spec.magnitude in ("minimal", "held"):
             # γ is the microscope's (its objective's apodisation), not the sample's: from its entry, and only
             # as a last resort a nominal value, which can move the learnt astigmatism by tenths of a radian
             from ..microscope_db import gamma_of
@@ -398,8 +456,9 @@ def run_insitu(paths, optics, model, insitu: InSituModelSettings, detection: InS
         raise ValueError("a focus from the coverslip needs the sample on the coverslip: type the focus instead")
 
     def make(focus):
+        extra = {} if centre is None else dict(field_centre_px=centre)
         return insitu_model(o, spec, (roi, roi), focus, device=device, held=held, fit_focus=focus_fit == "learnt",
-                            fit_tilt=model.fit_tilt)
+                            fit_tilt=model.fit_tilt, **extra)
     learnt = make(guess)
     start, previous = start_shared(learnt, run.start_from, astigmatism or 0.0, o.wavelength_nm, kept)
     result_focus = None
@@ -420,6 +479,21 @@ def run_insitu(paths, optics, model, insitu: InSituModelSettings, detection: InS
     if edge and not any(r.focus_prior is not None for r in learned.rounds[1:]) and len(learned.rounds) > 1:
         messages.append("no coverslip edge found: the molecules may lie too deep; the focus is not pinned by "
                         "the coverslip -- type it if it is known")
+    sign = getattr(learned, "field_sign", None)
+    if sign is not None:
+        if learned.field_flipped:
+            messages.append(f"the field's astigmatism mirrored fitted better by {-sign.delta_nats:.0f} nats after "
+                            f"round 1: taken (the start sets the sign at the field's centre, the data the field's)")
+        else:
+            messages.append(f"the field's sign: its astigmatism mirrored fits worse by {sign.delta_nats:.0f} nats")
+    if field_on and learned.rounds:
+        edges = field_edges(learned.final.calibration, rois.pixel_size_nm)
+        if edges is not None:
+            messages.append(edges.summary())
+            if edges.span_nm > EDGE_SPAN_NM:
+                messages.append(f"warning: the focus moves by {edges.span_nm:.0f} nm over the field against the "
+                                f"coverslip (a tilted coverslip or focal plane): the focus the coverslip set is "
+                                f"the field's average; the PSF hardly changes with it")
     result.messages += messages
     cal = learned.final
     if cal.twin is not None:
@@ -428,8 +502,48 @@ def run_insitu(paths, optics, model, insitu: InSituModelSettings, detection: InS
     if run.save_model and not stopped:
         result.calibration = calibration_of(result, spline, insitu)
         path = Path(save_to) if save_to else default_save_path(paths, False)
-        result.saved, _ = save(path, cal.calibration, result.calibration, overwrite=bool(save_to))
+        result.saved = save(path, cal.calibration, result.calibration, overwrite=bool(save_to))
     return result
+
+
+def heldout_deviance(result: InSituRunResult) -> Optional[float]:
+    """How well ``result``'s learnt model explains the molecules held out of its learning (``held out``,
+    `insitu.select`: a tenth of the blinks, all their frames): each localised on the model from a grid of
+    heights, as the focus is searched for (`uipsf.workflows.insitu_rounds.focus_from_data`), and its deviance
+    summed over its pixels and over them -- twice the log-likelihood lost, lower is better.  Two runs on the same molecules (`rois`) compare by
+    it: what a model learnt that the data do not support shows here, where the molecules it learnt from
+    cannot.  None without any held out."""
+    import torch
+
+    from uipsf.workflows.insitu_rounds import FOCUS_SEARCH_NM, FOCUS_SEARCH_STEP_NM, localise_units
+    ids = result.rois.ids("held out")
+    if not len(ids):
+        return None
+    dtype = result.model.psf.grid.rho.dtype
+    shared = {k: torch.as_tensor(v).detach().to(dtype) for k, v in result.cal.shared().items()}
+    _, noise = result.rois.batch(ids=ids[:1])
+    heights = np.arange(FOCUS_SEARCH_NM[0], FOCUS_SEARCH_NM[1] + 1, FOCUS_SEARCH_STEP_NM)
+    found = localise_units(result.model, shared, result.rois, ids, noise, heights)
+    # the mean per pixel back to the sum over the pixels each region uses
+    counted = getattr(result.rois, "masked_pixels", None)          # both channels' on a split chip
+    pixels = counted(ids) if counted is not None else np.asarray(result.rois.units.masks[ids], bool).reshape(
+        len(ids), -1).sum(1)
+    return float(np.nansum(np.asarray(found["deviance"], float) * pixels))
+
+
+def field_edges(cal, pixel_size_nm):
+    """The coverslip's edge over the field (`uipsf.workflows.insitu_rounds.edge_over_field`) from the heights
+    ``cal`` (a uipsf `Calibration`) learnt its molecules at, with their CRLBs and chip positions; None
+    without positions or with too few molecules."""
+    from uipsf.workflows.insitu_rounds import edge_over_field
+    xy = cal.beads_field_xy() if callable(getattr(cal, "beads_field_xy", None)) else None
+    if xy is None:
+        return None
+    h = cal.result.params.physical()["emitter.xyz"][:, 2].detach().cpu().double().numpy()
+    sd = cal.result.std["emitter.xyz"][:, 2].detach().cpu().double().numpy()
+    if len(h) != len(xy):
+        return None
+    return edge_over_field(h, sd, xy, pixel_size_nm, EDGE_TILES)
 
 
 def calibration_of(result: InSituRunResult, spline=None, insitu: InSituModelSettings | None = None):
@@ -446,9 +560,10 @@ def calibration_of(result: InSituRunResult, spline=None, insitu: InSituModelSett
             low, high = sharpest - span, sharpest + span
         else:
             low, high = low - SPLINE_MARGIN_NM, high + SPLINE_MARGIN_NM
+        from .pupil import field_extent
         result.calibration = insitu_spline(model, cal.shared(), (low, high), dz,
                                            int(result.rois.units.regions.shape[-1]), insitu.spline_z,
-                                           camera=result.rois.camera)
+                                           camera=result.rois.camera, extent=field_extent(cal))
         from uipsf.diagnostics import coverslip_tilt
         tilt = coverslip_tilt(cal)                        # with its CRLB, as a bead model's record keeps it
         if tilt is not None:

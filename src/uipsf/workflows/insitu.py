@@ -34,7 +34,7 @@ import numpy as np
 import torch
 
 from ..device import on_model_device
-from ..model.channels import prefix
+from ..model.channels import prefix, share_name
 from ..model.pupil import ZernikePupil
 from ..model.start import rough_start
 from ..noise import ShiftedPoisson
@@ -100,6 +100,10 @@ def localise_from_starts(model, shared: dict, batch, noise, starts) -> tuple[dic
         photons = phys["emitter.photons"] if "emitter.photons" in phys else phys["emitter.photons_per_slice"]
         here = {"xyz": phys["emitter.xyz"].detach(), "photons": photons.detach(),
                 "background": phys["emitter.background"].detach()}
+        if any(share_name(c, True) in phys for c in range(1, model.n_channels)):
+            # a share per emitter (`Channel.share_per_emitter`), [E, C] as `rough_start` gives it
+            here["share_each"] = torch.stack([torch.as_tensor(model.share(phys, c)).expand(len(photons))
+                                              for c in range(model.n_channels)], 1).detach()
         if best is None:
             best, found = obj, here
             continue
@@ -171,7 +175,11 @@ def twin(model, shared: dict) -> dict:
     m = 1, kept as coma is.  Its second order, an astigmatism ∝ t², is even and would flip, which no tilt
     can do: at 1° it is 0.007 rad of astigmatism for a molecule 1 µm deep (oil) and 0.03 rad through the
     plate of a water objective (`optics.layers.aberrations`), against the tenths of a radian the twin test
-    is about."""
+    is about.
+
+    A field (`model.field`) adds to each mode's coefficient a function of the chip position, so its terms
+    mirror as their mode does: the astigmatism's flip with it, the coma's stay (§13.3 of
+    `docs/uipsf/field-dependence.md`).  The twin of a field-dependent pupil is then the twin at every place."""
     out = dict(shared)
     for c, ch in enumerate(model.channels):
         pupil = ch.psf.pupil
@@ -184,6 +192,33 @@ def twin(model, shared: dict) -> dict:
                 v = torch.as_tensor(shared[name])
                 parity = v.new_tensor([(-1.0) ** abs(noll_to_nm(j)[1]) for j in modes])
                 out[name] = sign * parity * v
+        field = getattr(ch, "field", None)
+        if field is not None and pre + "field.phase" in shared:
+            v = torch.as_tensor(shared[pre + "field.phase"])
+            parity = v.new_tensor([(-1.0) ** abs(noll_to_nm(j)[1]) for j, _, _ in field.layout])
+            out[pre + "field.phase"] = -parity * v
+    return out
+
+
+def field_twin(model, shared: dict) -> dict:
+    """``shared`` with only the field's astigmatism terms mirrored, the pupil at the field's centre kept: the
+    solution that is right where the field vanishes and mirrored where it dominates.
+
+    With a field the ±z degeneracy could be local: the start's astigmatism sets the sign at the centre, the
+    field starts at zero, and where it grows larger than the centre's astigmatism the molecules might settle
+    on their mirrored heights, the field's astigmatism with the wrong sign.  Fitting this and keeping the
+    better (`calibrate_insitu`) settles the field's sign by the data, as the start settles the centre's.  On
+    Zenodo `1ch_FD_smlm_nup96` the data refused the mirrored field by 478 and 853 nats from either start: the
+    field's sign relative to the centre's is well pinned there, and the whole twin test decides the rest
+    (§13.3 of `docs/uipsf/field-dependence.md`)."""
+    out = dict(shared)
+    for c, ch in enumerate(model.channels):
+        field = getattr(ch, "field", None)
+        pre = prefix(c)
+        if field is not None and pre + "field.phase" in shared:
+            v = torch.as_tensor(shared[pre + "field.phase"])
+            parity = v.new_tensor([(-1.0) ** abs(noll_to_nm(j)[1]) for j, _, _ in field.layout])
+            out[pre + "field.phase"] = -parity * v
     return out
 
 
@@ -290,16 +325,20 @@ def learn_insitu(model, batch, start: dict | None = None, noise=None, heights=No
 
 
 def twin_fit(model, cal: Calibration, batch, noise, heights, solver=None, chunk_size=INSITU_CHUNK,
-             starts=None) -> TwinTest:
+             starts=None, mirror=None) -> TwinTest:
     """The twin of ``cal``'s pupil fitted to its used emitters, each localised on the twin first.
 
     Converged to the solver's own tolerance, not stage 1's looser one: stopped early, the twin's optimum is
     too high, and a start of the wrong sign then passed as agreeing with the data.  ``starts`` [E, S], per
-    emitter of ``batch``, replaces the common ``heights`` (`width_starts` on the twin)."""
+    emitter of ``batch``, replaces the common ``heights`` (`width_starts` on the twin).  ``mirror``: another
+    mirroring than the whole twin, `field_twin`, which leaves the pupil and its held modes as they are."""
     solver = solver if solver is not None else GaussNewtonLBFGS()
     sub = on_model_device(batch, model).subset(torch.tensor(cal.beads.used))
-    mirrored = twin(model, cal.shared())
-    model = twin_model(model)
+    if mirror is None:
+        mirrored = twin(model, cal.shared())
+        model = twin_model(model)
+    else:
+        mirrored = mirror(model, cal.shared())
     if starts is not None:          # per emitter of ``batch``, [E, S]
         found, _ = localise_from_starts(model, mirrored, sub, noise, np.asarray(starts)[np.asarray(cal.beads.used)])
     else:
@@ -314,4 +353,6 @@ def _placeholder(batch) -> dict:
     """A start of the right shapes for building the specs before any emitter is localised."""
     E = batch.n_emitters
     z = batch.data.new_zeros(E)
-    return {"xyz": torch.stack([z, z, z], -1), "photons": z + 1, "background": z + 1}
+    C = batch.data.shape[1]                     # a background per channel on a split chip
+    background = z + 1 if C == 1 else (z + 1)[:, None].expand(-1, C).clone()
+    return {"xyz": torch.stack([z, z, z], -1), "photons": z + 1, "background": background}

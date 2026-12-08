@@ -21,7 +21,7 @@ a chain of them, ``npc_analysis.chain.yaml`` beside this file: a chain runs an
 evaluator over every ROI before its next step (`smappy.chain`).
 
 Why it is not SMAP's corner counting, and why the settings are what they are,
-is measured in ``studies/npc_le`` (its README has the numbers):
+is measured in ``benchmarks/studies/npc_le`` (its README has the numbers):
 
 * Counting a corner from any localization in its segment is biased both ways
   -- imprecise localizations spill into empty neighbours and open them, and a
@@ -62,7 +62,7 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 
-from . import Context, Plot, Plugin, Result, param, register, settings_from
+from . import layer_param, Context, Plot, Plugin, Result, param, register, settings_from
 from .roi import EVALUATION_HELP, SiteAnalysisPlugin, auto_only
 # the circle fit and the ring filter are the segmenter's, in `smappy.segmentation`
 from ..segmentation import fit_circle, ring_kernel  # noqa: F401
@@ -93,6 +93,7 @@ def npc_rois(project, file_id) -> List[Any]:
 
 @dataclass
 class NPCCornersSettings:
+    use_layer: str = layer_param("")
     radius_nm: float = param(55.0, label="radius", unit="nm", min=1.0,
                              help="radius of the ring band the corners are counted in")
     ring_width_nm: float = param(15.0, label="ring width", unit="nm", min=1.0,
@@ -131,7 +132,7 @@ def count_corners(x, y, center, settings: NPCCornersSettings, precision=None
     The centre is fitted with the radius fixed on the localizations better
     than *corner precision* (all of them, without a precision), then twice
     more on those within ``R + 2 dR``.  ``n_corners``: the corners seen with
-    those precise localizations in the band ``R +- dR``.  ``n_localizations``:
+    those precise localizations in the band ``R +- dR``.  ``n_locs``:
     the localizations better than *count precision* within *count window*.
     ``n_corners_smap``: SMAP's count, every localization in 50 +- 20 nm better
     than 0.4 of the arc between corners, around the same centre.
@@ -163,7 +164,7 @@ def count_corners(x, y, center, settings: NPCCornersSettings, precision=None
     seen_smap, _, _ = segments(theta[smap], weight[smap], n, settings.min_locs)
     radius = (fit_circle(x[band], y[band], c, scale=dR)[2] if band.sum() >= 3
               else float("nan"))
-    return {"n_corners": seen, "n_localizations": int(counted.sum()),
+    return {"n_corners": seen, "n_locs": int(counted.sum()),
             "n_corners_smap": seen_smap, "n_ring_locs": int(band.sum()),
             "radius_nm": float(radius),
             "ring_radius_nm": float(np.median(rho[band])) if band.any() else float("nan"),
@@ -203,7 +204,7 @@ def draw_corners(ax, x, y, values: Dict[str, Any], settings: NPCCornersSettings,
     ax.set_xlabel("x (nm)")
     ax.set_ylabel("y (nm)")
     ax.set_title(f"{values['n_corners']} of {n} corners, "
-                 f"{values['n_localizations']} localizations")
+                 f"{values['n_locs']} localizations")
 
 
 @register("Analysis/Measure/NPC Corners")
@@ -213,7 +214,7 @@ class NPCCorners(Plugin):
     Settings = NPCCornersSettings
     changes_locs = False
     per_region = True
-    version = "2"
+    version = "3"
 
     def run(self, ctx: Context, settings: NPCCornersSettings) -> Result:
         table, selection = ctx.table()
@@ -229,7 +230,7 @@ class NPCCorners(Plugin):
         values = count_corners(x, y, center, settings, precision)
         data = {k: v for k, v in values.items() if k != "per_corner"}
         return Result(text=f"{values['n_corners']} corners, "
-                           f"{values['n_localizations']} localizations",
+                           f"{values['n_locs']} localizations",
                       data=data, values=data,
                       arrays={"per_corner": np.asarray(values["per_corner"])},
                       plot=lambda ax: draw_corners(ax, x, y, values, settings, precision),
@@ -442,7 +443,7 @@ CORNERS = "Analysis/Measure/NPC Corners"
 def column(rows, name: str, label: Optional[str] = None) -> Optional[str]:
     """`name` as the site table spells it: plain while one evaluation writes
     it, ``"<label>.<name>"`` when two do -- NPC Corners and Statistics both
-    write `n_localizations`, two NPC Corners under two names write all."""
+    write `n_locs`, two NPC Corners under two names write all."""
     keys = set().union(*(r.keys() for r in rows)) if rows else set()
     if label and f"{label}.{name}" in keys:
         return f"{label}.{name}"
@@ -585,7 +586,7 @@ class NPCLabelingEfficiency(SiteAnalysisPlugin):
                 f"the joint model needs the ROIs' files, for the precisions of the "
                 f"whole field, and {str(ev)!r} was counted per region of "
                 f"{ev.source}, not in ROIs: use the corners (SMAP) method, or make "
-                f"ROIs of the clusters (Segment regions, from an id column) and count "
+                f"ROIs of the clusters (Segment regions, from an id attribute) and count "
                 f"their corners there")
         result = self.analyse(project, rows, settings, count, label)
         if per_cluster and ctx.locs.metadata.get("simulation_settings"):
@@ -635,9 +636,9 @@ class NPCLabelingEfficiency(SiteAnalysisPlugin):
         return result
 
     def _joint(self, project, rows, k, settings, truth, count, label=None) -> Result:
-        n_name = column(rows, "n_localizations", label)
+        n_name = column(rows, "n_locs", label)
         if n_name is None:
-            raise ValueError("the region results have no n_localizations: measure again "
+            raise ValueError("the region results have no n_locs: measure again "
                              "with this version of NPC Corners")
         n = np.array([r.get(n_name, np.nan) for r in rows], dtype=float)
         ok = np.isfinite(k) & np.isfinite(n)

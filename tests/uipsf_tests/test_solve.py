@@ -322,6 +322,7 @@ def test_on_cuda_a_chunk_is_what_the_cards_free_memory_holds(optics, monkeypatch
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (int(free), 8 * 2 ** 30))
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: 0)
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device=None: 0)
+    monkeypatch.setattr(problem, "_measured_bytes", lambda *a: None)                # the rule alone
     assert Problem(model, Poisson(), batch, device="cuda").chunk_size == 3
     assert Problem(model, Poisson(), batch, chunk_size=256, device="cuda").chunk_size == 3
     assert Problem(model, Poisson(), batch, chunk_size=2, device="cuda").chunk_size == 2
@@ -391,7 +392,8 @@ def test_every_stop_is_reported_and_a_cancelled_fit_stops_before_it_starts(optic
     problem = Problem(model, Poisson(), batch)
     seen = []
     res = LevenbergMarquardt(max_iter=2).solve(problem, truth, progress=seen.append, cancel=lambda: True)
-    assert res.stop_reason == "cancelled" and res.iterations == 0 and len(seen) == 1
+    assert res.stop_reason == "cancelled" and res.iterations == 0 and seen == []      # not even a first matrix
+    assert res.params is truth and problem.cancel is None
     res = LevenbergMarquardt(max_iter=1, xtol=0.0, tol=0.0).solve(problem, truth)
     assert res.stop_reason == "max_iter" and not res.converged
     res = LevenbergMarquardt().solve(problem, truth)

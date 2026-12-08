@@ -191,6 +191,88 @@ def _from_specs(settings_cls: type, specs: Dict[str, "ParamSpec"],
         return settings_cls()          # a value the class refuses costs the map
 
 
+#: the field a plugin's settings carry for which layer it reads (`layer_param`)
+LAYER_FIELD = "use_layer"
+LAYER_TOGETHER = "together"
+
+
+def _layer_choices():
+    """The *layer* field's names before a session narrows them (the panel
+    lists the visible layers, `layer_field_state`)."""
+    return ([("", "first visible layer"), (LAYER_TOGETHER, "all visible layers")]
+            + [(str(i), f"layer {i}") for i in range(1, 10)])
+
+
+def layer_param(default: str = "", help: str = ""):
+    """The *layer* a plugin that reads one table reads: ``""`` the first
+    visible localization layer, ``"together"`` every visible one joined, or a
+    layer's number.  The panel shows it only while more than one localization
+    layer is visible (`layer_field_state`); `Context.on` resolves it."""
+    return param(default, label="layer", kind="layer", choices=_layer_choices,
+                 help=help or ("which layer it reads, when several are shown: "
+                               "all of them together, or one"))
+
+
+def layer_field_state(ctx, specs) -> "FormState":
+    """What the form shows of every *layer* field (``kind="layer"``) in
+    ``specs`` (`Plugin.specs`): hidden unless more than one localization
+    layer is visible, else the visible layers by name, *all visible layers*
+    where the default is it or the field allows it."""
+    state = FormState()
+    session = getattr(ctx, "session", None) if ctx is not None else None
+    names = [name for name, spec in _flat_layer_specs(specs)]
+    if not names:
+        return state
+    layers = list(getattr(session, "layers", None) or [])
+    visible = [(i, l) for i, l in enumerate(layers) if not l.is_image and l.visible]
+    for name in names:
+        state.shown[name] = len(visible) > 1
+        if len(visible) > 1:
+            state.choices[name] = (
+                [(LAYER_TOGETHER, "all visible layers"),
+                 ("", f"first visible ({visible[0][1].name or 'layer ' + str(visible[0][0] + 1)})")]
+                + [(str(i + 1), f"{i + 1}: {l.name}" if l.name else f"layer {i + 1}")
+                   for i, l in visible])
+    return state
+
+
+def _flat_layer_specs(specs, prefix: str = ""):
+    for name, spec in specs.items():
+        sub = getattr(spec, "children", None)
+        if sub:
+            yield from _flat_layer_specs(sub, f"{prefix}{name}.")
+        elif getattr(getattr(spec, "info", None), "kind", "") == "layer":
+            yield f"{prefix}{name}", spec
+
+
+def _on_chosen_layer(method):
+    """``method(ctx, settings, ...)`` with ``ctx`` narrowed to the layer the
+    settings' *layer* field names (`Plugin.__init_subclass__`); unchanged for
+    settings without one."""
+    import functools
+
+    if getattr(method, "_on_chosen_layer", False):
+        return method
+
+    @functools.wraps(method)
+    def wrapped(self, ctx, settings=None, *args, **kwargs):
+        if ctx is None or not hasattr(settings, LAYER_FIELD) \
+                or not isinstance(ctx, Context):
+            return method(self, ctx, settings, *args, **kwargs)
+        narrowed = ctx.on(getattr(settings, LAYER_FIELD))
+        try:
+            return method(self, narrowed, settings, *args, **kwargs)
+        finally:
+            # what the plugin did with the copy is what the caller checks: one
+            # that mapped blinks back to the localizations (Find clusters) says
+            # so on the context it was given (`refuse_grouped_table`)
+            if narrowed is not ctx:
+                ctx.served_grouped = narrowed.served_grouped   # (warnings: one list, shared)
+
+    wrapped._on_chosen_layer = True
+    return wrapped
+
+
 class Selection:
     """Which localizations a plugin should *look at*.
 
@@ -274,7 +356,7 @@ class Context:
                  rois=None, grouping: Optional[str] = None,
                  evaluations: Sequence[Tuple[str, str]] = (),
                  stop=None, writer_finished=None, pinned=None, rows=None,
-                 region_id: Optional[str] = None):
+                 region_id: Optional[str] = None, frame=None):
         self.session = session
         # layer -> {"ungrouped"/"grouped": (locs, selection)}, taken when the
         # session's table was still being appended to (`Session.context`), or
@@ -302,6 +384,11 @@ class Context:
         # which region, when this run is one of a run over many (an ROI's id,
         # a cluster's): set for a cluster too, which has no shape
         self.region_id = region_id
+        # the ROI's own frame (`regions.SiteFrame`) in an ROI of the ROI
+        # manager, else None: its centre and the angle it is shown at, with
+        # `to_site` / `to_data` between it and ``x_nm`` / ``y_nm``.  The
+        # tables carry the same as columns, ``x_site_nm`` / ``y_site_nm``
+        self.frame = frame
         self.site_table = site_table        # the rows evaluation produced
         # (name, evaluator path) of the evaluations a chain has made before
         # this step, oldest first, each name as *results from* spells it
@@ -451,6 +538,91 @@ class Context:
         self.served_grouped = True
         return tables["grouped"]
 
+    def on(self, which) -> "Context":
+        """This context narrowed to what a plugin's *layer* setting chose
+        (`layer_param`): ``""`` the first visible localization layer,
+        ``"together"`` every visible one joined (their selections or'ed over
+        the one table), or a layer's number as text (``"2"``) -- a copy whose
+        `locs`, `selection`, `ungrouped` and `layer` are that.  A plugin that
+        reads only `locs` / `selection` makes its layer explicit with one line,
+        ``ctx = ctx.on(settings.use_layer)``, and reads layer 1 silently no
+        more; a hidden layer is refused (`layer_tables`).  Without a session
+        the context itself."""
+        if self.session is None:
+            return self
+        # looking the layers up is not serving one: the guard against a table
+        # handed back from merged blinks (`refuse_grouped_table`) counts what
+        # the plugin itself asks `table` for, and the layer it runs on as it
+        # shows it never counted
+        served = self.served_grouped
+        try:
+            return self._on(which)
+        finally:
+            self.served_grouped = served
+
+    def _on(self, which) -> "Context":
+        from ..layer_tables import TOGETHER
+        text = "" if which is None else str(which).strip()
+        layers = list(self.session.layers)
+        visible = [i for i, l in enumerate(layers) if not l.is_image and l.visible]
+        if text == "":
+            if not visible:
+                return self
+            choice = visible[0]
+        elif text == TOGETHER:
+            choice = TOGETHER
+        else:
+            try:
+                choice = int(text) - 1
+            except ValueError:
+                raise ValueError(f"layer: the first visible, 'together' or a layer's "
+                                 f"number, not {which!r}") from None
+            if not 0 <= choice < len(layers) or layers[choice].is_image:
+                self.layers(choice)              # refuses, naming the layers there are
+            if not layers[choice].visible:
+                raise ValueError(f"layer {choice + 1} ({layers[choice].name}) is hidden: "
+                                 "show it to measure it")
+        if choice == TOGETHER and len(visible) == 1:
+            choice = visible[0]
+        if choice == TOGETHER and not visible:
+            return self
+        if choice != TOGETHER and choice == self.layer:
+            return self
+        # the kind of table the context works on stays: one built on the
+        # localizations (``grouping = "ungrouped"``, or a script's given
+        # table) keeps them, one that follows the layers takes each as shown
+        on_localizations = self.locs is self._ungrouped[0]
+        out = copy.copy(self)
+        out.served_grouped = self.served_grouped
+        indices = visible if choice == TOGETHER else [choice]
+        mask = np.zeros(len(self._ungrouped[0]), bool)
+        for i in indices:
+            mask |= np.asarray(self.layer_selection(i).mask, bool)
+        first = self.layer_selection(indices[0])
+        names = " + ".join(layers[i].name or f"layer {i + 1}" for i in indices)
+        out.layer = indices[0]
+        out._ungrouped = (self._ungrouped[0],
+                          Selection(mask, layer=indices[0], roi=first.roi, name=names)
+                          if len(indices) > 1 else first)
+        if on_localizations:
+            out.locs, out.selection = out._ungrouped
+        elif choice == TOGETHER:
+            (joined,) = self.layers(TOGETHER)
+            out.locs, out.selection = joined.table, joined.selection
+        else:
+            out.locs, out.selection = self.table(choice)
+        return out
+
+    def layers(self, which="each", min_n: int = 0, purpose: str = ""):
+        """What to measure, as `layer_tables.LayerTable` s: each visible
+        localization layer as it shows it (``"each"``), their selections joined
+        (``"together"``), or one layer by its place (0 for layer 1) -- grouped
+        or not as this context's plugin asks.  The context's own selection
+        without a session.  ``min_n`` leaves out a thinner layer, said.  The
+        one walk over the layers: `smappy.layer_tables`."""
+        from ..layer_tables import layer_tables
+        return layer_tables(self, which, min_n, purpose)
+
     def layer_selection(self, layer: int,
                         without: Tuple[str, ...] = ()) -> "Selection":
         """Layer ``layer``'s selection over the ungrouped table (`ungrouped`).
@@ -562,13 +734,32 @@ class Plot:
     # on the window's *All* page, which is made when two or more are; off
     # for a figure that is already a page of everything
     summary: bool = True
+    # what the figure's own ticks show or hide, by label, each on or off to
+    # start with: the figure tab shows them beside its toolbar and draws
+    # again when one is clicked, without running anything (a layer of a
+    # figure is not a setting: flipping it should cost a redraw, not a run).
+    # `draw` then takes them as ``switches={label: on}``; a saved figure, a
+    # page of all, a script take these defaults
+    switches: Dict[str, bool] = field(default_factory=dict)
+    # A movie the figure is (`track_summary.Movie`: ``n``, ``frame(k)`` as
+    # 8-bit RGB, ``label(k)``, ``fps``, ``write(path, fps, quality)``): the
+    # window plays it at its own pixels instead of drawing, with a slider and
+    # *Save movie...* (`gui/movie_player.py`); `draw` is still what a saved
+    # figure, a page of all and a batch take -- a still of it.
+    movie: Any = None
+    # For a figure whose arrangement follows its size (`figure_layout.best_grid`):
+    # ``relayout(figure)`` says which arrangement this size gets, and the window
+    # draws the figure again when a resize changes it.  None: drawn once.
+    relayout: Optional[Callable] = None
 
-    def draw_into(self, figure) -> None:
-        """Draw into a cleared figure, or into a subfigure of a page."""
-        if self.panels <= 1:
-            self.draw(figure.subplots())
+    def draw_into(self, figure, switches: Optional[Dict[str, bool]] = None) -> None:
+        """Draw into a cleared figure, or into a subfigure of a page;
+        ``switches`` the figure's ticks as they stand (default: as declared)."""
+        target = figure.subplots() if self.panels <= 1 else figure
+        if self.switches:
+            self.draw(target, switches={**self.switches, **(switches or {})})
         else:
-            self.draw(figure)
+            self.draw(target)
 
 
 def _as_plot(plot, name: str = "") -> Plot:
@@ -740,6 +931,10 @@ class FormState:
       past.  A hidden field keeps its value, as a greyed one does, so it
       cannot change what a run does; what can change a run is shown.
     * ``keys`` -- settings shown again at the top, ``{dotted name: label}``.
+    * ``run_label`` -- what the Run button says, for a plugin whose run does
+      one of two things the table decides: *Pixel equalisation* reads
+      *Correct* on a table it has not moved and *Revert* on one it has, so
+      the button says what a click will do.  Empty: the panel's own text.
     """
     hints: Dict[str, Any] = field(default_factory=dict)
     active: Dict[str, bool] = field(default_factory=dict)
@@ -755,6 +950,7 @@ class FormState:
     # ones it is about, and the rest stay folded below.  Editing one edits
     # the setting itself.  Empty leaves the form without such a section.
     keys: Dict[str, str] = field(default_factory=dict)
+    run_label: str = ""
 
     def under(self, key: str, title: str = "", settings: Any = None) -> "FormState":
         """This state as part ``key`` of a larger form -- a chain's step: the
@@ -822,6 +1018,24 @@ class Result:
     # `data` and the figures are for the run that made them.
     values: Dict[str, Any] = field(default_factory=dict)
     arrays: Dict[str, Any] = field(default_factory=dict)
+    # Shapes the run draws over its region, in the file's nm: a fitted
+    # circle, a track's axis, step positions, a fitted blur's band --
+    # ``{"kind": "line" | "points" | "circle" | "polygon", "points": [[x, y],
+    # ...], "radius": r (a circle), "label": text}`` each; a polygon, at
+    # least three corners, closed and shaded.  Kept with the region's
+    # results and drawn over the ROI image in the ROI manager
+    # (`overlay_shapes`); a picture only: nothing
+    # is measured from them and nothing about the ROI changes.  To make one
+    # the ROI's own line, *Write results* (to the ROIs).
+    overlays: List[Dict[str, Any]] = field(default_factory=list)
+    # What the run proposes the region's ROI should be, as values ready to
+    # take: ``{"angle": deg, "centre": [x, y], "range:<attribute>": [lo, hi],
+    # "line:<name>": [[x0, y0], [x1, y1]], "keyword:<list>": word}`` -- the
+    # keys `ROI.set_by` names properties by.  Kept with the region's results
+    # (`proposal_values`) and taken only when someone applies them: the
+    # Regions tab's *Apply*, or *Apply proposals to ROIs* in a chain.  A
+    # measurement never changes its ROI by itself.
+    proposals: Dict[str, Any] = field(default_factory=dict)
     settings: Any = None                    # what was actually used
     # more for the log entry, beside the path, the text and the settings: a
     # chain puts its steps here, so the history shows what each one did
@@ -853,7 +1067,7 @@ class Result:
     # (`Session.set_layer_configs`): the Render tab's work done by a plugin
     # (`Analysis/Process/Layers`).
     layers: Optional[List[Dict[str, Any]]] = None
-    # Columns this run renamed, ``{old: new}`` (*Edit columns*): each
+    # Columns this run renamed, ``{old: new}`` (*Edit attributes*): each
     # layer's filter bound and colour column follow (`Session.apply`).
     renamed_columns: Dict[str, str] = field(default_factory=dict)
     # The ROIs this run added to the ROI manager's project (a segmenter: in
@@ -880,10 +1094,6 @@ class Result:
     # ``(name, plugin path)`` of the evaluations this run left on the
     # regions, so that a later step of a chain reads them without asking.
     evaluations: Sequence[Tuple[str, str]] = ()
-    # Images moved, ``{layer index: placement}`` (`ImageData.placement`, a
-    # 3x3 affine in nm): Transform's image target.  One undo step with the
-    # table, logged as a table change is.
-    placements: Dict[int, Any] = field(default_factory=dict)
     # New image layers (`ImageData`), each added as a source and a layer of
     # its own after the others: Process image's result.  Not a table change,
     # so not an undo step nor logged; the layer is removed like any other.
@@ -891,6 +1101,10 @@ class Result:
     # Images to keep as sources an image layer can show, without a layer
     # each (`Session.add_source`): the confocal channels of an `.msr`.
     image_sources: Sequence = ()
+    # ``(original, new)`` image pairs: every layer showing the original shows
+    # the new one instead, at the same plane -- Transform's moved image, which
+    # is what that layer was for.  The new one is among the sources above.
+    images_replaced: Sequence = ()
     # Named transformations to keep in the session's list,
     # ``{name: Transformation}`` (`Session.transformations`): Transform's
     # *keep as*, and what Register layers measures.
@@ -1001,20 +1215,51 @@ class Plugin:
     # A window of the GUI's that this plugin opens instead of running: the
     # panel's button becomes *Open* and hands the settings to whatever the
     # GUI registered under this name (`Session.window_openers`).  For a tool
-    # that is interactive through and through -- the bead calibration, with
+    # that is interactive through and through -- the PSF calibration, with
     # its bead table -- and which a form and a Run button cannot be; the
     # plugin is what lets it sit in a tab, and it imports no Qt to do so.
     window: Optional[str] = None
-    # More buttons beside *Open*, each ``(label, window)``: another window of
-    # the GUI's, opened the same way.  *Load*'s *Add* is the window's File >
-    # Open adding rather than replacing.
+    # A step for chains, batches and the assistant only: the GUI does the same
+    # by hand another way -- File > Save, the Regions tab's *Apply* and
+    # *Region filter*, the Render tab's layers -- so the plugin is left out of
+    # the Plugins menu and the chooser that pins or opens plugins, and offered
+    # where a chain's steps are picked.  Read off the class by the scan
+    # (`discovery.PluginRef.chain_only`), so it must be a plain literal.
+    chain_only: bool = False
+    # A launcher whose window is where its settings are set by hand, and whose
+    # `run` makes the same thing without it: the panel shows the launcher alone,
+    # as for one with nothing to set, and the settings are for a run with no
+    # window -- the assistant's `run_plugin`, a chain, a batch, a script.  The
+    # bead and the PSF calibration: their windows set everything a form would
+    # ask twice.
+    form_in_window: bool = False
+    # More buttons beside *Open* (or *Run*), each ``(label, window)``: another
+    # window of the GUI's, handed the form's settings as *Open* hands them.
+    # *Load*'s *Add* is the window's File > Open adding rather than
+    # replacing; *Save stack*'s *Play* plays its settings in the Render tab's
+    # player.  A launcher with nothing to set has these and *Open* in its
+    # section's title bar, and no section to unfold.
     window_buttons: Tuple[Tuple[str, str], ...] = ()
+    # A launcher with settings whose buttons stand in the title bar all the
+    # same, its section unfolding to its settings: *Load*, whose *Open* and
+    # *Add* are clicked every day and whose *columns* almost never.
+    buttons_in_title: bool = False
     # Buttons inside a part of the form, each ``(part, label, path)``: the
     # plugin at ``path`` run on the session with that part's settings, as if
     # it had been run from its own panel -- logged and undone under its name.
     # A fitter's *after the fit*, whose steps one forgot to tick, run on the
     # table without fitting again.
     part_runs: Tuple[Tuple[str, str, str], ...] = ()
+    # Buttons at the foot of a part that open a window of the GUI's, each
+    # ``(part, label, window)``, the window by its name in
+    # `Session.window_openers` and handed the form's settings as
+    # `window_buttons` are: where the window belongs to one part, the DECODE
+    # fitter's *PSF model* and its *Train a model...*.
+    part_windows: Tuple[Tuple[str, str, str], ...] = ()
+    # The parts whose *more* holds the *limit resources* tick
+    # (`smappy.resources`): a setting of the computer, never of the plugin, shown
+    # where a long run is set up -- the fitters' *source*.  Not in the settings.
+    share_switch: Tuple[str, ...] = ()
 
     def __init_subclass__(cls, **kwargs):
         # At definition, not at the first run: a dropped-in plugin that does
@@ -1031,6 +1276,15 @@ class Plugin:
         # lose its tick without a word
         if "live" in cls.__dict__:
             raise TypeError(f"{cls.__qualname__}: `live` is `follow_roi` now")
+        # a plugin whose settings carry a *layer* field (`layer_param`) reads
+        # the layer it names: its run, preview and preflight are handed the
+        # context narrowed to it (`Context.on`), so the plugin's own code reads
+        # `ctx.locs` / `ctx.selection` as before and none of them reads
+        # layer 1 without saying so -- one wrapper here rather than a line in
+        # every run, where one forgotten would read layer 1 again
+        for method in ("run", "preview", "preflight"):
+            if method in cls.__dict__:
+                setattr(cls, method, _on_chosen_layer(cls.__dict__[method]))
 
     def run(self, ctx: Context, settings) -> Result:
         """Do the work.
@@ -1091,6 +1345,22 @@ class Plugin:
         """Whether a run with ``settings`` hands back a `ColumnRecipe`, and so
         can change a table a fit is still appending to.  False by default."""
         return False
+
+    def writes(self, ctx: Optional[Context], settings) -> List[Tuple[str, Path]]:
+        """The files a run with ``settings`` will write, as ``(field, path)``: the field a new name
+        goes into when the file exists and the user would rather keep it (`smappy.overwrite`).
+
+        By default every file field (``kind="save_file"``) that holds a path.  A plugin that fills
+        an empty one itself -- a fit's ``<acquisition>_locs.hdf5`` -- says so here, so that the
+        file is asked about before it is replaced, as one typed would be."""
+        from ..batch import _flat_specs
+        values = settings_values(settings)
+        out = []
+        for name, spec in _flat_specs(self.specs()).items():
+            value = values.get(name)
+            if spec.info.kind == "save_file" and isinstance(value, str) and value.strip():
+                out.append((name, Path(value).expanduser()))
+        return out
 
     def preflight(self, ctx: Context, settings):
         """Anything to put to the user before `run` starts, or None to start.
@@ -1233,15 +1503,64 @@ def register(path: str):
     return wrap
 
 
+#: the entry point group an installed package names its folder of plugin
+#: files in: ``locmofit = "locmofitpy.smappy_plugin"``.  A folder, a root
+#: as `config.plugin_roots` lists them -- not a plugin object, which
+#: discovery never imports to find
+ENTRY_POINT_GROUP = "smappy.plugin_roots"
+
+
+def package_roots() -> Tuple[List[Tuple[str, Path]], List[Diagnostic]]:
+    """The plugin folders installed packages declare (`ENTRY_POINT_GROUP`),
+    and what is wrong with the ones that cannot be found.
+
+    Found without importing the package: LocMoFitPy's imports JAX, a second
+    at every start for a plugin perhaps never used.  `find_spec` of the
+    top-level name locates it without running it, and the rest of the
+    dotted path is a folder inside it.  An entry point whose package is
+    gone (uninstalled, its metadata left behind) is a diagnostic, as a
+    plugin file that does not parse is, never an error that stops the scan.
+    """
+    import importlib.util
+    from importlib.metadata import entry_points
+    found: List[Tuple[str, Path]] = []
+    problems: List[Diagnostic] = []
+    try:
+        points = entry_points(group=ENTRY_POINT_GROUP)
+    except TypeError:                    # Python 3.9: no selection by group
+        points = entry_points().get(ENTRY_POINT_GROUP, [])
+    for point in points:
+        dist = getattr(getattr(point, "dist", None), "name", None) or point.name
+        top, *rest = point.value.split(".")
+        try:
+            spec = importlib.util.find_spec(top)
+        except (ImportError, ValueError):
+            spec = None
+        if spec is None or not spec.submodule_search_locations:
+            problems.append(Diagnostic(Path(point.value), (
+                f"the package {dist} names its plugins {point.value!r} "
+                f"({ENTRY_POINT_GROUP}), but {top!r} is not installed")))
+            continue
+        folder = Path(list(spec.submodule_search_locations)[0]).joinpath(*rest)
+        found.append((f"package {dist}", folder))
+    return found, problems
+
+
 def roots() -> List[Tuple[str, Path]]:
-    """Where to look, in priority order: the shipped plugins, the user's own
-    folder (`config.user_plugin_dir`), then the folders the preferences list.
+    """Where to look, in priority order: the shipped plugins, the folders
+    installed packages declare (`package_roots`), the checkout's
+    `user_plugins` folder when present, the user's own folder
+    (`config.user_plugin_dir`), then the folders the preferences list.
 
     A later root wins a collision, so a user can shadow a shipped plugin by
-    putting their own at the same path.
+    putting their own at the same path -- or a package's, with a folder of
+    their own or a developer's checkout named in the preferences.  A folder
+    listed twice (a package's that `smappy_setup` also wrote into the
+    preferences, or one reached through a symlink) is kept at its first
+    place only: scanned twice, its files would be said to shadow themselves.
     """
     from .. import config
-    found = [("builtin", BUILTIN_ROOT)]
+    found = [("builtin", BUILTIN_ROOT), *package_roots()[0]]
     # An editable checkout keeps its extensions under version control. This
     # is relative to the imported package, never the process working folder.
     checkout = Path(__file__).resolve().parents[3]
@@ -1251,7 +1570,13 @@ def roots() -> List[Tuple[str, Path]]:
     found.append((USER_ROOT, config.user_plugin_dir()))
     for directory in config.plugin_roots():
         found.append((str(directory), directory))
-    return found
+    seen, out = set(), []
+    for label, directory in found:
+        key = Path(directory).expanduser().resolve()
+        if key not in seen:
+            seen.add(key)
+            out.append((label, directory))
+    return out
 
 
 def chains_dir() -> Path:
@@ -1275,6 +1600,7 @@ def discover(force: bool = False) -> Dict[str, PluginRef]:
     if _SCANNED and not force:
         return _REFS
     _REFS, _PROBLEMS = scan(roots(), chain_roots())
+    _PROBLEMS = package_roots()[1] + _PROBLEMS
     _SCANNED = True
     return _REFS
 
@@ -1290,8 +1616,69 @@ def problems() -> List[Diagnostic]:
     return list(_PROBLEMS)
 
 
+def _image_tags_values(values: Dict[str, Any]) -> Dict[str, Any]:
+    """*Plot image tags*' settings as Time Course's (`time_course.image_tags_values`),
+    imported only when a saved file names it."""
+    from .time_course import image_tags_values
+    return image_tags_values(values)
+
+
+def _region_statistics_values(values: Dict[str, Any]) -> Dict[str, Any]:
+    """*Id statistics*' settings as Region statistics' (`moved_settings`)."""
+    from .region_statistics import moved_settings
+    return moved_settings(values)
+
+
+#: Plugins merged into another, by their old path: the new path, where its
+#: settings the old ones are now -- the name of a part, a map from each old
+#: name to its new one (an old setting it leaves out is dropped), or a
+#: function turning the old values into the new where they do not map one to
+#: one -- and the settings that choose it.  A chain step, a pinned plugin or a
+#: log naming an old path is read as the new one (`moved`), so what was saved
+#: keeps working.
+MOVED: Dict[str, Tuple[str, Any, Dict[str, Any]]] = {
+    "Analysis/Regions/Regions to attribute": (
+        "Analysis/Regions/Write results", "localizations", {"to": "localizations"}),
+    "Analysis/Regions/ROIs from results": (
+        "Analysis/Regions/Write results", "rois", {"to": "rois"}),
+    # *Plot image tags*, merged into Time Course: its tags as tag series
+    "Analysis/Process/Image Tags": (
+        "Analysis/Measure/Time Course", _image_tags_values, {}),
+    # its *bins* (a count from smallest to largest) has no counterpart:
+    # Histogram's bins are a width, or found from the values
+    "Analysis/Regions/Summarize/Histograms": (
+        "Analysis/Measure/Histogram", {"fields": "column", "evaluation": "evaluation"},
+        {"source": "regions"}),
+    # *Id statistics*, which measures the ROIs too since 2026-11
+    "Analysis/Measure/Id statistics": (
+        "Analysis/Measure/Region statistics", _region_statistics_values, {}),
+}
+
+
+def moved(path: str, values: Optional[Dict[str, Any]] = None
+          ) -> Tuple[str, Optional[Dict[str, Any]]]:
+    """``(path, values)`` as the plugin now is: an old path (`MOVED`) becomes
+    the new one, its values put under their part, renamed, or translated by
+    its function.  Anything else unchanged."""
+    if path not in MOVED:
+        return path, values
+    new, part, fixed = MOVED[path]
+    out = dict(fixed)
+    if callable(part):
+        out.update(part(dict(values or {})))
+        return new, out
+    for key, value in (values or {}).items():
+        if isinstance(part, dict):
+            if key in part:
+                out[part[key]] = value
+        else:
+            out[f"{part}.{key}"] = value
+    return new, out
+
+
 def get(path: str) -> Type[Plugin]:
     """The plugin class at ``path``, importing its module the first time."""
+    path = MOVED[path][0] if path in MOVED else path
     if path in _REGISTRY:
         return _REGISTRY[path]
     ref = discover().get(path)

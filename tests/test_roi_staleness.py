@@ -108,7 +108,7 @@ def test_re_evaluating_runs_the_stale_step_and_copies_the_rest_forward():
     after = run["records"][ids[0]]["steps"]
     assert after["Localization Statistics"] == before           # copied, not run again
     assert after["photons"]["signature"] != photons["signature"]  # run again
-    assert after["photons"]["values"]["mean_precision_nm"] == 11.0
+    assert after["photons"]["values"]["precision_mean_nm"] == 11.0
     assert not project.needs_evaluation()
     assert len(project.results()) == 2
 
@@ -119,12 +119,12 @@ def test_one_site_reuses_what_is_current_and_says_what_it_ran():
     project.evaluate()
     record, results, _ = project.evaluate_one(ids[0], reuse=True)
     assert results["Localization Statistics"] is None           # kept, so nothing to draw
-    assert record["steps"]["Localization Statistics"]["values"]["n_localizations"] == 4
+    assert record["steps"]["Localization Statistics"]["values"]["n_locs"] == 4
 
     project.block.steps[0].values = {"bins": 50}
     record, results, _ = project.evaluate_one(ids[0], reuse=True)
     assert results["Localization Statistics"] is not None       # stale, so it ran
-    assert record["steps"]["Localization Statistics"]["values"]["mean_precision_nm"] == 11.0
+    assert record["steps"]["Localization Statistics"]["values"]["precision_mean_nm"] == 11.0
 
 
 def test_a_figure_can_be_asked_for_even_when_the_numbers_are_current():
@@ -189,3 +189,36 @@ def test_the_region_steps_re_run_only_what_changed(tmp_path):
     assert "2 ROI(s) to measure" in window.status.text()
     window.run()
     assert not project.needs_evaluation()
+
+
+# ------------------------------------------------- a draft, before Add
+
+def test_a_draft_is_measured_without_storing_and_add_keeps_what_it_measured():
+    project, ids = a_project(rois=(0, 1000, 2000))
+    source = project.rois[ids[0]].file_id
+    project.rois.pop(ids[2])                         # the third place, not yet an ROI
+    tables, numbers = dict(project.tables), project.next_number
+    draft = project.draft_roi(source, [2000, 0])
+    record, results = project.measure_draft(draft)
+    values = record["steps"]["Localization Statistics"]["values"]
+    assert values and results["Localization Statistics"] is not None
+    # nothing kept: no ROI, no table, no number used, no run logged
+    assert draft.id not in project.rois and project.tables == tables
+    assert project.next_number == numbers and not project.runs
+    # added where it was drafted, the draft's record is its result: current,
+    # so selecting it runs nothing
+    roi = project.add_roi(source, [2000, 0])
+    assert project.adopt_draft(roi.id, record) == ["Localization Statistics"]
+    assert states(project, roi.id) == {"Localization Statistics": "current"}
+    _, _, ran = project.evaluate_one(roi.id, reuse=True, store=True)
+    assert ran == []
+    assert project.entries(roi.id)["Localization Statistics"][0]["values"] == values
+
+
+def test_a_draft_record_is_not_kept_for_an_roi_added_elsewhere():
+    project, ids = a_project()
+    source = project.rois[ids[0]].file_id
+    record, _ = project.measure_draft(project.draft_roi(source, [0, 0]))
+    moved = project.add_roi(source, [300, 0])
+    assert project.adopt_draft(moved.id, record) == []
+    assert states(project, moved.id) == {"Localization Statistics": "missing"}

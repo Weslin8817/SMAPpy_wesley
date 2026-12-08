@@ -45,7 +45,10 @@ def main(argv=None) -> int:
     utf8_streams(sys.stdout, sys.stderr)
     import matplotlib
     matplotlib.use("Agg")          # no window, ever: this runs as a subprocess
-    p = argparse.ArgumentParser(prog="smappy-batch", description=__doc__,
+    from .. import resources
+    resources.apply()              # the machine's tier (`resources`): limited or not
+    from . import command_name
+    p = argparse.ArgumentParser(prog=command_name("smappy-batch"), description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="command", required=True)
     r = sub.add_parser("run", help="run a job")
@@ -106,7 +109,8 @@ def main(argv=None) -> int:
         return _watch(args, emit)
     try:
         job = batch.read_job(args.job)
-        report = batch.run(job, limit=args.limit, force=args.force, emit=emit)
+        with resources.job():      # all of a batch is long work: limited by the tier
+            report = batch.run(job, limit=args.limit, force=args.force, emit=emit)
     except (ValueError, OSError) as error:
         for line in str(error).splitlines():
             emit("ERROR", line)
@@ -116,7 +120,7 @@ def main(argv=None) -> int:
 
 def _watch(args, emit) -> int:
     import signal
-    from .. import batch
+    from .. import batch, resources
 
     def interrupt(*_):
         raise KeyboardInterrupt
@@ -124,8 +128,9 @@ def _watch(args, emit) -> int:
     signal.signal(signal.SIGTERM, interrupt)
     try:
         job = batch.read_job(args.job)
-        batch.watch(job, settle=args.settle, poll=args.poll, force=args.force,
-                    stop=batch.stop_on_stdin(), emit=emit)
+        with resources.job():      # all of a batch is long work: limited by the tier
+            batch.watch(job, settle=args.settle, poll=args.poll, force=args.force,
+                        stop=batch.stop_on_stdin(), emit=emit)
     except (ValueError, OSError) as error:
         for line in str(error).splitlines():
             emit("ERROR", line)

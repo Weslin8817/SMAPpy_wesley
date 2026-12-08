@@ -2,14 +2,17 @@
 
 > **Snapshot of 2026-10-11, before the regions restructuring.**  The current
 > state is in `SMAP_porting_list.xlsx` (column *Update 2026-10-14*) and
-> `SMAP_porting_plan.md`.
+> `SMAP_porting_plan.md`.  The live list, one row per SMAP plugin with its state,
+> decision and comments, is the artifact page
+> [SMAP Porting List](https://claude.ai/artifact/Ckr2GE9pyzsjthFCsivDmy)
+> (status checked against the code 2026-11-08); the marks below are not kept up.
 
 A list to make choices from, not a plan.  Compiled 2026-10-11 from `jries/SMAP`
 (`plugins/`, 345 plugin files, plus `fit3Dcspline`, `LocMoFit` and the GUI) and
 smappy at `origin/main` (`eeae43b`).
 
 **Status:** ✅ in smappy · ◐ partly, or done another way · ✗ missing ·
-⊘ left out on purpose (NOTES.md says why)
+⊘ left out on purpose (docs/NOTES.md says why)
 **Suggestion:** **P1** port soon · **P2** worth porting · **P3** only if someone
 asks · **skip** project-specific, superseded or dead
 **Effort:** S = a day or less · M = a few days · L = a week or more (with page and tests)
@@ -52,7 +55,7 @@ retired October 2026: `git show 0164d42:src/smappy/uipsf/runner.py`) instead of 
 ## 1. Localization (fitting workflow)
 
 SMAP's `WorkflowModules` are replaced by `pipeline.py` + `plugins/fit.py`; the
-module chain itself is ⊘ (NOTES.md, "No module chain").
+module chain itself is ⊘ (docs/NOTES.md, "No module chain").
 
 | SMAP | does | smappy | suggestion |
 |---|---|---|---|
@@ -70,7 +73,7 @@ module chain itself is ⊘ (NOTES.md, "No module chain").
 | `MLE_global_spline` | multi-channel global fit | ✅ 2C (Gaussian and spline) | – |
 | `MLE_4Pi`, `Loader4PiMat`, `Channeldrift4Pi`, `RegisterLocs4Pi`, `Phase2z4Pi` | 4Pi | ✗ | skip unless 4Pi data comes back into use (L). |
 | `iterativeMDfitter` | multi-emitter-aware single fitter | ✗ | **P3**, M – for medium density; DECODE is the better answer. |
-| `DECODE_fitting`, `Loader_decode`, `DECODE_training_estimates` | deep-learning localization | ✗ | **P2**, M – run DECODE in its own Python (external worker + import of its output). Don't port the training glue as is. |
+| `DECODE_fitting`, `Loader_decode`, `DECODE_training_estimates` | deep-learning localization | ✗ | **P2**, L – one modular torch framework for DECODE, DECODE-Plex and 4Pi inside smappy, the plan in `docs/decode.md`.  First the published DECODE (one channel) ported into smappy as a proof of concept, prefit (`DECODE_training_estimates`) to inference (§9); then the new framework: DECODE's code taken where it is small and not suspected, new where it must be tuned; benchmarked against DECODE, DECODE-Plex and the CRLB, not made equivalent to them. Don't port the training glue as is. |
 | `deepSMLM`, `TrainDeepSMLM`, `FalconHD2D` | other high-density localizers | ✗ | skip |
 | `RadialSymmetry2D/3D` | fast non-MLE localizer | ✗ | **P3**, S – nice for beads/tracking; not for SMLM precision. |
 | `usePeakfinder`, `pushLocs` | pass positions through | n/a | skip |
@@ -208,7 +211,7 @@ module chain itself is ⊘ (NOTES.md, "No module chain").
 | `SimpleTracking` | link locs into tracks | ✗ | **P2**, S–M – reuse `group.py`'s linking (it is the same nearest-neighbour link with larger radius/gap); write `track_id`. |
 | `AnalyzeSPT`, `DisplaySingleTrack`, `Single_tracking_analysis` | MSD, diffusion coefficients, jump distances, track viewer | ✗ | **P2**, M – MSD and jump-distance fit per track and pooled; track overlay in the render view. |
 | `uTrack` | external uTrack | ✗ | skip |
-| `Dual_tracking_analysis(_old)`, `Tracks_to_movie`, MINFLUX `Segment_*tracks`, `MotorPAINT`, `StepsMINFLUX*` | co-tracking, MINFLUX steps | ✗ | skip (project code) – revisit if MINFLUX tracking is a focus. |
+| `Dual_tracking_analysis(_old)`, `Tracks_to_movie`, MINFLUX `Segment_*tracks`, `MotorPAINT`, `StepsMINFLUX*` | co-tracking, MINFLUX steps | ✗ | requested 2026-11: packages E and F of `docs/survey/minflux-overview.md`. |
 
 ## 12. ROI manager
 

@@ -1,6 +1,6 @@
 ---
-version: "4"
-covers: [smappy.plugins.simulate.Simulate.run, smappy.plugins.simulate.Simulate.describe, smappy.plugins.simulate.preset_values, smappy.plugins.simulate.component_state, smappy.simulate.scene.scene_truth, smappy.simulate.scene.active, smappy.simulate.scene.photophysics, smappy.simulate.scene.component_labels, smappy.simulate.scene.motion, smappy.simulate.structure.Structure.sample, smappy.simulate.structure._placements, smappy.simulate.kinetics.label, smappy.simulate.kinetics.blink, smappy.simulate.kinetics.off_time_for, smappy.simulate.kinetics.expected_blinks, smappy.simulate.kinetics._spread, smappy.simulate.kinetics.emission, smappy.simulate.localizations.drift_trace, smappy.simulate.localizations.localizations, smappy.simulate.localizations.mortensen, smappy.simulate.localizations.close_groups, smappy.simulate.camera.render, smappy.simulate.camera.camera_truth, smappy.simulate.camera.astigmatic_sigmas, smappy.simulate.source.write_recipe, smappy.simulate.source.dual_of, smappy.simulate.camera.split_layout, smappy.simulate.camera.psf_problem, smappy.simulate.camera.fourpi_model, smappy.simulate.camera.closed_form_fourpi, smappy.simulate.camera.cavity_phases, smappy.simulate.source.fourpi_path, smappy.fourpi.add_frames]
+version: "5"
+covers: [smappy.plugins.simulate.Simulate.run, smappy.plugins.simulate.Simulate.describe, smappy.plugins.simulate.preset_values, smappy.plugins.simulate.component_state, smappy.simulate.scene.scene_truth, smappy.simulate.scene.active, smappy.simulate.scene.photophysics, smappy.simulate.scene.component_labels, smappy.simulate.scene.motion, smappy.simulate.structure.Structure.sample, smappy.simulate.structure._placements, smappy.simulate.kinetics.label, smappy.simulate.kinetics.blink, smappy.simulate.kinetics.off_time_for, smappy.simulate.kinetics.expected_blinks, smappy.simulate.kinetics._spread, smappy.simulate.kinetics.emission, smappy.simulate.localizations.drift_trace, smappy.simulate.localizations.localizations, smappy.simulate.localizations.mortensen, smappy.simulate.localizations.close_groups, smappy.simulate.camera.render, smappy.simulate.camera.camera_truth, smappy.simulate.camera.astigmatic_sigmas, smappy.simulate.source.write_recipe, smappy.simulate.source.dual_of, smappy.simulate.camera.split_layout, smappy.simulate.camera.psf_problem, smappy.simulate.camera.fourpi_model, smappy.simulate.camera.closed_form_fourpi, smappy.simulate.camera.cavity_phases, smappy.simulate.source.fourpi_path, smappy.fourpi.add_frames, smappy.simulate.camera.spline_for, smappy.simulate.molecules.molecule_component, smappy.simulate.molecules.make_paths, smappy.simulate.molecules.segments, smappy.simulate.molecules.mean_bound_s, smappy.simulate.molecules.walking_share, smappy.simulate.camera.background_plan, smappy.simulate.camera.lit_maps, smappy.simulate.cell.Footprint, smappy.simulate.cell.disc, smappy.simulate.camera.background_map, smappy.simulate.camera.defocused_sigma, smappy.simulate.camera.dual_transformation]
 ---
 
 ## What it does
@@ -9,7 +9,8 @@ To test an analysis you need data where the answer is known.  This plugin
 makes such data: a **scene** of one or more **components** -- a structure
 such as nuclear pores or filaments, labels spread evenly as a background or
 as particles that diffuse, fiducial beads -- each labelled, blinking the way
-a dye does, in a colour of its own.  It gives the **localizations** a fit
+a dye does, in a colour of its own -- or **molecules that bind, move and
+leave**, as motor proteins in a cell do.  It gives the **localizations** a fit
 would have produced, or the raw **camera frames** for a fitter to fit --
 on one camera, or on a **split camera**, each molecule in two halves of the
 chip, for the two-colour fit.
@@ -37,12 +38,13 @@ Use it to:
   where the molecules really were -- with
   [Ground Truth](plugin:Analysis/Measure/Ground Truth).
 
-It is a model, not a microscope.  The background is flat, the spot is a
-Gaussian (or a measured [PSF](plugin:Panels/Glossary), point spread function:
-the image one molecule makes on the camera), the dye has one on-state and
-one off-state, and a moving molecule is drawn where it is at its frame,
-without motion blur.  What it tests is whether an analysis gets back what
-was put in.
+It is a model, not a microscope.  The spot is a Gaussian (or a measured
+[PSF](plugin:Panels/Glossary), point spread function: the image one molecule
+makes on the camera), the dye has one on-state and one off-state, and the
+background is flat unless asked to vary.  A diffusing label of a structure
+component is drawn where it is at its frame; only molecules (step 8b) are
+smeared over the exposure.  What it tests is whether an analysis gets back
+what was put in.
 
 ## How it works
 
@@ -110,6 +112,14 @@ one is also an example of the syntax:
   two rings 50 nm apart in z, radius 53.7 nm
   ([Thevathasan et al. 2019](https://doi.org/10.1038/s41592-019-0574-9)),
   two pores per µm², each turned at random.
+* **origami** -- rectangular [DNA origami](plugin:Panels/Glossary) with
+  12 docking sites on a 20 nm grid, 4 × 3, one per µm², flat and turned at
+  random in the plane, at least 300 nm apart: the test sample of
+  [DNA-PAINT](plugin:Panels/Glossary)
+  ([Schnitzbauer et al. 2017](https://doi.org/10.1038/nprot.2017.024)).  The
+  preset *DNA-PAINT origami (20 nm grid)* images it as DNA-PAINT does:
+  binding events about 5 frames long, some 13 per site, bright, and no
+  bleaching -- the imager strands come back.
 * **filaments** -- 40 straight filaments, 3 µm long, placed and turned at
   random.
 * **pie** -- a resolution star after ThunderSTORM's
@@ -289,6 +299,89 @@ for ax in (left, right):
     ax.tick_params(labelsize=7)
 ```
 
+**8b. Molecules that bind, move and leave**, a component whose *labels* are
+*molecules*: what a widefield movie of motor proteins in a cell shows, the
+benchmark for tracking them (the preset *Kinesin tracking (two colours)*).
+Such a component is one class of molecules, set in its *molecules* part
+instead of labelling, photophysics and motion:
+
+* *density* molecules are bound in a frame on average.  Those bound at the
+  start are there in frame 0; the others land at a steady rate, so the
+  number stays the same.  A molecule lands at a point drawn evenly along the
+  cell's *filaments* (microtubules) or *tubes* (endoplasmic reticulum), or
+  anywhere on the membrane at the coverslip;
+* *motion* says what it does while bound.  A *walking* molecule moves along
+  its track at a *speed* of its own (*std* between molecules), toward the end
+  the track grew to, pauses -- it is then *stuck* -- at the *pause rate* and
+  walks on at the *resume rate*.  The speeds are a gamma distribution, so
+  none is negative and few crawl.  At its track's end it waits there, stuck.
+  A *stuck* molecule stays put; a *diffusing* one wanders with *D* along its
+  track or on the membrane; a *cytosolic* one diffuses through the whole cell
+  in 3D, the haze of fast molecules that never make a clean spot;
+* it leaves at *detachment* (per second) while walking or diffusing and at
+  *detachment, stuck* while paused or stuck: two rates, since they need not
+  be equal;
+* each molecule has *label sites* (2 for a dimer), each carrying colour 1's
+  dye with *colour 1 per site*, colour 2's with *colour 2 per site*, else
+  none.  With a low labelling most molecules show one colour, some both, and
+  those with none are not drawn.  Each dye has *photons* per frame of its
+  colour and bleaches after a random number of the frames it was excited in
+  (*bleaching*, the mean).  Two dyes of one colour are one spot twice as
+  bright, until one bleaches;
+* every molecule is followed through the exposure in *blur steps*, and its
+  spot drawn at each step it was bound in, so a fast one is a smear and one
+  that lands mid-frame is dimmer -- [motion blur](plugin:Panels/Glossary).
+
+The truth is kept per localization: `track_id_true` (the molecule, the same
+in both colours), `state_true` (0 walking, 1 stuck, 2 diffusing, 3
+cytosolic), `channel` (the dye's colour) and `n_dye1_true`, `n_dye2_true`
+(the molecule's dyes).  The form says for each class how far it moves in a
+frame and how long it stays.
+
+```figure Molecules in an 8 µm field: walkers that pause (blue while walking, red while paused) and stuck molecules on the filaments (black), slow diffusers on the tubes (green).  Right, the walkers' true speed from frame to frame while walking, against the speeds they were drawn from, a gamma distribution of 0.6 ± 0.2 µm/s (line): the simulation gives what was asked.
+fig.set_size_inches(8, 3.4)
+from smappy.simulate.molecules import STATES
+from smappy.simulate.settings import CellSettings, MoleculeSettings
+def kind(name, density, **values):
+    return ComponentSettings(name=name, structure=StructureSettings(kind="molecules",
+                                                                    density_um2=density),
+                             molecules=MoleculeSettings(sites=1, p_colour1=1.0, p_colour2=0.0,
+                                                        bleach_frames_1=1e9, **values))
+cell_scene = SceneSettings(n_frames=400, seed=4, field_um=8.0, frame_time_ms=50.0,
+                           cell=CellSettings(filaments=6, tubes=12),
+                           components=[kind("walkers", 0.15, motion="walking",
+                                            speed_um_s=0.6, speed_std_um_s=0.2),
+                                       kind("stuck", 0.1, motion="stuck"),
+                                       kind("diffusing", 0.1, motion="diffusing",
+                                            track="tubes", d_um2_s=0.05)])
+cell_truth = scene_truth(cell_scene)
+mxy = cell_truth.positions()[:, :2] / 1000
+mstate, mtrack, mframe = cell_truth.state, cell_truth.track_id, cell_truth.emission.frame
+left, right = fig.subplots(1, 2, gridspec_kw={"width_ratios": [1, 1.2]})
+for curve in cell_truth.paths["filaments"]:
+    left.plot(curve[:, 0] / 1000, curve[:, 1] / 1000, color="0.85", lw=0.6)
+comp = cell_truth.fluorophores.component[cell_truth.emission.owner]
+for c_, st_, colour, size in ((0, 0, "C0", 1), (0, 1, "C3", 6), (1, 1, "k", 6),
+                              (2, 2, "C2", 1)):
+    pick = (comp == c_) & (mstate == st_)
+    left.scatter(mxy[pick, 0], mxy[pick, 1], s=size, c=colour, linewidths=0)
+left.set_xlim(0, 8); left.set_ylim(0, 8)
+left.set_aspect("equal"); left.set_xlabel("x (µm)", fontsize=8)
+order = np.lexsort((mframe, mtrack))
+o_xy, o_t, o_f, o_s = mxy[order], mtrack[order], mframe[order], mstate[order]
+walk = (o_t[1:] == o_t[:-1]) & (np.diff(o_f) == 1) & (o_s[1:] == 0) & (o_s[:-1] == 0) \
+    & (comp[order][1:] == 0)
+speeds = np.hypot(*np.diff(o_xy, axis=0)[walk].T) / 0.05
+right.hist(speeds, bins=np.linspace(0, 1.2, 49), color="C0", alpha=0.6, density=True)
+from scipy.stats import gamma
+v = np.linspace(0, 1.2, 200)
+right.plot(v, gamma.pdf(v, 9.0, scale=0.6 / 9.0), "k", lw=0.8)      # shape (0.6 / 0.2)^2
+right.set_xlabel("speed between frames while walking (µm/s)", fontsize=8)
+right.set_yticks([])
+for ax in (left, right):
+    ax.tick_params(labelsize=7)
+```
+
 **9. Drift**, if *add drift* is ticked: the whole sample moves along a slow
 random path over the measurement, so every localization and every spot is
 off by where the sample was in its frame.
@@ -398,6 +491,46 @@ the top, and until it is ticked a line under the form says that the colours
 are drawn on one camera as one: such frames go to a one-colour fitter,
 which cannot tell them apart.
 
+**The acquisition and the cell.**  Under *acquisition*, *excitation*
+*alternating* lights one colour per frame in the *order* given ("1 2":
+colour 1 in frame 0, colour 2 in frame 1, and so on), as a microscope that
+switches its lasers does; a dye is then seen, and bleaches, only in its own
+laser's frames, and a structure component of that colour is seen only then
+too.  *illumination* says which dyes are lit: *widefield* lights the whole
+cell from the first frame, so a dye bleaches whether or not its molecule is
+bound, and one that lands late may come with its dyes already bleached in
+the cytosol -- the labelling, and the share of dual-coloured molecules,
+falls over the movie, at a rate the movie's overall fading shows.  *TIRF or
+HILO* lights only what is near the coverslip, here the bound molecules: the
+pool in the cell stays fresh and so does the labelling of those that land.  Each colour has its own background: the scene's *background* is colour
+1's, *background, colour 2* the other's.  On a split camera each lies in its
+colour's half, and with alternating excitation only while its laser is on.
+*background varies by* makes the background uneven over the field, the same
+in both colours, patches of about *over* across -- a cell of uneven height
+and density.  A widefield microscope lights a disc of the sample, its field stop:
+*lit disc, colour 1* and *lit disc, colour 2* are their radii about the field's
+centre (each laser's may differ), the rim blurred over *disc edge*.
+Nothing outside a colour's disc is excited -- no molecule there shines, and
+the cell's background is not lit.  Under *cell*, a *cell radius* gives the
+cell an outline, a circle wandering in a few smooth lobes (*roughness*):
+molecules live only inside it, filaments and tubes end at its edge, and
+its background is only there.  Outside the cell or the disc a colour's half
+shows *outside*, the stray light leaking past the field stop, and while
+another colour's laser is on, *other laser*, that laser's glow through the
+filter.  *background fades over* lets the cell's background fade as its
+laser lights it, autofluorescence and unbound dye bleaching.  On a split camera *halves* may be *side by side, mirrored*:
+the left half the main one, the right a mirror image of it in x, as M5's
+splitter makes them; the map written beside the recipe carries the mirror.
+Colour 1's dye sends its light to the main half and colour 2's to the
+other (the *split ratio* under the molecules part, for bleed-through).
+Under *cell*, the cell is a slab above the coverslip, *thickness* thick, with
+the *coverslip* at its place below the focal plane.  Its filaments and tubes
+lie nearly flat at a height up to *filaments up to* and *tubes up to*, a few
+degrees tilted (*tilt*).  With *out of focus* ticked under *optics* a spot
+widens away from the focal plane -- a molecule 400 nm from it is 1.4 times as
+wide and half as bright at its peak -- which is what makes most of the
+cytosolic haze a diffuse glow, even for a 2D fit.
+
 ```figure Three frames of the same simulation as camera frames (counts), with the true positions of the spots on in each marked.  Some are dim -- the start or end of a blink -- and some overlap; all are drawn.
 fig.set_size_inches(7.5, 2.6)
 axes = fig.subplots(1, 3)
@@ -427,6 +560,56 @@ not in the scene or is switched off, two components of one name, or links
 that go round in a circle are refused, naming them.
 
 
+**Molecules.**  For a class bound for $T$ seconds on average, molecules
+land at the rate $\rho A / T$ ($\rho$ the *density*, $A$ the field's area),
+which keeps $\rho A$ bound.  A walker lands walking and leaves walking at
+$k_w$ (*detachment*), paused at $k_s$ (*detachment, stuck*), pauses at $a$
+and resumes at $b$; its mean time bound $T_w$ solves
+$T_w (a + k_w) - a T_s = 1$ and $T_s (b + k_s) - b T_w = 1$, and those bound at
+the start are walking with the share of its life it walks.  A walker's
+states are drawn in continuous time (an exponential time in each, then the
+next state or detachment in proportion to their rates) and its position
+follows from the time it has walked.  Diffusion steps are Gaussian with
+variance $2 D \Delta t$ per axis and blur step $\Delta t$, reflected at a
+track's ends and at the coverslip and the cell's top.  Within an exposure
+$\tau$ a diffusing molecule wanders about its own mean by $D \tau / 3$ per
+axis; where that is less than a quarter of its spot's variance (out of focus,
+usually) the spot is drawn once, widened by that variance, rather than step
+by step.  The position written as the truth is the mean over the steps it
+was bound in, which is what a fit of the smear finds.  A dye bleaches after
+a geometric number of excited frames of mean *bleaching*; its photons per
+frame are a gamma draw of spread *spread* about *photons*, times the share
+of the frame it was bound.  Tracks are worm-like chains in the plane, their
+direction turning by a Gaussian angle of variance $s / L_p$ per step $s$ of
+50 nm ($L_p$ the *persistence*), run 2 µm beyond the field so walkers leave
+it rather than stopping at its edge.
+
+**The cell and the lit discs.**  The outline's radius is
+$R \left(1 + \sum_k a_k \cos(k \theta + \phi_k)\right)$ for $k$ = 2 to 5,
+the $a_k$ Gaussian with a spread falling as $1/k$, scaled so the radius
+wanders by *roughness* times $R$ (its standard deviation over $\theta$),
+drawn from the seed alone so the background and the molecules see one cell;
+a pixel on the outline is lit by the share of it inside.  A molecule's
+*density* is then per µm² of the cell.  A point at distance $d$ from the
+centre gets $\frac{1}{2} \mathrm{erfc}\left(\frac{d - r}{\sqrt{2} w}\right)$
+of its laser, $r$ the lit disc's radius and $w$ the *disc edge*; a dye's
+photons in a frame are multiplied by it.  A colour's half in its own frames is
+$o + (b - o)\, e^{-n / F} M$: $o$ its *outside*, $b$ its background, $n$ the
+frames its laser has lit so far, $F$ the *background fades over* (no fading
+at 0) and $M$ the map of the lit cell -- outline, disc and varying
+background multiplied, from 0 to 1.  In another laser's frames it is its
+*other laser* level, flat.  A molecule with a *size* $s$ is drawn as a
+Gaussian of variance $\sigma^2 + s^2$, its sizes log-normal about *size*
+with *spread*.
+
+**The background, and out of focus.**  The varying background is white
+noise blurred by a Gaussian of *over*, scaled to unit spread $f$, and made
+$e^{v f - v^2 / 2}$ with $v$ the *background varies by*: positive, with
+mean 1.  It is drawn on the main half's pixels and read in the other half
+through the map between them.  Out of focus a spot's width is
+$\sigma(z) = \sigma_0 \sqrt{1 + (z / d)^2}$, $d$ the *focal depth* (400 nm by
+default, close to an oil objective's for a far-red dye).
+
 **Sampling a structure.**  A line of length $L$ gets a Poisson number of
 labels with mean $\rho L$, uniform along it; a circle of radius $r$ gets
 $2\pi r \rho$ on average; a polygon of area $A$ gets $\rho A$, uniform inside
@@ -438,7 +621,7 @@ drawn afresh for each.  Copies are placed uniformly in the `field` (with a
 `min_distance` between them, if given) or on a grid, turned in the plane
 (`rotation: random`) or in 3D (`random_3d`), tilted by up to `tilt` degrees,
 and moved by up to `jitter` nm.  Each copy's position and turn are kept with
-the table, in `metadata["copies"]`, by its number in the `copy` column, as
+the table, in `metadata["copies"]`, by its number in the `copy` attribute, as
 angles $\alpha, \beta, \gamma$ with the rotation
 $R = R_z(\alpha)\, R_y(\beta)\, R_z(\gamma)$.
 
@@ -519,7 +702,7 @@ ax.legend(fontsize=7, frameon=False); ax.tick_params(labelsize=7)
 pairs.  With *remove both*, every member of a group is dropped.  With *one
 localization, averaged*, a group becomes one localization at the
 photon-weighted mean of its members, with their photons added, carrying the
-identity of the brightest and an `n_merged` column: what a single-emitter fit
+identity of the brightest and an `n_merged` attribute: what a single-emitter fit
 of an unresolved pair converges to.
 
 **The camera.**  A spot's photons are integrated over each pixel (the
@@ -543,10 +726,8 @@ the `_2ct.h5` a two-colour fitter reads.  With a dual-colour calibration
 the frame is the calibration's `image_shape`, the main half where its
 geometry says, and the secondary spot at the calibration's `to_secondary`
 of the main one, each evaluated from its own spline, as the fit evaluates
-them (`multichannel.build_link`).  The truth table is in the main half's
-own pixels, counted from its corner -- where Spline 3D 2C reports
-positions -- so a molecule at x, y in the table is drawn at x, y plus that
-corner.
+them (`multichannel.build_link`).  The truth table is on the chip, where
+the main half's spot was drawn -- where Spline 3D 2C reports positions.
 Each frame's noise has its own seed, so a frame is the same
 whichever block of the stack it is drawn in.
 
@@ -638,9 +819,118 @@ is nearly perfect.  Raise it to see linking fail.
 0 gives one state.  A bound and a free population (D around 0.01 and 1
 µm²/s) is the usual case to test a jump-distance or MSD analysis on.
 
+### components.molecules.motion
+One class per component: the kinesin preset has four -- walkers, stuck,
+diffusing and the cytosolic haze -- each with its own density, so each can
+be scored on its own and switched off to see what it costs.
+
+### components.molecules.pause_rate_s
+With *resume rate* it sets the share of a walker's time spent paused,
+$a / (a + b)$ while it stays: 0.3 and 1 per second give 23 %.
+
+### components.molecules.detach_rate_s
+The mean run of a walker that never pauses is *speed* / *detachment*:
+0.55 µm/s and 0.4 per second give about 1.4 µm, kinesin's typical run.
+
+### components.molecules.p_colour1
+Per site, so a dimer is dual-coloured with $2 p_1 p_2$; with 0.3 each,
+about a fifth of the molecules seen show both colours.  The kinesin preset
+labels a site with GFP at 0.6 and with the far-red dye at 0.3: GFP is part of
+the protein, the dye a labelling that takes on some sites only.
+
+### components.molecules.bleach_frames_1
+Counted in the frames the dye is excited in: with alternating excitation a
+dye lasts twice as long in time as with simultaneous.  With *widefield* illumination the count
+runs from the first frame for every dye in the cell, so this also sets how
+fast the whole movie fades: the share of a colour's light left after $n$ of
+its frames is $e^{-n / b}$ for this $b$.  The kinesin preset's 650 comes from
+that fading inside the illuminated circles of M5's movies, in both colours,
+about a fifth over 140 frames of each laser
+(`benchmarks/kinesin_sim/measure_movies.py`).
+
+### acquisition.disc_1_um
+M5's 488 nm laser lights a disc of about 14.4 µm radius, its 640 nm one
+12.7 µm; make the frame larger than the disc (*size* times the pixel) to see
+it end.  An analysis of such frames keeps to the disc, as one of a real movie
+keeps to its illuminated circle.  How much of the frame the disc covers
+still matters to it: a fitter's dynamic cutoff is set by the local maxima
+of the whole frame, dark ones outside the disc included, so a disc that
+fills the frame raises the cutoff and fewer spots are found.  The kinesin
+preset's halves are 390 pixels square for that reason: the 488 nm disc then
+covers 39 % of its half, as in movie 6's 490 by 304 pixel halves.
+
+### acquisition.off_2
+On M5 the far-red half sits at about 65 photons per pixel in the GFP frames
+and the GFP half at about 8 in the far-red ones; with 0 a half is dark in the
+other laser's frames and a fitter finds spots in its noise.
+
+### cell.footprint_um
+A little larger than the lit disc makes the disc's rim the cell's edge in
+most places and the cell's own edge show in a few, as in M5's movies.
+
+### components.molecules.size_nm
+The kinesin preset's *aggregates*: still, bright and 300 nm across, seen in
+GFP only -- spots a Gaussian fit takes for molecules and fits badly.
+
+### acquisition.illumination
+Molecules only; structure components bleach by their own photophysics.
+
+### acquisition.excitation
+The order may repeat a colour ("1 1 2") or leave one out ("1": colour 2
+never excited).
+
+### acquisition.background_variation
+0.3 is a cell of moderately uneven thickness; at 1 the background spans
+about a factor of 7 from its dark to its bright patches.
+
+### cell.coverslip_nm
+The focal plane is z = 0; set this to where the coverslip is, a few hundred
+nm below it when focused on the cell's bottom.
+
+### optics.defocus
+Off, every spot has the in-focus width wherever it is in z, as the
+simulator always drew a non-astigmatic spot.
+
+### camera.split_arrangement
+M5's database entry says the split is right-left and the reflected arm
+mirrored; the left half is main, as SMAPpy takes it while the entry does not
+say which arm is on which side.
+
 ### optics.calibration
 The width and astigmatism settings are then not used for the frames.  The
 localizations output still uses the Gaussian precision.
+
+The field's menu also offers every pupil kept with a microscope -- M2's and
+M5's come with smappy, and *PSF calibration*'s *Add to microscope...* adds
+yours.  Choosing one draws it into a spline at its own emission and this
+*pixel size*, kept as a file in smappy's settings folder, and the field then
+names that file: the frames are drawn with the microscope's PSF, and *Fit
+this* fits them with it.  Change the pixel size first: the spline is drawn
+in the pixel it was chosen at.
+
+### optics.sample.focus
+Shown for a calibration made with the pupil (Zernike) method, or a
+microscope's pupil.  *typed* draws the frames with the PSF of a molecule in
+the sample with the focus *focus depth* above the coverslip, as
+[Spline 3D](plugin:Localize/Spline 3D)'s *focus* draws it; the scene's z is
+then the height above the coverslip, so a structure meant to sit in the
+sample wants z from 0 up.  *beads' focus*, the default, draws the beads'
+spline, z above its focus.  *coverslip edge* finds a focus in a movie, which a
+simulation does not have, and nothing is learnt from frames that are drawn.  *Fit this* hands the same focus to
+Spline 3D.
+
+### optics.sample.focus_nm
+A few hundred nm for a cell on the coverslip, more for a thick sample.  Its
+effect is largest near the coverslip, where the light beyond the critical
+angle reaches the objective only from the molecules close to it.
+
+### optics.sample.medium
+What the simulated sample is in: *auto* the index the calibration was learnt
+with, *water* 1.33, *blinking buffer* 1.345, *index matched* the immersion's.
+*Fit this* hands the same choice to Spline 3D.
+
+### optics.sample.sample_index
+In grey, the index the choice stands for; typing over it makes it *typed*.
 
 ### localizations.min_photons
 Keep it low: the dim localizations are part of real data.  Filter them away
@@ -675,12 +965,18 @@ as a new file with *add as a new file*):
 * the **truth**: `emitter` (which fluorophore), `component` (which
   component, by its place in the list), `copy` (which copy of its
   structure), `n_merged` when close emitters are averaged, and with
-  diffusion `track_id_true` and `state_true`;
+  diffusion `track_id_true` and `state_true`; with molecules also
+  `n_dye1_true` and `n_dye2_true`, and `track_id_true` naming the molecule;
 * in the metadata: the settings (`simulation_settings`, the preset's name
   among them), the components' names (`components`), the numbers of labels,
   fluorophores and blinks, each copy's position and turn (`copies`, per
-  component when there are several) and, with drift, the drift path
-  (`drift_truth`).
+  component when there are several), with drift the drift path
+  (`drift_truth`), with alternating excitation the colour each frame saw
+  (`excitation`), and with molecules the state codes (`states`), each class's
+  molecules -- when each landed and left, its speed, its track, its dyes
+  (`molecules`, all but the cytosolic) -- and the tracks themselves
+  (`tracks`, polylines in nm), the cell's outline (`cell_outline`) and the
+  lit discs (`lit_discs_um`).
 
 The text says how many localizations came from how many fluorophores and
 blinks, per component when there are several, and how many were too close
@@ -692,7 +988,8 @@ the true `x_nm`, `y_nm`, `z_nm` (drift included), the `photons` it emitted in
 that frame, the `background`, `channel`, `emitter`, `component`, `copy`, and
 `neighbour_nm`, the distance to the nearest other spot on in the same frame;
 for a split camera also its `ratio`, and the transformation between the
-halves in the metadata.
+halves in the metadata; with molecules or diffusion the same truth columns
+as the localizations.
 
 **Comparing with the truth.**
 [Ground Truth](plugin:Analysis/Measure/Ground Truth) scores a table against

@@ -4,13 +4,15 @@ A synthetic split frame with a known transformation between the halves and a
 known photon split: the pipeline has to find the peaks, pair them, cut both
 ROIs, fit them jointly and give back the true position, z and colour.
 """
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
 from smappy.calibrate.core import spline_coefficients
-from smappy.calibrate.dual import DualColorCalibration
+from smappy.calibrate.dual import DualColorCalibration, geometry_layout, split_geometry
 from smappy.detect import AbsoluteCutoff, DoGFilter, PeakFinder
-from smappy.dualfit import LINK_XYZ, which_channel
+from smappy.dualfit import LINK_XYZ
 from smappy.io.calibration import SplineCalibration, evaluate_spline
 from smappy.locs import in_pixels
 from smappy.metadata import CameraMetadata
@@ -47,9 +49,7 @@ def dual_calibration(dx=0.37, dy=-0.21, ratio=0.45):
     transformation = np.array([[1., 0., -dx],
                                [0., 1., -SPLIT - dy],
                                [0., 0., 1.]])
-    geometry = {"layout": "up-down", "main_channel": "upper",
-                "split_position": SPLIT, "image_shape": list(SHAPE),
-                "coordinate_system": "camera-chip"}
+    geometry = split_geometry("up-down", "upper", SHAPE, split_position=SPLIT)
     return DualColorCalibration(spline(0.6), spline(-0.6), transformation, geometry,
                                 {"secondary_main_brightness_ratio": ratio / (1 - ratio)})
 
@@ -112,20 +112,15 @@ def peaks_of(frame, cal):
 
 
 # ------------------------------------------------------------------ geometry
-def test_a_position_is_assigned_to_the_half_of_the_chip_it_is_on():
-    geometry = dual_calibration().geometry
+def test_a_position_is_assigned_to_the_channel_of_the_chip_it_is_on():
     x = np.array([10., 10., 50., 50.])
     y = np.array([10., 50., 10., 50.])
-    np.testing.assert_array_equal(which_channel(x, y, geometry),
-                                  [True, False, True, False])
-
-    flipped = dict(geometry, main_channel="lower")
-    np.testing.assert_array_equal(which_channel(x, y, flipped),
-                                  [False, True, False, True])
-
-    sideways = dict(geometry, layout="right-left", main_channel="left")
-    np.testing.assert_array_equal(which_channel(x, y, sideways),
-                                  [True, True, False, False])
+    chip = geometry_layout(dual_calibration().geometry)
+    np.testing.assert_array_equal(chip.channel_at(x, y), [0, 1, 0, 1])
+    flipped = geometry_layout(split_geometry("up-down", "lower", SHAPE, split_position=SPLIT))
+    np.testing.assert_array_equal(flipped.channel_at(x, y), [1, 0, 1, 0])
+    sideways = geometry_layout(split_geometry("right-left", "left", SHAPE))
+    np.testing.assert_array_equal(sideways.channel_at(x, y), [0, 0, 1, 1])
 
 
 # ----------------------------------------------------------------- combining
@@ -203,6 +198,64 @@ def test_the_joint_fit_recovers_position_z_and_the_photon_ratio():
                                                     abs=25.0)
     assert np.median(locs["photons"]) == pytest.approx(total, rel=0.12)
     assert np.median(locs["ratio"]) == pytest.approx(0.35, abs=0.05)
+
+
+def streak_spline(sign=1):
+    """A PSF that, far from focus, is a streak with a maximum at each end, as
+    real astigmatic calibrations are: two spots 2.4 |t| px apart along x on
+    one side of focus and along y on the other (``sign`` swaps them)."""
+    nz, size = 41, 17
+    z, y, x = np.mgrid[:nz, :size, :size].astype(float)
+    t = sign * (z - (nz - 1) / 2) / 8
+    half, along_x, c = 1.2 * np.abs(t), t > 0, size // 2
+    volume = np.zeros_like(x)
+    for s in (-1, 1):
+        dx, dy = np.where(along_x, s * half, 0.0), np.where(along_x, 0.0, s * half)
+        volume += np.exp(-.5 * (((x - c - dx) / 1.3) ** 2 + ((y - c - dy) / 1.3) ** 2))
+    volume /= volume.sum(axis=(1, 2), keepdims=True)
+    return SplineCalibration(spline_coefficients(volume), 10., 20., x0=8.0, psf=volume,
+                             parameters={})
+
+
+@pytest.mark.parametrize("z_index", [2.0, 20.0, 38.0])
+def test_a_streak_far_from_focus_found_at_both_ends_is_fitted_once(z_index):
+    """Each end of the streak is a peak in each channel, the two channels' streaks lie
+    across each other, so the ends do not pair: three candidates a molecule, all three
+    fitted to it.  One localization is kept, and no molecule is lost."""
+    rng = np.random.default_rng(7)
+    base = dual_calibration()
+    cal = DualColorCalibration(streak_spline(1), streak_spline(-1), base.transformation,
+                               base.geometry, base.parameters)
+    truth = np.array([(18.0, 12.0), (44.0, 20.0)])
+    frames = np.stack([split_frame(truth, z_index, 10000., 0.45, 20., rng, cal)
+                       for _ in range(10)])
+    far = z_index != 20.0
+    peaks = [len(f) for f in peaks_of(frames[0], cal)[0]]
+    assert peaks == ([4, 4] if far else [2, 2])     # far from focus: two maxima a spot
+
+    engine = OnTheLayer(camera(), finder(), global_model(cal), cal, FitSettings(roisize=13))
+    engine.push(frames, 0)
+    locs = engine.flush()
+
+    assert len(locs) == len(frames) * len(truth)
+    x, y = in_pixels(locs, "x_pix", "y_pix")
+    for f in range(len(frames)):
+        here = np.asarray(locs["frame"]) == f
+        got = np.c_[x[here], y[here]]
+        nearest = np.hypot(*(got[:, None] - truth[None]).transpose(2, 0, 1)).min(axis=0)
+        assert (nearest < 0.3).all()                 # each molecule has its one fit
+    assert engine.stats["duplicates"] == (2 * len(frames) * len(truth) if far else 0)
+
+
+def test_one_fit_per_molecule_keeps_the_fit_nearest_its_candidate_and_only_within_a_frame():
+    from smappy.multichannel import one_per_molecule
+    x = np.array([10.0, 10.4, 10.8, 10.2, 30.0, 31.5])
+    y = np.array([5.0, 5.0, 5.0, 5.0, 5.0, 5.0])
+    frame = np.array([0, 0, 0, 1, 0, 0])
+    # fit 1 sat nearest its candidate; fit 3 is in another frame; 4 and 5 are 1.5 px apart
+    peak_x = x + np.array([2.0, 0.1, 0.5, 3.0, 0.0, 0.0])
+    keep = one_per_molecule(x, y, frame, peak_x, y)
+    assert keep.tolist() == [False, True, False, True, True, True]
 
 
 def test_the_two_colours_come_apart_in_the_ratio():
@@ -423,7 +476,8 @@ def test_a_2c_preview_shows_each_channels_peaks_and_the_fits_where_the_channels_
     frame = split_frame([(25.0, 15.0), (42.0, 21.0)], 24.0, 9000., 0.3, 30., rng, cal)
     tifffile.imwrite(tmp_path / "split.tif", (frame[None] + 100).astype(np.uint16))
     # chip coordinates: the beads covered the chip from its corner to the movie's far edge
-    cal.geometry = dict(cal.geometry, split_position=SPLIT + oy, image_shape=[SHAPE[0] + oy, SHAPE[1]])
+    cal.geometry = split_geometry("up-down", "upper", (SHAPE[0] + oy, SHAPE[1]),
+                                  split_position=SPLIT + oy)
     calibration_file = _dual_calibration_file(tmp_path / "dual.h5", cal)
 
     plugin = DualSplineFit()
@@ -446,7 +500,9 @@ def test_a_2c_preview_shows_each_channels_peaks_and_the_fits_where_the_channels_
     figure = plt.figure()
     result.plot.draw_into(figure)
     panels = {a.get_title(): a for a in figure.axes if a.get_title()}
-    first, second = panels["channel 1"], panels["channel 2"]
+    # the whole frame, both channels where they lie, so that a region can be drawn on either
+    first, second = panels["frame"], panels["channel 2"]
+    assert first.get_xlim()[1] - first.get_xlim()[0] == pytest.approx(64)
 
     def marked(panel, marker):
         line = next(l for l in panel.lines if l.get_marker() == marker)
@@ -474,9 +530,7 @@ def _mirrored_calibration(dx=0.37, dy=-0.21, ratio=0.3):
     volume = np.flip(psf_volume(astigmatism=-0.6), axis=1).copy()
     secondary = SplineCalibration(spline_coefficients(volume), 10., 20., x0=8.0,
                                   psf=volume, parameters={})
-    geometry = {"layout": "up-down mirrored", "main_channel": "upper",
-                "split_position": SPLIT, "image_shape": list(SHAPE),
-                "coordinate_system": "camera-chip", "mirror_axis_xy": 1}
+    geometry = split_geometry("up-down mirrored", "upper", SHAPE, split_position=SPLIT)
     return DualColorCalibration(spline(0.6), secondary, transformation, geometry,
                                 {"secondary_main_brightness_ratio": ratio / (1 - ratio)})
 
@@ -557,48 +611,27 @@ def test_a_split_preview_reports_each_channels_own_cutoff(tmp_path):
     assert f"(cutoff {first:.3g})" in result.text and f"(cutoff {second:.3g})" in result.text
 
 
-def test_spline_2c_keeps_the_calibrations_psfs_with_a_registration_measured_from_the_movie(tmp_path, monkeypatch):
-    """The splitter moves between bead calibrations, the PSFs hardly: *measure from this movie* measures
-    with the calibration's layout and main channel, so each PSF stays on its half, and fits with both."""
-    import json
+def test_spline_2c_takes_the_calibrations_map_by_default_and_refuses_a_map_with_its_halves_swapped():
+    """The calibration's map by default -- the beads measured it with the PSFs -- the movie's only when asked
+    (docs/psf-model-parts-plan.md), with the spline's move still on top of it; a map that puts the main
+    channel on the other half is refused, whichever it comes from."""
+    from dataclasses import fields, replace
 
-    import h5py
-    import tifffile
     from smappy.calibrate.dual import ChannelTransform, with_registration
-    from smappy.plugins.fit import (CameraSettings, DetectionSettings, DualModelSettings, DualSplineFit,
-                                    DualSplineFitSettings, OutputSettings, SourceSettings)
-    from smappy.pipeline import FitSettings as PipelineFitSettings
-
-    rng = np.random.default_rng(7)
-    moved = dual_calibration(dx=1.4, dy=0.8, ratio=0.3)           # the splitter, since the beads
-    frames = np.stack([split_frame([(25.0, 15.0), (42.0, 21.0)], 24.0, 9000., 0.3, 30., rng, moved)
-                       for _ in range(12)])
-    stack = tmp_path / "split.tif"
-    tifffile.imwrite(stack, (frames + 100).astype(np.uint16))
-    beads = dual_calibration(ratio=0.3)                            # the beads' registration, now off
-    calibration_file = _dual_calibration_file(tmp_path / "dual_2Ccal.h5", beads)
-    asked = []
-
-    def measured(self, ctx, settings):
-        asked.append(settings.transform.registration)
-        return ChannelTransform(moved.transformation, dict(moved.geometry), {"n_inliers": 100})
-    monkeypatch.setattr(DualSplineFit, "_calibrate", measured)
-    settings = DualSplineFitSettings(
-        source=SourceSettings(path=str(stack), chunk=6),
-        camera=CameraSettings(conversion=1.0, offset=100.0, pixelsize_um=0.1),
-        detection=DetectionSettings(cutoff_mode="absolute", cutoff=20.0),
-        model=DualModelSettings(calibration=str(calibration_file)),
-        fit=PipelineFitSettings(roisize=13),
-        output=OutputSettings(path=str(tmp_path / "out.hdf5")))
-    settings.transform.calibrate = True
-    locs = DualSplineFit().run(Context(), settings).locs
-    assert (asked[0].layout, asked[0].main_channel) == ("up-down", "upper")
-    assert len(locs) > 15 and np.median(locs["ratio"]) == pytest.approx(0.3, abs=0.06)
-    with h5py.File(tmp_path / "out.hdf5") as f:                     # the file says what it was fitted with
-        assert json.loads(f.attrs["metadata"])["calibration"]["file"] == str(calibration_file)
-    # a registration with the other half as the main one would put each PSF on the wrong light
+    from smappy.plugins.fit import DualSplineFit, from_movie, move_of
+    settings = DualSplineFit().Settings()
+    names = [f.name for f in fields(settings.model.registration)]
+    assert names[:2] == ["map", "path"]
+    assert [v for v, _ in fields(settings.model.registration)[0].metadata["smappy"].choices] == \
+        ["calibration", "movie", "file"]
+    assert not from_movie(settings)
+    assert DualSplineFit().measured(None, settings) is None
+    movie = replace(settings, model=replace(settings.model, registration=replace(settings.model.registration,
+                                                                                 map="movie")))
+    assert from_movie(movie) and move_of(movie.model.registration).move == "measured"
+    beads, moved = dual_calibration(ratio=0.3), dual_calibration(dx=1.4, dy=0.8, ratio=0.3)
     flipped = ChannelTransform(moved.transformation, dict(moved.geometry, main_channel="lower"), {})
-    with pytest.raises(ValueError, match="wrong halves"):
+    with pytest.raises(ValueError, match="wrong channels"):
         with_registration(beads, flipped)
 
 
@@ -620,6 +653,11 @@ def _plugin_on(tmp_path, frames, cal, roi, name):
     settings.output.save = False
     read = plugin._camera
     plugin._camera = lambda s: replace(read(s), roi=roi)
+    # the fit's own camera too, which puts the positions on the chip by the ROI's corner: a file
+    # records its ROI once, and both read it from there
+    resolve = type(settings.camera).resolve
+    settings.camera.resolve = lambda source, *a, **k: replace(resolve(settings.camera, source, *a, **k),
+                                                              roi=roi)
     return plugin, settings
 
 
@@ -658,3 +696,55 @@ def test_a_fit_region_drawn_on_channel_1_picks_among_the_pairs():
     locs = engine.flush()
     assert engine.stats["matched"] == 8 and len(locs) == 4
     np.testing.assert_allclose(np.asarray(locs["x_nm"]) / 100, 44.0, atol=0.2)
+
+
+# ------------------------------------------------------- a split chosen by hand against the file's
+def _by_hand(tmp_path, cal, layout="right-left", main="right"):
+    from smappy.plugins.fit import DualSplineFit
+    plugin = DualSplineFit()
+    settings = plugin.Settings()
+    path = tmp_path / "dual_2Ccal.h5"
+    settings.model.calibration = str(path if path.exists() else _dual_calibration_file(path, cal))
+    settings.channels.layout, settings.channels.main_channel = layout, main
+    return plugin, settings
+
+
+def test_a_split_chosen_by_hand_that_the_calibration_overrules_is_said(tmp_path):
+    """A two-colour fit cuts the chip where its calibration says; a layout chosen by hand that
+    disagrees is not used, and the form and the run say so rather than switching silently."""
+    plugin, settings = _by_hand(tmp_path, dual_calibration())          # up-down, main upper
+    said = plugin.arrangement_conflict(settings)
+    assert "up-down" in said and "right-left" in said and "not used" in said
+    assert plugin.describe(None, settings).notice.text == said
+    # the same split by hand, or the microscope's: nothing to say
+    agreed = _by_hand(tmp_path, dual_calibration(), "up-down", "upper")
+    assert plugin.arrangement_conflict(agreed[1]) is None
+    settings.channels.layout = "microscope"
+    said = plugin.arrangement_conflict(settings)               # the main channel still chosen
+    assert "main upper" in said and "main right is not used" in said
+    settings.channels.main_channel = "microscope"
+    assert plugin.arrangement_conflict(settings) is None
+
+
+def test_a_main_channel_off_the_layouts_axis_is_refused_naming_where_the_layout_came_from():
+    from smappy.calibrate.dual import ArrangementSettings, resolve_arrangement
+    with pytest.raises(ValueError, match="the layout chosen splits the chip up-down"):
+        resolve_arrangement(ArrangementSettings(layout="up-down", main_channel="right"))
+
+
+def test_gaussian_2c_says_when_its_registration_file_overrules_the_split_but_not_when_it_measures(
+        tmp_path):
+    from smappy.calibrate.dual import ChannelTransform
+    from smappy.calibrate.transform import save_channel_transform
+    from smappy.plugins.fit import DualGaussianFit
+    cal = dual_calibration()
+    path = tmp_path / "beads_2ct.h5"
+    save_channel_transform(path, ChannelTransform(cal.transformation, dict(cal.geometry), {}))
+    plugin = DualGaussianFit()
+    settings = plugin.Settings()
+    settings.model.registration.path, settings.model.registration.map = str(path), "file"
+    settings.channels.layout, settings.channels.main_channel = "right-left", "right"
+    assert "registration file splits the chip up-down" in plugin.arrangement_conflict(settings)
+    # measured from the movie, it is measured with the channels part: nothing overrules it
+    settings.model.registration.map = "movie"
+    assert plugin.arrangement_conflict(settings) is None

@@ -1,0 +1,66 @@
+# Kinesin in widefield movies, from the raw movie to one row of numbers: the
+# moving spots fitted on the frames less their static layer, the static
+# layer's spots beside them, both colours overlaid by the beads and linked
+# into tracks (Fit moving spots); each track a class, the colours paired
+# against chance (Classify tracks); the walkers boxed in the raw frames and
+# counted per area and minute (Tracking summary); an ROI per walking
+# molecule -- a track, or a pair of both colours' tracks, Classify tracks'
+# pair_id as MINFLUX dual colour's -- with its colours keyword (Segment
+# regions).  A batch runs it over a
+# folder of movies, one row of summary.csv each.  The plan behind it is
+# docs/track-fit-plan.md.  Shipped as a chain: every step is the shipped
+# plugin with its settings; the movie (`fit.source.path`) is the file the
+# chain runs on, never kept in it.
+schema: smappy-chain-v1
+path: Analysis/Tracking/Workflow/Kinesin tracking
+description: >-
+  Fits the moving spots of a movie, links them into tracks, sorts the tracks
+  into walkers, stuck, stopped and diffusing, pairs the colours and counts it
+  all per area and minute, in one run.
+grouping: ungrouped                 # tracks are made of localizations
+interface:                          # what differs between data sets, not tuning
+  fit.source.path: movie           # a batch sets it per file
+  fit.channels.split: read
+  fit.excitation.mode: excitation
+  fit.beads.source: registration from
+  fit.beads.path: registration file
+  fit.beads.beads: bead movies
+  fit.motion.speed_min_um_s: speeds from   # the motor's: the motion filter's bank
+  fit.motion.speed_max_um_s: speeds to
+  classes.classes.min_walk_nm: walker walks
+  classes.classes.stuck_s: stuck from
+steps:
+  - plugin: Localize/Track fit
+    label: fit
+    version: "3"
+    values: {}                     # the fitted table saved beside the movie, as the fitter does
+  - plugin: Analysis/Process/Layers
+    label: layers
+    version: "2"
+    values:
+      layers:
+        - grouped: false           # tracks are made of localizations
+          start: empty             # the fitter chose its fits; the default filter's
+          bounds: []               # sigma <= 180 nm would drop its dim, wide ones
+      remove: false
+  - plugin: Analysis/Tracking/Classify tracks
+    label: classes
+    version: "4"
+    values: {}
+  - plugin: Analysis/Regions/Segment regions
+    label: walkers
+    version: "5"
+    values:                        # an ROI per walking molecule, for the ROI manager
+      method: ids
+      ids.column: ""               # auto: pair_id with two colours, else track_id
+      ids.min_size: 2              # Classify tracks decides, not the size
+      ids.membership: id
+      ids.draw: track
+      ids.angle: axis
+      ids.keep: walker == 1        # Classify tracks' walkers (any track of the molecule);
+      keep_rejected: false         # the colours keyword single / dual (co-moving) / apart
+      replace: true
+  - plugin: Analysis/Tracking/Tracking summary
+    label: summary
+    version: "1"
+    values: {}                     # the movie in the result window; save as... saves it

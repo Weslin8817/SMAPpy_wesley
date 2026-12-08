@@ -6,14 +6,26 @@ cannot replace itself everywhere -- on Windows its compiled extensions and
 ``smappy-gui.exe`` are locked while it runs.  The command depends on how this
 copy was installed, which the package's own metadata records:
 
-* a checkout installed with ``pip install -e`` (PEP 610's ``direct_url.json``
-  says ``editable``): ``git pull`` and install again, which rebuilds the C++;
+* a checkout installed editable (PEP 610's ``direct_url.json`` says
+  ``editable``): ``git pull`` and install again, which rebuilds the C++ --
+  by the tool that installed it, since neither a pixi environment nor a uv
+  one has pip;
+* a pixi environment (``conda-meta/pixi``): ``pixi upgrade`` in its
+  workspace, which moves the manifest's range past a new minor version
+  rather than leave the user on the old one, then ``pixi install`` of the
+  environment, which ``upgrade`` installs only when it is the default;
 * a ``uv tool install`` (``uv-receipt.toml`` beside the tool's Python):
-  ``uv tool upgrade``;
+  ``uv tool install`` of the new version with everything the tool has --
+  never ``uv tool upgrade``, which drops what uv did not record
+  (`smappy.updater.tool_install`);
 * an ephemeral ``uvx`` environment (in uv's cache): ``uvx`` with ``@latest``;
 * anything else installed by uv (``INSTALLER`` says ``uv``): ``uv pip``;
 * otherwise pip, through this very Python, so it lands in this environment
-  whatever ``pip`` on the PATH would be.
+  whatever ``pip`` on the PATH would be -- conda's and mamba's environments
+  among them, which have pip beside their Python.
+
+Where none of these fits and this Python has no pip either, there is no
+command to give: the dialog says so rather than offer one that fails.
 
 Qt-free, so the tests reach every decision without a window; the request
 itself is the GUI's (`gui/updates.py`), made with QtNetwork, which uses the
@@ -97,8 +109,33 @@ def _distribution():
         return None
 
 
+def pixi_environment(prefix: Optional[str] = None) -> Optional[Tuple[Path, str]]:
+    """The pixi workspace's manifest and the environment's name, where this
+    is a pixi environment; None elsewhere.
+
+    pixi records both in the environment's ``conda-meta/pixi``, which is
+    there however SMAPpy was started -- a launcher has none of ``pixi run``'s
+    variables -- and wherever the environment is, which need not be under
+    the workspace (pixi's *detached environments*).  Without that file the
+    environment's place says it: ``<workspace>/.pixi/envs/<name>``.
+    """
+    prefix = Path(prefix or sys.prefix)
+    try:
+        data = json.loads((prefix / "conda-meta" / "pixi").read_text(encoding="utf-8"))
+        return Path(data["manifest_path"]), str(data.get("environment_name") or "default")
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    if prefix.parent.name == "envs" and prefix.parent.parent.name == ".pixi":
+        workspace = prefix.parent.parent.parent
+        for name in ("pixi.toml", "pyproject.toml"):
+            if (workspace / name).exists():
+                return workspace / name, prefix.name
+    return None
+
+
 def how_installed(prefix: Optional[str] = None, dist=None) -> str:
-    """``checkout``, ``uv tool``, ``uvx``, ``uv`` or ``pip``; see the module."""
+    """``checkout``, ``pixi``, ``uv tool``, ``uvx``, ``uv`` or ``pip``; see
+    the module."""
     prefix = Path(prefix or sys.prefix)
     dist = _distribution() if dist is None else dist
     direct = (dist.read_text("direct_url.json") if dist is not None else None) or ""
@@ -107,6 +144,8 @@ def how_installed(prefix: Optional[str] = None, dist=None) -> str:
             return "checkout"
     except ValueError:
         pass
+    if pixi_environment(prefix) is not None:
+        return "pixi"
     if (prefix / "uv-receipt.toml").exists():
         return "uv tool"
     installer = ((dist.read_text("INSTALLER") if dist is not None else None) or "").strip()
@@ -143,41 +182,166 @@ def _quote(path, windows: bool) -> str:
     return f'"{text}"' if " " in text else text
 
 
+def _quote_arg(text: str, windows: bool) -> str:
+    """One argument for the terminal: quoted in a POSIX shell, whose ``[``
+    is a pattern and ``>`` a redirection, and in PowerShell where ``>`` and
+    the like would be read as its own (``smappy-smlm[uipsf]>=0.7.5``)."""
+    if not windows:
+        return shlex.quote(text)
+    return f'"{text}"' if re.search(r"[\s;&|<>()]", text) else text
+
+
+def _installer(dist) -> str:
+    return ((dist.read_text("INSTALLER") if dist is not None else None) or "").strip()
+
+
+def has_pip() -> bool:
+    import importlib.util
+    return importlib.util.find_spec("pip") is not None
+
+
 def update_command(kind: Optional[str] = None, windows: Optional[bool] = None,
-                   python: Optional[str] = None, dist=None) -> str:
-    """The command to run in a terminal, with SMAPpy closed, to update it.
+                   python: Optional[str] = None, dist=None, prefix: Optional[str] = None,
+                   pip: Optional[bool] = None, torch: Optional[str] = "?",
+                   version: Optional[str] = None, extras=None) -> str:
+    """The command to run in a terminal, with SMAPpy closed, to update it;
+    empty where there is none to give (the module's last paragraph).
 
     One line for PowerShell on Windows -- Windows PowerShell 5.1 has no
     ``&&``, so steps are joined with ``;`` there -- and for a POSIX shell
     elsewhere.  pip is run through this Python, so the update goes where
-    SMAPpy is, whichever ``pip`` the PATH would find.
+    SMAPpy is, whichever ``pip`` the PATH would find.  ``prefix`` is the
+    environment (this one by default) and ``pip`` whether it has pip (asked
+    of this Python by default).  For a uv tool, ``version`` is the release
+    to install (a newer one a check found, else the newest), ``extras`` and
+    ``torch`` the tool's extras present and its torch, None for none
+    (`smappy.updater.tool_install`; this environment's by default).
     """
     windows = sys.platform.startswith("win") if windows is None else windows
     dist = _distribution() if dist is None else dist
-    kind = kind or how_installed(dist=dist)
+    kind = kind or how_installed(prefix, dist=dist)
     python = python or sys.executable
+    pip = has_pip() if pip is None else pip
     run = _quote(python, windows)
     if windows and run.startswith('"'):
         run = "& " + run
+    then = "; " if windows else " && "
+    pixi = pixi_environment(prefix)
     if kind == "checkout":
         source = _checkout_dir(dist) if dist is not None else None
-        steps = ([f"cd {_quote(source, windows)}"] if source else []) + [
-            "git pull", f"{run} -m pip install -e ."]
-        return ("; " if windows else " && ").join(steps)
+        if pixi is not None:
+            # a pixi environment has no pip, and pixi keeps its lock in step
+            install = (f"pixi reinstall --manifest-path {_quote(pixi[0], windows)} "
+                       f"-e {pixi[1]} {DISTRIBUTION}")
+        elif _installer(dist) == "uv":
+            install = f"uv pip install --python {_quote(python, windows)} -e ."
+        elif pip:
+            install = f"{run} -m pip install -e ."
+        else:
+            return ""
+        steps = ([f"cd {_quote(source, windows)}"] if source else []) + ["git pull --ff-only", install]
+        return then.join(steps)
+    if kind == "pixi" and pixi is not None:
+        manifest = f"--manifest-path {_quote(pixi[0], windows)}"
+        return then.join([f"pixi upgrade {manifest} {DISTRIBUTION}",
+                          f"pixi install {manifest} -e {pixi[1]}"])
     if kind == "uv tool":
-        # uv's copy of PyPI's list may predate the release, and how to ask
-        # afresh depends on the uv (`smappy.updater.refresh_args`)
-        import shutil
-        from .updater import refresh_args
-        uv = shutil.which("uv")
-        refresh = refresh_args(uv) if uv else ["--refresh-package", DISTRIBUTION]
-        return f"uv tool upgrade {' '.join(refresh)} {DISTRIBUTION}"
+        # one install that keeps the tool as it is (`updater.tool_install`):
+        # never `uv tool upgrade`, which loses what the receipt does not hold
+        from .updater import tool_install
+        install = tool_install(Path(prefix or sys.prefix),
+                               known_newer() if version is None else version,
+                               extras=extras, torch=torch)
+        if install is None:
+            return f"uv tool upgrade {DISTRIBUTION}"
+        return " ".join(_quote_arg(arg, windows) for arg in ["uv", *install])
     if kind == "uvx":
         return f"uvx --from {DISTRIBUTION}@latest smappy-gui"
     if kind == "uv":
         return (f"uv pip install --upgrade --refresh-package {DISTRIBUTION} "
                 f"--python {_quote(python, windows)} {DISTRIBUTION}")
-    return f"{run} -m pip install --upgrade {DISTRIBUTION}"
+    return f"{run} -m pip install --upgrade {DISTRIBUTION}" if pip else ""
+
+
+# ------------------------------------------------------------- a checkout
+#
+# A checkout moves with main, not with PyPI's releases: its version is the
+# one pyproject.toml says until the next release, so PyPI never has anything
+# newer for it.  Its check is git's -- a fetch, then how many commits its
+# upstream has that it lacks -- and, since a landing fast-forwards the
+# checkout under a running SMAPpy, whether the files are newer than what
+# this SMAPpy started with.
+
+def checkout_source() -> Optional[Path]:
+    dist = _distribution()
+    return _checkout_dir(dist) if dist is not None else None
+
+
+def git_env(base: Optional[dict] = None) -> dict:
+    """An environment in which git never waits for a person: no password
+    prompt, ssh without asking -- a check runs with nobody watching."""
+    import os
+    env = dict(os.environ if base is None else base)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+    return env
+
+
+def head(source: Optional[Path]) -> Optional[str]:
+    """The checkout's commit now; None where git cannot say."""
+    import subprocess
+    from .updater import find_git
+    git = find_git()
+    if not (git and source):
+        return None
+    try:
+        done = subprocess.run([git, "-C", str(source), "rev-parse", "HEAD"], capture_output=True,
+                              text=True, timeout=10, env=git_env(), stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return (done.stdout.strip() or None) if done.returncode == 0 else None
+
+
+_STARTED_AT: Optional[str] = None
+
+
+def note_start() -> None:
+    """Remember the commit this SMAPpy started from (a checkout only)."""
+    global _STARTED_AT
+    if how_installed() == "checkout":
+        _STARTED_AT = head(checkout_source())
+
+
+def started_at() -> Optional[str]:
+    return _STARTED_AT
+
+
+def checkout_message(behind: Optional[int], moved: bool, error: str = "",
+                     command: str = "", restart: bool = False) -> str:
+    """What the dialog says for a checkout, as rich text: ``behind`` the
+    commits upstream has that it lacks (None: the fetch failed), ``moved``
+    whether its files changed since this SMAPpy started."""
+    if behind is None:
+        head_line = f"Could not ask git for new commits: {error or 'no answer'}."
+    elif behind:
+        head_line = (f"<b>{behind} new commit{'s' if behind != 1 else ''}</b> on the "
+                     f"branch this checkout follows.")
+    elif moved:
+        head_line = ("<b>The checkout has changed since SMAPpy started</b> (a pull or a "
+                     "landing); restart to use it.")
+    else:
+        return "This checkout is up to date with its branch."
+    if behind is None and not moved:
+        return head_line
+    how = ("<i>Update and restart</i> closes SMAPpy (close any other SMAPpy windows "
+           "first), pulls (fast-forward only, so local work is never touched), "
+           "installs again and starts it. Or close SMAPpy and run this in a terminal"
+           if restart else "To update, close SMAPpy and run this in a terminal")
+    return f"{head_line}<br><br>{how}:<pre>{_escape(command)}</pre>" if command else head_line
+
+
+def _escape(text: str) -> str:
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 # ------------------------------------------------------------- the schedule
@@ -269,7 +433,9 @@ def log_error() -> str:
         lines = log_file().read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return ""
-    starts = [i for i, line in enumerate(lines) if line.strip().lower().startswith("error")]
+    # git says "fatal:" where pip and uv say "error"
+    starts = [i for i, line in enumerate(lines)
+              if line.strip().lower().startswith(("error", "fatal"))]
     if not starts:
         return ""
     found = [lines[starts[-1]].strip()]
@@ -285,9 +451,19 @@ def log_error() -> str:
 UV_UPDATE = ("uv self update (if uv came from its installer; otherwise as it was "
              "installed: pip install -U uv, winget upgrade astral-sh.uv, brew upgrade uv)")
 _ADVICE = (
+    # a checkout's `git pull --ff-only` refusing (`updater.commands`): first,
+    # since its log may also hold a fetch's network words
+    (lambda log: any(text in log for text in (
+        "not possible to fast-forward", "would be overwritten", "diverging branches",
+        "have diverged", "no tracking information")),
+     "git would not fast-forward the checkout: it has commits its branch lacks, "
+     "or local changes in files the pull changes. Nothing was touched. Pull by hand "
+     "in a terminal, where you can choose what to keep."),
     (lambda log: "uv" in log and "unexpected argument" in log,
-     "The uv on this computer is too old for this update. Update uv with\n"
-     f"{UV_UPDATE}\nand then use Update and restart again."),
+     # the update checks uv's version first (`updater.uv_too_old`); a uv that
+     # still refuses an option is older than it says, or newer and changed
+     "uv refused an option of the update's command (the error below names it). "
+     f"Update uv with\n{UV_UPDATE}\nand then use Update and restart again."),
     (lambda log: any(text in log for text in (
         "os error 32", "being used by another process", "access is denied",
         "winerror 5", "winerror 32", "permission denied", "permissionerror")),
@@ -302,6 +478,17 @@ _ADVICE = (
      "set HTTPS_PROXY (and, for a company certificate, UV_NATIVE_TLS=1 for uv) "
      "before running the command below."),
 )
+
+
+def lost_message(lost, before: str, now: str) -> str:
+    """What the next start says when an update worked but what was here
+    before no longer imports (`smappy.updater.torch_check`): what is gone,
+    and the command that puts it back with the right build."""
+    names = ", ".join(sorted({str(item).replace("import ", "") for item in lost}))
+    was = f"from {before} to {now}" if is_newer(now, before) else f"(still {now})"
+    return (f"SMAPpy was updated {was}, but {names} no longer imports: the pupil model "
+            f"of the PSF calibration, and DECODE, need it. The PSF calibration window's "
+            f"Install PyTorch puts it back.")
 
 
 def failure_advice(ok: bool = False) -> str:

@@ -14,12 +14,12 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
                                QFormLayout, QHBoxLayout, QLabel, QPlainTextEdit,
                                QSplitter, QTreeWidget, QTreeWidgetItem, QVBoxLayout)
 
 from ..io import minflux, msr
+from .widgets import fixed_font
 
 ROLE = Qt.UserRole
 
@@ -69,7 +69,7 @@ class MsrImportDialog(QDialog):
         self.details.setLineWrapMode(QPlainTextEdit.NoWrap)
         # the sequence is a table in text: its columns line up only in a
         # fixed-width font
-        self.details.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
+        self.details.setFont(fixed_font())
         split.addWidget(self.details)
         split.setSizes([620, 340])
         layout.addWidget(split, 1)
@@ -77,11 +77,16 @@ class MsrImportDialog(QDialog):
         options = QFormLayout()
         self.merge = QCheckBox("merge into one file")
         self.merge.setToolTip("one table for the ticked measurements, one after "
-                              "another in time, with a measurement column; "
+                              "another in time, with a measurement attribute; "
                               "otherwise a file each")
         self.keep_invalid = QCheckBox("keep invalid")
         self.keep_invalid.setToolTip("every final iteration, with vld and sta, "
                                      "not only the valid ones")
+        self.every = QCheckBox("every iteration")
+        self.every.setObjectName("msr every iteration")
+        self.every.setToolTip("a row per iteration, valid or not, for the sequence's "
+                              "quality (Sequence QC); the layers start on the "
+                              "localizations (final = 1)")
         self.beads = QCheckBox("MBM beads as a file")
         self.beads.setObjectName("msr mbm beads")
         self.beads.setToolTip("each measurement's beam-monitoring bead tracks as a "
@@ -90,6 +95,7 @@ class MsrImportDialog(QDialog):
         row = QHBoxLayout()
         row.addWidget(self.merge)
         row.addWidget(self.keep_invalid)
+        row.addWidget(self.every)
         row.addWidget(self.beads)
         row.addStretch(1)
         # shown for a file with beads, greyed while no ticked measurement has any
@@ -178,6 +184,7 @@ class MsrImportDialog(QDialog):
         """What to open: the loader's arguments per file, and the images."""
         chosen = self._ticked(msr.Measurement)
         args = {"valid_only": not self.keep_invalid.isChecked(),
+                "every": self.every.isChecked(),
                 "z_scale": self.z_scale.value() if self._any_3d else 1.0}
         if self.merge.isChecked() and len(chosen) > 1:
             groups = [chosen]

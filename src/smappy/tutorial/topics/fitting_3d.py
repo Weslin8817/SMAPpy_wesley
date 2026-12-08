@@ -115,7 +115,7 @@ def _z_slope(locs, truth) -> float:
     """Fitted z against simulated z, molecule by molecule: 1 is right.
 
     Over the isolated spots: the frames keep every spot, and one with a
-    neighbour in its ROI is pulled towards focus (NOTES.md, "Crowding
+    neighbour in its ROI is pulled towards focus (docs/NOTES.md, "Crowding
     compresses z") -- a property of the data, not of the calibration.
     """
     from scipy.spatial import cKDTree
@@ -165,11 +165,11 @@ def make(d) -> None:
 
     d.chapter("The calibration window")
     localize = show_tab(d, "Localize")
-    _, panel = open_section(d, localize, "PSF calibration")
+    section, panel = open_section(d, localize, "PSF calibration")
     d.shot("The PSF calibration section of the Localize tab, beside the "
            "fitters, opens its window.",
            spot=[panel.run_button], point=panel.run_button, click=True,
-           zoom=d.around(panel, 700))
+           zoom=d.around(section, 700))
     panel.run_button.click()
     window = control.psf_calibration_window
     window.resize(1540, 860)
@@ -180,9 +180,11 @@ def make(d) -> None:
            "one calibration, so more beads make a smoother model.",
            spot=[window.file_list], point=window.file_list,
            zoom=d.around(window.file_list, 760))
-    d.shot("The method: the bead average aligns the beads and averages them. "
-           "The pupil model learns the optics instead.",
-           spot=[window.method_box], point=window.method_box,
+    window.method_box.setCurrentText("bead average")
+    d.settle()
+    d.shot("The method: the pupil model, the default, learns the optics. Here "
+           "the bead average, which is quicker: it aligns the beads and averages them.",
+           spot=[window.method_box], point=window.method_box, click=True,
            zoom=d.around(window.method_box, 700))
     form = window.detection_form
     dz = form.fields["dz_nm"]

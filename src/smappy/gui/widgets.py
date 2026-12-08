@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import math
-from typing import Optional
+from typing import List, Optional
 
 from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QFont, QFontDatabase, QFontInfo, QIcon, QPixmap
 from PySide6.QtWidgets import (QDoubleSpinBox, QFrame, QHBoxLayout, QLayout,
-                               QScrollArea, QToolButton, QVBoxLayout, QWidget)
+                               QPushButton, QScrollArea, QToolButton, QVBoxLayout,
+                               QWidget)
 
 # The control window's width.  A tab whose content would ask for more (a long
 # file name in a wrapping label) caps its own hint at this, so one tab never
@@ -79,7 +81,14 @@ class CompactSpinBox(QDoubleSpinBox):
 class FlowLayout(QLayout):
     """Widgets side by side in the order added, wrapping to a new row only
     when the row is full -- the filter's quick buttons, whose number and
-    widths vary with the table."""
+    widths vary with the table.
+
+    Give it a widget of its own (``FlowLayout(holder)``), never
+    ``addLayout`` it: it keeps its items' Python wrappers, and PySide's glue
+    in a walk of an outer layout (``itemAt``, `layout_items.forget_items`)
+    makes the outer layout a second owner of each, which keeps a wrapper
+    alive in shiboken's map after Qt has deleted its item -- the crash
+    `layout_items` is about."""
 
     def __init__(self, parent=None, spacing: int = 2):
         super().__init__(parent)
@@ -199,12 +208,16 @@ class CollapsibleSection(QWidget):
                  major: bool = False, parent=None):
         super().__init__(parent)
         self.content = content
+        # the widgets `put_in_title` moved into the title bar; and whether
+        # that left the section nothing to unfold (all but ``unfold=True``)
+        self.title_widgets: List[QWidget] = []
+        self.title_fixed = False
         self.button = QToolButton(text=title, checkable=True, checked=expanded)
         self.button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         # kept, for a title that adds a colour to it (`microscope_form`)
         self.title_style = section_title_style(self.button, major)
         self.button.setStyleSheet(f"QToolButton {{ {self.title_style} }}")
-        header = QHBoxLayout()
+        header = self._header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
         header.addWidget(self.button)
         header.addStretch(1)
@@ -271,7 +284,88 @@ class CollapsibleSection(QWidget):
         detached = self.button.text().endswith(" (window)")
         self.button.setText(title + (" (window)" if detached else ""))
 
+    def put_in_title(self, widgets: List[QWidget], tip: str = "",
+                     unfold: bool = False) -> None:
+        """Put ``widgets`` beside the title, and stop the section unfolding.
+
+        For a launcher with nothing to set (*PSF calibration*): its
+        section held one row of buttons and nothing else, so opening it was a
+        click that only showed where the next click went.  The buttons are
+        made as tall as the title, so the row is no taller than its
+        neighbours, and the title keeps the arrow's room, so it stays in line
+        with theirs.  No detach arrow: a window for one row of buttons is
+        nothing a person wants.
+
+        ``unfold`` keeps the section unfolding, to settings seldom changed
+        (*Load*'s *columns*, `Plugin.buttons_in_title`): the buttons are in
+        the title either way.
+        """
+        if unfold:
+            height = self.button.sizeHint().height()
+            self._title_widgets_at(widgets, height)
+            return
+        self.set_expanded(False)
+        self.title_fixed = True
+        self.button.setCheckable(False)
+        self.button.setToolTip(tip)
+        # a blank icon the arrow's size, not a computed indent: the text then
+        # starts where the arrows' does, in any style (a spacing of the size
+        # hints' difference put it 5 px to the right in Fusion)
+        blank = QPixmap(self.button.iconSize())
+        blank.fill(Qt.transparent)
+        self.button.setArrowType(Qt.NoArrow)
+        self.button.setIcon(QIcon(blank))
+        height = self.button.sizeHint().height()
+        self._title_widgets_at(widgets, height)
+        if self.detach_button:
+            self.detach_button.hide()
+
+    def _title_widgets_at(self, widgets: List[QWidget], height: int) -> None:
+        at = self._header.indexOf(self.button) + 1
+        self._header.insertSpacing(at, 6)
+        for k, widget in enumerate(widgets):
+            if isinstance(widget, QPushButton):
+                widget.setFixedHeight(height)
+                widget.setStyleSheet("QPushButton { padding: 0 8px; }")
+                widget.setMinimumWidth(
+                    widget.fontMetrics().horizontalAdvance(widget.text()) + 18)
+            self._header.insertWidget(at + 1 + k, widget)
+            widget.show()
+        self.title_widgets = list(widgets)
+
+    def add_to_title(self, widgets: List[QWidget]) -> None:
+        """Put ``widgets`` in the title bar, before **?** and the detach
+        arrow, and leave the section unfolding as before.  They become the
+        section's and go with it: made for it, never another panel's own
+        moved in and out (`chain_panel.ChainPanel.title_widgets` makes
+        a chain's), which across rebuilds crashed a test worker now and then."""
+        at = self._header.count()
+        for button in (self.help_button, self.detach_button):
+            if button is not None:
+                at = min(at, self._header.indexOf(button))
+        for k, widget in enumerate(widgets):
+            self._header.insertWidget(at + k, widget)
+            widget.show()
+        self.owned_title = getattr(self, "owned_title", []) + list(widgets)
+
+    def add_before_title(self, widget: QWidget) -> None:
+        """A widget left of the arrow -- a step's tick in a chain -- which
+        stays with the section."""
+        self._header.insertWidget(0, widget)
+
+    def release_title(self) -> None:
+        """Hand the title's widgets back, unparented, before the section is
+        deleted: they belong to the panel, which outlives its sections."""
+        for widget in self.title_widgets:
+            self._header.removeWidget(widget)
+            widget.setParent(None)
+        self.title_widgets = []
+        self.title_fixed = False
+
     def set_expanded(self, on: bool) -> None:
+        if self.title_fixed:                 # nothing to unfold, and no arrow
+            self.frame.hide()
+            return
         self.button.setChecked(on)
         self.button.setArrowType(Qt.DownArrow if on else Qt.RightArrow)
         self.frame.setVisible(on and self.content.parent() is self.frame)
@@ -513,3 +607,25 @@ def apply_style(app) -> None:
     existing = app.styleSheet() or ""
     if EDITABLE_STYLE not in existing:
         app.setStyleSheet(existing + EDITABLE_STYLE)
+
+
+#: monospaced families, tried in order where the platform's fixed font is not
+_MONOSPACED = ("Menlo", "Consolas", "DejaVu Sans Mono", "Liberation Mono", "Courier New")
+
+
+def fixed_font() -> QFont:
+    """The platform's fixed-width font, for text laid out in columns -- or,
+    where the platform has none (Qt's offscreen platform, which draws the
+    tutorials, answers with a proportional one), the first monospaced family
+    installed."""
+    font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
+    if QFontInfo(font).fixedPitch():
+        return font
+    installed = set(QFontDatabase.families())
+    for family in _MONOSPACED:
+        if family in installed:
+            mono = QFont(family)
+            if font.pointSizeF() > 0:
+                mono.setPointSizeF(font.pointSizeF())
+            return mono
+    return font

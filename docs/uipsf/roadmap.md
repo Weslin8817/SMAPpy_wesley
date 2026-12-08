@@ -18,6 +18,7 @@ when a milestone lands or an item moves.
 | M6 | SMAPpy integration and release | mostly done: window, adapter, spline, acceptance tests; open below |
 | M5 | in situ (blinking molecules) | designed (plan §9, M5); steps 1–6 done: the fit on cut regions, the twin test, linked blinks, simulated movies, detection and selection, the rounds and the coverslip edge, the window's *in situ* method |
 | M8 | physics where the atlas asks for it | ongoing: measured, not yet modelled |
+| M9 | molecules on the coverslip in a z stack | single channel and dual colour done (`molecule-stacks.md`): the window's *sample*, `CoverslipStackGeometry`, the rounds with a z check; 4Pi open |
 
 ## Done
 
@@ -27,8 +28,8 @@ when a milestone lands or an item moves.
   bead detection and pairing are SMAPpy's; uipsf takes a `Batch`.  Bead picking ignores faint specks and
   judges a pair by its light in both channels.
 - **The *PSF calibration* window** (`Localize/PSF calibration`): a *method* switch, bead average or pupil
-  model; *start from* a previous model; *save model*; the spline (or dual calibration) and the model file
-  saved beside the stacks; fit quality by Spline 3D (2C for pairs) with z-against-frame curves that select
+  model; *start from* a previous model; *save model*; the spline (or dual calibration) with the model
+  inside it saved beside the stacks; fit quality by Spline 3D (2C for pairs) with z-against-frame curves that select
   a bead; *Install PyTorch* when torch is missing.  The headless path is `pupil.run_calibration`.
 - **The window in two steps** (October 2026): the stacks shown on load (file and plane sliders); *Detect
   beads* rings them and estimates the learning time (`pupil.estimate_seconds`, one Gauss–Newton matrix
@@ -55,8 +56,9 @@ when a milestone lands or an item moves.
    *PSF calibration*'s optics on *auto*, a calibration's microscope state and the fit's warning);
    next, the found-settings line where files are opened, manual elements (the splitting dichroic),
    then the manager from the menu.
-3. **Retire *Bead calibration*:** the default GUI and the tutorials (`fitting_3d`, `two_colour_3d`) use *PSF
-   calibration* (October 2026); the plugin and its window stay in the tree for now, to be removed (M6).
+3. **Done: *Bead calibration* retired** (November 2026): the plugin, its window (`calibrate/qt_gui.py`) and
+   its pages are gone; the bead average is *PSF calibration*'s, its method explained on the help page
+   *Bead average*, and `smappy-calibrate` opens the PSF calibration window.
 4. **Done: the 2ch stall** (architecture.md, "Why Zenodo 2ch stalled").  Not the indices: the start put
    50 of 88 dim channel-0 backgrounds at softplus' 10⁻³ floor, the saturation guard then shortened every
    parameter's step for three of them (α = 2·10⁻⁴) until the step test stopped stage 1, and `torch.polar`'s
@@ -124,8 +126,11 @@ when a milestone lands or an item moves.
    (architecture.md, "The region size, the blur and the background"): 15 px put January on a second, nearly
    equal solution with 0.3 rad more astigmatism and a round blur; 25 px (3 µm, now *auto*) with σ free finds the
    beads' astigmatism and an anisotropic blur from both starts; a large region needs care on high, uneven
-   backgrounds (haze rejection or a planar background).  Next: a sloped background,
-   the symmetric bead magnitude and the order choice in the PSF calibration window.  Later: summed blinks against frames; a sparse pile-up on the coverslip, where the
+   backgrounds (haze rejection or a planar background).  In the window since: the start's magnitude held
+   (*hold*) and order 6 on *auto* (*Zernike order*, which includes secondary spherical, Noll 22); the twin test
+   fair with held modes and heights below the coverslip not chosen (November 2026).  A sloped background
+   (`background.Planar`) and a stricter shape test after round 1 only after a benchmark on real data: each adds
+   freedom to an already noisy fit.  Later: summed blinks against frames; a sparse pile-up on the coverslip, where the
    edge is weak; speed (a round ~2 min).  Zenodo `1ch_smlm_tubulin`
    and simulations.  **On the minimal model** (November 2026, architecture.md, "In situ on the minimal model"):
    γ held from the microscope (`microscope_db.gamma_of`; a nominal 0.36 only as a warned last resort), no SAF
@@ -137,6 +142,19 @@ when a milestone lands or an item moves.
    pupil; Spline 3D's *focus in situ* is stable to 12 nm from three starts.  Open: γ decides January's astigmatism
    (its beads' 0.08 gives theirs, the 0.36 its molecules learn gives 0.25 rad more and fits them better, the dual
    channel prefers its beads' γ by 2 nats per molecule) -- which γ M2's objective has; the dual channel's focus.
+   **In situ against molecule stacks on M2** (12 November 2026, architecture.md, "In situ against molecule stacks
+   on M2"): the stack and the beads agree, in situ in the nucleus puts 15–57 nm more into astigmatism, spherical
+   and x coma, each model wins on its own held-out molecules; a sample tilt takes most of it.  **Follow-up**
+   (15 November, "Follow-up (November 2026)" there): the difference depends on depth -- the stack's pupil fits
+   better below ~400 nm, in situ's above, more the deeper; the stack's h (5 or 75 nm) is not part of it; M2
+   holds a slide level to 0.04°, while the movie's few glass tiles slope 1.3–1.7° along y (the pupil's tilt is
+   along x); no focus drift beyond ±20 nm over the last 50 000 frames, the first 18 000 undetermined.  The
+   stage's direction is as the code reads it (16 November, "The stage's direction").  **The twin test's
+   preference** (16 November, "What the twin test's preference is"): it does not survive a refit of the saved
+   models.  At n 1.345 the twin loses (+539 to +1102 nats) even with 28-41 % of its heights below the glass; at
+   n 1.33 it wins on the learnt units but not on unseen ones, and wins only deep in every model.  It is not a
+   better pupil.  `twin_fit` needs the coverslip bound and the run's focus prior (proposed there).  Next: a
+   focus per time block, a tilt held at the edge's, the index by depth, the twin test's bound.
 10. **Release (M6):** the real benchmark against tuned v1 with no per-dataset settings, CUDA and Windows GPU
     runs, uipsf documentation, 2.0.
 
@@ -147,6 +165,19 @@ when a milestone lands or an item moves.
 The pupil, Zernikes, Fresnel terms, bead kernel, Poisson likelihood, nuisance parameters and the
 multi-channel machinery carry over; the forward model and the data's geometry change.
 
+- **Built (November 2026, S2 of scanned-psfs.md):** the focused excitation field, `model/excitation.py` --
+  reciprocity from the detection's fields, the input beam's fill, centre and polarisation, the masks of S1,
+  power-normalised; checked against Leutenegger's library (whose E_z is n_m too small).  Next the scan (S3).
+- **Built (November 2026, S3's start):** the scan of a beam over an emitter with an open detector,
+  `model/scanned.py` -- the widefield PSF with the beam's spectrum mirrored, so the forward model, fitting and
+  CRLBs are the bead pipeline's; what dyes, fluorescent beads and gold make of E_z; a bead's size in one plane.
+  The single-plane study (scanned-psfs.md §7a): a known circular handedness breaks the twin, linear light keeps
+  it, a 40 nm bead fills a vortex's zero beyond SimuFLUX's ε.  Next: real bead and gold scans (reading them,
+  the scanner's geometry, dead time), then single molecules (S4).
+- **Built (November 2026, C1):** the confocal scan, `model/confocal.py` -- the open-detector scan times the
+  emission PSF at λ_em through a pinhole (diameter in Airy units, offset learnable), one optical path for both
+  wavelengths, fitted by JVPs through the whole model.  For beam characterisation (scanned-psfs.md §9); next
+  reading scans with typed settings (C2).
 - **Confocal and ISM:** the focused excitation field (reversed apodisation; the input beam's fill,
   decentration and polarisation; a known phase mask such as a vortex, a top-hat or the SLM pattern; an
   incoherent floor ε), times detection convolved with the pinhole.  For SPAD-array ISM and ISM-FLUX each
@@ -172,7 +203,11 @@ multi-channel machinery carry over; the forward model and the data's geometry ch
   and p channels, `docs/4pi.md` §17): it fits better at no more cost and is the window's default.  The
   Jacobian is linearised, 9-12× less per iteration (§19).  The learning's start reaches one optimum (§20):
   the misalignment free from an offset in the first stage, and in the window's vectorial model a
-  rotationally symmetric pupil magnitude.  Next: in situ on `4pi_smlm_nup96` (`docs/4pi.md`, M6, M7).
+  rotationally symmetric pupil magnitude.  In situ from a movie's own molecules (`workflows/fourpi_insitu.py`,
+  `docs/4pi.md` §27, 2026-11-24): works on simulations; on `4pi_smlm_nup96` it fits held-out molecules better
+  than the bead model but measures the pores no better; in the PSF window as the in-situ sample's 4Pi
+  mode, beside the beads, with a held-out comparison against the bead model.  Next: D9's sample
+  geometry, and the tubulin data with few beads (§25).
 - **Lattice light-sheet:** a voxel model as the baseline (Zenodo `1ch_LLS_bead`).
 - **Polarisation:** a Jones pupil (2 × 2) for birefringence and a dichroic's s/p transmission.
 
@@ -220,8 +255,9 @@ and excitation (the donuts of MINFLUX and STED, above).
 
 ### Data and scope
 
-- **In situ with several channels**, then field dependent (Zenodo `2ch_smlm_nup96_WGA`,
-  `1ch_FD_smlm_nup96`).
+- **In situ with several channels**: done on simulated movies (November 2026, architecture.md "In situ on a
+  split chip"; Spline 3D 2C's *in situ*); next on real data (Zenodo `2ch_smlm_nup96_WGA`, M2's two colours),
+  then field dependent (`1ch_FD_smlm_nup96`).
 - **In situ, after M5:** an initial pupil model as the first fit, for PSFs a Gaussian cannot sort by z
   (double helix, tetrapod: Zenodo `1ch_smlm_TP`); the number of emitters per bin from the CRLB; selection
   stratified in the field too; splines at other depths; stage tilt (`FocalSurface`).
@@ -229,8 +265,10 @@ and excitation (the donuts of MINFLUX and STED, above).
   axis centre and the focal surface; Zenodo `1ch_FD_bead`.  The study and the choice of representation and fitter:
   `docs/uipsf/field-dependence.md`.  **Done in part (November 2026):** beads, one channel: astigmatism and
   coma as polynomials of the chip position (`FieldPolynomial`), its report, node splines over the chip
-  blended per spot in Spline 3D (`docs/uipsf/architecture.md`, "Field dependence").  Next: the gridded
-  residual, two channels, in situ, the focal surface for large fields.  (uiPSF v1's map export to FD-DeepLoc is
+  blended per spot in Spline 3D (`docs/uipsf/architecture.md`, "Field dependence"); molecules on the
+  coverslip in z sweeps, with the focal surface's curvature; two channels, a field each, blended per
+  channel in Spline 3D 2C; in situ, the molecules drawn evenly over the field (study §13).  Next: the gridded
+  residual, the focal surface for large bead fields.  (uiPSF v1's map export to FD-DeepLoc is
   misregistered by n/(n−1), review §E.)
 
 ### Physics (M8 and this session's studies)

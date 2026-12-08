@@ -1,10 +1,11 @@
 # The microscope database
 
-A design note, 2026-10.  **Built so far** (the core, no GUI): `smappy/microscope_db.py`,
-the importer `smappy/io/emu.py`, the lab's M2 and M5 in `data/microscopes.json`, the
-cameras in the same file and named for themselves; tests in `tests/test_microscope_db.py`
-and `tests/test_emu.py`.  **Not yet**: the fit and *PSF calibration* reading it, the
-calibration's device states, the editor (see "Next").  uiPSF needs the optics of the
+A design note, 2026-10.  **Built**: `smappy/microscope_db.py`, the importer
+`smappy/io/emu.py`, the lab's M2 and M5 in `data/microscopes.json`, the cameras in the same
+file and named for themselves, the fit and *PSF calibration* reading it ("Wired in"), the
+manager (`gui/microscope_editor.py`); tests in `tests/test_microscope_db.py`,
+`tests/test_emu.py` and `tests/test_microscope_manager.py`.  **Proposed**: the channels'
+geometry, the objective, the filters and a default PSF ("Third round", 2026-11-04).  uiPSF needs the optics of the
 microscope that took a file -- the NA, the immersion index, the emission wavelength, the
 pixel per axis -- and today they are typed into *PSF calibration* every time
 (`calibrate.pupil.OpticsSettings`).  Most of them are fixed per microscope; the rest follow
@@ -93,7 +94,10 @@ camera field, the Localize tab without its camera buttons:
 * **One control everywhere** -- *PSF calibration*, every fitter, in situ -- replacing the
   fitters' camera part: a line, *M2 · iXon 1 · 3DA on · 127 × 116 nm*, grey when all
   that the function uses is known, orange when something is missing, marked when no
-  microscope was recognised and **the last one used** stands in.  *(Step 3, 2026-10-23:
+  microscope was recognised and **the last one used** stands in -- for the optics; for the
+  pixel and how a split chip lies only where its camera could have taken the file (the file's
+  Micro-Manager camera device its camera's, `MicroscopeResolution.chip`, 2026-11-29: a plain
+  TIFF read after an M2 file had been split as M2's chip).  *(Step 3, 2026-10-23:
   the window became the folded section itself, its title the line; no *auto* boxes, each
   field shows the value found and is typed over, ↺ back; the sources in the tooltips.)*
   *Microscope...* opened one window, the same everywhere: the microscope (recognised, chosen, or the last
@@ -451,7 +455,7 @@ Little space where files are opened, the manager elsewhere:
   whose band only it bounds (260821's transmitted arm, an empty slider behind 665LP) has
   its wavelength typed in the entry for that choice, or in the run.
 
-Built as: *File > Microscope manager...* (`gui/microscope_editor.py`, its page
+Built as: *Plugins > Microscope manager...* (`gui/microscope_editor.py`, its page
 `docs/panels/Microscope manager.md`), the tables typed as the camera editor types a map;
 *PSF calibration*'s line under the stacks with *Microscope...*
 (`gui/microscope_view.FoundMicroscope`), a microscope chosen there handed to the run as its
@@ -490,6 +494,422 @@ Decided with Jonas:
   kept under any state of the 3D lens, nearest in emission, with its learnt NA; only failing both a nominal
   0.36, with a warning.  M2's minimal bead models learnt 0.08 (Evolve, January 2026) and 0.16 (iXon, August
   2026), M5's 0.32–0.41 (`docs/uipsf/architecture.md`, "In situ on the minimal model").
+
+## Third round (2026-11-04): the channels, the objective, the filters, a default PSF
+
+Proposed, then decided (below); the proposal's parts that the decisions changed are kept
+as they were written, the decisions win.  What started it: *measure from this movie* in the two-colour fitters
+guesses the split -- which axis, which half is the main one, where the seam is
+(`transform.detect_layout`, a provisional seam down the middle of the longer axis) -- and the
+guess failed on real data.  The arrangement of the channels on the chip is a fact about the
+microscope and its camera, measured once; it belongs in the entry, as the 4Pi quadrants
+already are.
+
+### Decided (2026-11-04, with Jonas)
+
+* **No detection of the layout.**  `transform.detect_layout` and the bead calibration's
+  `detect_bead_layout` go; the arrangement is a setting of the chip, in the two-colour
+  fitters and the dual bead calibration: *layout* (right-left, up-down), *mirrored*, the
+  *main* half, the split -- on *microscope* by default, the entry's arrangement, and chosen
+  by hand for a microscope without one.  The registration only refines the map within it.
+* **The arrangement in the entry** is the arms' `side`s, a `mirror` on the arm the optics
+  flip, a named `main_channel` and, where the split is not in the middle of the frame as
+  acquired, each arm's `region` (decided 2026-11-05: at first a `split_position` per camera,
+  which said the same as the regions; see "The arms say the split").  All the lab's microscopes are right-left, mirrored;
+  which arm is on which side is read from ratiometric data, where the transmitted arm is
+  the brighter.  M5 and M6 have the same arrangement.  The 4Pi quadrants stay `region`s.
+* **The objective** is a section of the entry: name, NA, immersion and its index.  No
+  magnification: the pixel on the sample is the camera's (per 3D-lens state where it
+  differs), and the nominal magnification says little with the relay optics behind it.
+  M2: *Leica 160x NA1.43*; M5: *Olympus 100x NA1.50*; M6: *Olympus 100x NA1.49*; all oil.
+* **Filters**: a table of the filters by name with an effective band, typed for a filter
+  whose name is not its band.  **No manual elements**: the dichroics are not needed (the
+  ratiometric splitter is a 665LP, written in the entry's comment).
+* **The default PSF** is what *PSF calibration*'s *Add to microscope* keeps: one per state
+  of the 3D lens and per colour -- green, red, far red, not per filter -- so the key is
+  ``3DA: on · far red``; one kept before colours were keyed serves every colour.
+* **Cameras**: M2 has only its Andor (iXon 1) for this; M5 and M6 an Orca Fusion BT each, M6's
+  pixel 102 x 108 nm.  No M6 file exists yet on the share (2025, 2026), so
+  M6 is chosen by hand until one gives its camera's serial to `identify` by.
+
+### Built: step 1 (2026-11-04)
+
+The entry's `objective`, `filters` (`filter_wavelength`), `main_channel`, `split_position`,
+`layout`, an arm's `mirror` in the resolution and its summary; `Microscope.arrangement` (the
+chip settings' words) and `split_layout` (the two halves as a `ChannelLayout` on a camera ROI);
+pupils keyed by lens state and colour (`colour_of`, `emission_of`); the manager's *objective*
+table and *mirror* column, and everything else carried through it.  M2, M5 and the new M6 (with
+its camera *Fusion BT 2*) filled in.  Nothing reads the arrangement yet: that is step 2.
+
+### Built: step 2 (2026-11-04)
+
+No detection: `transform.detect_layout`, `dual.detect_bead_layout` and the provisional seam down
+the longer axis are gone.  `RegisterSettings.layout` and `main_channel` default to *microscope*
+(an old *auto* reads as it), resolved by `dual.resolve_arrangement` from the file's microscope --
+in the two-colour fitters' calibration pass (`_seam`), *Calibrate transform* (the table's
+microscope) and the dual bead calibration (`beads_microscope`) -- and refused, asking for the
+layout, where no entry says.  The vote pairs only across the seam (the split, else the middle of
+the frame) and takes the axis from the layout.  Not done: checking a chosen registration file
+against the entry's arrangement; 4Pi beads still read the current setup, not `as_of`.
+
+### Built: step 2b (2026-11-04), so far
+
+* **Stage 1**: every fit on the camera chip (below, "the coordinates").
+* **Stage 2**: every fitter's *channels* part (`fit.ChannelsSettings`): *read* whole chip (a 1C
+  fitter's default: no file records the dichroic) or two channels, and the arrangement --
+  *layout*, *main channel*, *split position* -- on *microscope* or chosen.  On two channels a 1C
+  fitter fits each channel on its own (`multichannel.SplitEngine`: one `LocalizationEngine` per
+  channel, cut by `channels.split_halves`), each localization on the chip where its channel saw
+  it, which channel in `camera_channel` (`channel` is the dye's colour).  A two-colour fitter
+  shows only the arrangement and its calibration pass reads it there; the registration's copies
+  of it are hidden in its form.
+* **Stage 3, built**: the registration is between the channels of such a table
+  (`calibrate.transform.register_channels(x, y, frame, channel, layout, ...)`): channel 1 put
+  onto channel 0 by the layout's nominal map (`ChannelLayout.nominal_map`), the remaining shift
+  voted for over the cross-channel pairs of a frame, then pair-and-refit as before.  Nothing
+  measures a seam.  A two-channel fit records its rectangles on the chip
+  (`metadata["channels"]`), which *Calibrate transform* reads; a table without `camera_channel`
+  is refused.  The calibration pass of *measure from this movie* is a two-channel 1C fit plus
+  that registration.  A registration's and a dual bead calibration's geometry hold the
+  channels' rectangles and flips (`geometry["channels"]`, `dual.geometry_layout`,
+  `dual.split_geometry`) in place of `split_position` and `mirror_axis_xy`; the bead
+  calibration cuts its stacks by them.  Gone: `dualfit.which_channel`, `split_axis`,
+  `reference_is_first`, `dual.chip_halves`, the seam estimate and the mirror modes of the
+  vote.  Files written before (a halves geometry) are refused with a message to measure again.
+  The map itself is still kept as a chip-to-chip matrix beside the layout, which
+  `ChannelTransform.layout` turns into the layout's map between the channels' own pixels.
+
+### Built: step 3 (2026-11-04), the manager's tabs
+
+*identify*, *objective* (a form: name, NA, immersion, its index), *filters* (a filter's
+wavelength or band by name, and the filter states that give none, `unnamed_filters`),
+*devices*, *parameters*, *channels* (the arms with their side, mirror and, for a 4Pi, region;
+the *main channel*, the *layout* for arms without sides (and, until 2026-11-05, a *split
+position*, per camera or one); the split drawn on the brightest of the checked file's first 50 frames, as
+`Microscope.split_layout` cuts it, `draw_channels`), *PSF* (the kept pupils, drawn from their
+Zernikes, `draw_pupil`; one can be removed) and *versions* (their days editable, one
+removable: `save_microscope(versions=)`).  Every part of the entry is now edited in the
+window, nothing carried through unseen but the pupils, which are kept by *PSF calibration*.
+Not done: *from this registration* (the arrangement is sides and a split now, not regions,
+and a registration's channels are the arrangement's), the EMU chip split as a start, and a
+version's days checked against the files (below, "Still open").
+
+### Built: the arms say the split (2026-11-05)
+
+Decided with Jonas: one description per fact.  The entry had four overlapping ones -- the arms'
+`side`s, their `mirror`s, an entry-wide `layout` that also said *mirrored*, and a
+`split_position` beside the arms' `region`s.  Now:
+
+* **Where an arm lies** is its `region` on the chip, where it is known exactly; without one, a
+  two-arm split is the frame's halves as acquired.  `split_position` is gone from the entry (an
+  older entry's is dropped with a warning: no chip size is kept to turn it into regions).
+* **Which side** is the arm's `side`, or follows from its region; a side that contradicts its
+  region is refused (`Microscope.arrangement`).
+* **The flip** is the arm's `mirror` alone.  The entry's `layout` is the axis only, read only
+  while no arm has a side or a region (the manager greys it then and saves none); an older
+  *right-left mirrored* puts the mirror on the second arm where no arm has one.
+* **One place cuts**: `calibrate.dual.chip_channels`, which the fitters' *channels* part,
+  *Calibrate transform* and the dual bead calibration all call -- the entry's regions where the
+  layout is the microscope's, else the typed *split position* or the frame's middle.
+
+### Built: one channels part, the registration with the model (2026-11-05)
+
+Decided with Jonas, no compatibility with older saved settings.  Every fitter's *channels* part
+says where the channels are on the chip, and only that: on *microscope* it is one line (the
+title and the layout's hint, `_FitPlugin._arrangement_line`: the entry's layout, main channel and
+regions or halves), and the split appears only for a layout chosen by hand.  The main channel is
+a field on the microscope's layout too since 2026-11-11: which dye the other is registered onto is
+a choice per experiment, and `resolve_arrangement` takes it beside the entry's layout, regions
+and mirrors (`main_channel_choices` offers the layout's two halves).  Spline 4Pi's
+geometry is its *channels* part (`fit_4pi.FourPiChannelsSettings`) in the same place, no longer
+inside its model.  The map between the channels is calibration, beside the PSF it belongs with:
+the model's *registration* -- `model.registration` in the two-colour fitters
+(`ChannelTransformSettings`, `SplineTransformSettings`; how a registration is measured is its
+*measuring*, `measure`) and in Spline 4Pi (`FourPiRegistrationSettings`: the model's, beads, a
+file, none).  The two-colour fitters' *transform* part is gone.
+
+### Built: where the channels are, apart from how they are registered (2026-11-05)
+
+Decided with Jonas, no compatibility with older saved settings.  `RegisterSettings` mixed the
+arrangement (layout, main channel, split) with how a registration is measured (the vote, the
+pairing, the fit), so the PSF window's dual beads and *Calibrate transform* showed the
+microscope's facts among the pairing numbers, and the fitters hid its copies.  Now the
+arrangement is `calibrate.dual.ArrangementSettings`, asked in the same words everywhere
+(`layout_param` and its siblings, which the fitters' `ChannelsSettings` declares too), drawn
+the same way (`arrangement_line`, `arrangement_shown`: one line on *microscope*, the main
+channel and the split only by hand), and `RegisterSettings` is the measuring only;
+`register_channels` takes the resolved arrangement for its record (`arrangement=`).  Every
+place with a split chip has a *channels* part: the fitters, *Calibrate transform*, the PSF
+window's dual beads (`DualColorSettings.channels`) and dual molecule stacks
+(`MoleculeStackSettings.channels`).  The 4Pi bead scan reads Spline 4Pi's own
+`channels.FourPiChannelsSettings` through one `channels.fourpi_layout`, no copy of its fields.
+A registration's source stays where it was: the beads' map is always measured from them, the
+molecules' a file or measured; a *from the starting model* source joins when a model start can
+hold parts of the model fixed, and in situ dual colour will need one too.
+
+### Built: step 4 (2026-11-04), the microscope's PSF
+
+Decided with Jonas: the kept pupils are the default PSF, and one builder serves every use -- no second
+converter beside the bead model's.
+
+* **The builder** is uiPSF's `export.from_description`: a pupil's description (`VectorPSF.describe`) and
+  the optics drawn as a one-channel model, every value the description's.  It reproduces the model it
+  was described from to the description's rounding (3e-6 of the peak on the same pupil grid).
+* **A spline from it** is `calibrate.microscope_psf`: the pupil for the file's lens state, colour and
+  camera, drawn with the file's emission and pixel (`record`) and sampled as a pupil calibration
+  (`pupil.spline_calibration`, 20 nm over ±800 nm), kept once in the configuration folder
+  (`microscope_psfs/`) and recording the pupil in its parameters where a pupil calibration names its
+  model file.  `depth.model_of` reads either, so *focus* -- auto, in situ, typed -- draws it at depth with
+  no other path.
+* **Spline 3D**: *calibration*'s menu offers *the microscope's pupil* (the field reads `microscope`, the
+  run writes the drawn file's path); *auto* never takes it.  **Simulate**: every kept pupil in *PSF
+  calibration*'s menu, drawn at the simulation's pixel.
+* **Shipped**: M2's (260829, iXon, γ 0.20; 260904 gave 0.28 and 261012 γ at its bound) and M5's (260818,
+  Fusion BT, γ 0.37), minimal models with PSF calibration's defaults.  M6 has no beads yet.
+* **Pupils are not versioned** any more, and carry their **camera**: kept today, a pupil is read for the
+  files of its camera before today too -- the objective's -- but not for another camera, mounted turned
+  (M2's Evolve against its iXon).
+
+### The coordinates (decided 2026-11-04)
+
+Every fitter reports positions on the **camera chip**, in chip pixels with the camera ROI's corner
+added: a whole-chip fit as always; a fit through the channel layer where the main channel saw the
+molecule -- its own pixels put back on the frame, its flip undone (`ChannelLayout.on_frame`),
+the ROI's corner added (`MultiChannelEngine.flush`).  A 1C fit split into two channels reports
+each channel's localizations on the chip where that channel saw them, until a registration maps
+the second channel onto the main one.  So one molecule has one position whichever fitter found it,
+and positions line up with the camera's own image.
+
+**Images follow the same convention**: an image layer is placed on the chip.  The raw frames a
+channel fit keeps are the main channel, its flip undone, on its rectangle
+(`RawFrameKeeper.image`).  Still to do where it fits: an image of another channel (a channel's
+average, a registered overlay) placed on the chip -- through the registration where it is mapped
+onto the main channel, which a placement by offset cannot express for a mirrored channel.  The fit
+region is drawn in frame pixels, as for a whole-chip fit (`fit.ChannelRegionFinder`).
+
+### Where it stands
+
+* **Built**: devices and their states, parameters following one device each, filters giving
+  the wavelength by name, arms with a `side` (M2) or a `region` and `mirror` (the 4Pi
+  example), dated versions, the pupil per state of the 3D lens (`pupils`, `gamma_of`), the
+  manager, the found-microscope line.
+* **The channel reader** (`channels.ChannelSource`) is what every multi-channel fitter reads
+  through -- Gaussian 2D 2C, Spline 3D 2C, Spline 4Pi -- and 4Pi beads.  But where its layout
+  comes from differs: Spline 4Pi and 4Pi beads take the entry's regions
+  (`fit_4pi.microscope_layout`; 4Pi beads without `as_of`); the two-colour fitters only a
+  registration's channels (`_TwoChannelFit.channel_layout`); the calibration pass of *measure
+  from this movie* and the dual-colour bead calibration cut the chip by the arrangement
+  (`channels.split_halves`).  The entry's `side` is read only to
+  give each arm its wavelength (`OpticsSettings.resolved`).
+* **Not in any file** the lab has (`Setups/M2`, `M5`, `M6` of the test data): the objective,
+  the tube lens, the dichroics, which half is which arm, a mirror.  EMU's newer
+  configurations record a chip split for activation feedback (M2 vertical at 218 px, M5
+  horizontal at 251 px, a 10 px seam) -- a start for the seam, not the optics.
+
+### 1. One channel geometry, two to four channels
+
+An entry's arms say where each lands, per camera, in one form whatever their number (the
+numbers are illustrative, the iXon's from EMU's split at 218 with its 10 px seam):
+
+```json
+"channels": {
+  "transmitted": {"filter": "Channel 1 (transmitted)",
+                  "region": {"iXon 1": [228, 0, 284, 512], "Evolve 1": [0, 0, 512, 251]}},
+  "reflected":   {"filter": "Channel 2 (reflected)",
+                  "region": {"iXon 1": [0, 0, 218, 512], "Evolve 1": [0, 261, 512, 251]},
+                  "mirror": "x"}},
+"main_channel": "transmitted"
+```
+
+* **`region`** on the chip, whole pixels, per camera -- as the 4Pi quadrants are.  A seam
+  between the halves is simply not in either region.  `side` stays readable (old entries,
+  and the coarse word the PSF calibration's `main_channel` speaks), and becomes derived: the
+  side of the chip a region's centre is on.
+* **`mirror`** per arm, against the main arm: what a mirror in the path flips.
+* **`main_channel`**: the reference the registration maps onto and whose PSF a dual
+  calibration's main is -- named, not *left or upper*.  Default the first arm.
+* **`Microscope.channel_layout(camera)`** then serves two and four arms alike, and with
+  `as_of` everywhere (4Pi beads too).
+
+**Who reads it, in order**: a registration or calibration chosen for the run (its sub-pixel
+map, its own halves); else the entry's layout; else, for a microscope with no regions, the
+detection there is today, with a warning that says the entry would make it certain.  So:
+
+* **Two-colour fitters**: `channel_layout` takes the entry's regions when the registration
+  is measured from the movie, and checks a file's registration against them (a calibration
+  of another arrangement is refused, as another main channel is now).
+* **The calibration pass** (*measure from this movie*) reads the movie through
+  `ChannelSource` on the entry's layout and registers channel 1's localizations onto
+  channel 0's: no provisional seam, no layout vote -- the vote only finds the residual
+  offset, in a window a few pixels wide.  This is the change that fixes the failure.
+* **Dual-colour bead calibration** the same: the beads cut by the entry's layout.
+* `RegisterSettings.layout` gains *microscope*, the default when the entry has regions.
+
+**Filled in**: in the manager's *Channels* tab, on a frame of a file -- the regions drawn
+over it, dragged or typed, a seam's width and the EMU split as a start
+(`emu.chip_split`), a *from this registration* button that takes the halves of a
+`_2ct.h5` or dual calibration that is known to be right.
+
+### 2. The objective
+
+Fixed per entry (we do not swap objectives), a section of its own rather than loose
+parameters, so the manager can show it as a form and a version can hold it:
+
+```json
+"objective": {"name": "Olympus UPLAPO100XOHR", "magnification": 100, "NA": 1.5,
+              "immersion": "oil", "n_immersion": 1.518, "n_coverslip": 1.523,
+              "coverslip_design_um": 170, "tube_lens_mm": 180}
+```
+
+`NA`, `n_immersion`, `n_coverslip`, `coverslip_design_um` are what uiPSF reads today
+(`OpticsSettings.resolved`), from `parameters`; they move here, with `parameters` still
+read for old entries.  The magnification and tube lens give the nominal pixel (chip pixel
+over the total magnification), shown beside the learnt `pixel_nm` as a check, never used in
+its place.
+
+### 3. The filters
+
+The filter names are the data today (`676/37` -> 676).  What that cannot say -- a long
+pass, a band whose name is not its band, an arm bounded by the splitting dichroic -- goes
+in a table of the filters by name, shared by every device that holds them:
+
+```json
+"filters": {"665LP": {"from_nm": 665}, "700/100": {"centre_nm": 700, "width_nm": 100},
+            "Empty": {}},
+"manual": {"splitting dichroic": {"states": ["none", "640LP", "665LP"], "default": "665LP"}}
+```
+
+* An arm's **emission** is its band cut by what else is in its path -- the arm's filter, the
+  common wheel, the splitting dichroic's side -- and the wavelength uiPSF takes is the
+  centre of that, or one typed per filter where the dye matters more than the band
+  (`wavelength_nm`).  A band with no upper bound (a long pass alone) is missing, as now.
+* **Manual elements** (planned since 2026-10-22): a device no file records, with a default,
+  set where the microscope is found (the found-settings line) and kept with a calibration
+  like any state.  The splitting dichroic is the first: *none* is one channel over the
+  whole chip -- the answer to single or dual, which nothing else records.
+
+### 4. A default PSF
+
+`pupils` already keeps a learnt pupil per state of the 3D lens (`keep_pupil`, *Add to
+microscope...*), and in situ learning starts from it.  What is missing:
+
+* **Shipped ones**: M2's, M5's and M6's minimal pupils from the lab's bead models
+  (`benchmarks/uipsf/results/lab_beads.jsonl`), so a fresh install has them.
+* **A PSF from the description**: `uipsf` builds a `VectorPSF` from a kept pupil and the
+  resolved optics (a constructor beside `export.sample_psf`), so that what today needs a
+  model inside a spline's calibration can take the microscope's instead: *Simulate*'s PSF
+  (*microscope's default*), Spline 3D's *focus* with no model file, and a first fit of
+  astigmatic data with no calibration at all (a spline sampled from it, kept as a
+  calibration in `calibration_list` marked *default*, never chosen by *auto* over a measured
+  one).
+* Per arm where the arms differ (the reflected arm's astigmatism), keyed `3DA: on /
+  reflected`; the arm-less key stays the common one.
+
+### 5. The manager
+
+Tabs: *Objective* (the form above), *Filters*, *Devices* (as now, with manual elements),
+*Channels* (the regions on a frame, per camera), *PSF* (the kept pupils, their source and
+date, a drawing of each), *Versions*.  *Check a file* shows everything resolved, the
+channels drawn on its frame.
+
+### 6. The entries
+
+* **M2**: regions for the iXon and the Evolve from its dual-colour data; the older EMU
+  configurations as dated versions -- `ht-SMLM` (`Servos-Position0` the wheel,
+  `Servos-Position3` slider 1, a 700/50, BFP on `Servos-Position2`) and the `Mojo-` era
+  (other tags, 3DA on at 37000) -- when their dates are known.
+* **M5**: regions (EMU's horizontal split at 251) and which arm is which.
+* **M6**: new, from `Setups/M6/config.uicfg`: M5's layout with the serial MLE
+  (`iChrome-MLE-…`), wheels `transmitted_ Filter Wheel-2-State` (transmitted, the `-2`)
+  and `reflected_ Filter Wheel-State` (700/100 at 3), the 3D lens reversed (on 44317, off
+  0), TIRF 19040/21040.  Nothing in its files identifies it (no serial); an `identify` tag
+  is needed from the instrument.
+
+### Order of work
+
+1. The schema and its resolution (`main_channel`, regions per camera, `objective`,
+   `filters`, `manual`), old entries read as before; tests.
+2. The two-colour fitters, the calibration pass and the dual bead calibration on the
+   entry's layout through `ChannelSource`; 4Pi beads with `as_of`; tests on simulated split
+   data with a known arrangement, and on the test data's M2 dual-colour movie.
+3. The manager's tabs; its page.
+4. The default PSF: the builder, the shipped pupils, *Simulate* and *focus* reading it.
+5. M2, M5, M6 filled in.
+
+### Needed from the lab
+
+The objective of each (name, NA, immersion), the tube lens or total magnification, the
+camera on M5 and M6 (model, pixel), which arm lands on which half and whether one is
+mirrored on each, the splitting dichroics in use, an identifying property for M6, and the
+dates of M2's EMU configurations.
+
+## Optical paths (proposed 2026-12-03)
+
+For the scanned-PSF learning (`docs/uipsf/scanned-psfs.md` §8a), with Jonas: an entry may describe its
+optical paths, element by element at their real positions, **as an option and for information first**.  A
+parser turns a path into the effective numbers the models take, and puts them into the fields they would
+otherwise be typed into; the models never trace a path.  Without a path nothing changes.
+
+**What a path holds.**  A list per path -- an excitation path per laser, the detection path -- of elements
+along the axis, each with:
+
+* a kind: `laser`, `iris`, `slm`, `lens`, `mirror`, `scanner`, `dichroic`, `objective`, `pinhole`,
+  `detector`, `camera`;
+* its position in mm along the unfolded axis, from the path's start (a mirror folds the beam and adds
+  nothing);
+* its numbers: a lens's focal length, a clear aperture (diameter), an SLM's pixel pitch and size, a
+  detector's diameter, an objective's focal length and NA;
+* a note, and optionally a device it follows, as a parameter does: the bypass mirror choosing between the
+  Gaussian and the SLM branch, a pinhole slider its diameter.
+
+For the PhaseFLUX confocal, roughly:
+
+    "paths": {
+      "excitation 640": [
+        {"kind": "laser", "at": 0},
+        {"kind": "iris", "at": 155, "diameter": 1.1},
+        {"kind": "slm", "at": 200},
+        {"kind": "lens", "at": 450, "f": 250},
+        {"kind": "lens", "at": 1200, "f": 500},
+        {"kind": "scanner", "at": 1700},
+        {"kind": "lens", "at": 1800, "f": 100, "note": "scan lens"},
+        {"kind": "lens", "at": 2100, "f": 200, "note": "tube lens"},
+        {"kind": "objective", "at": 2300, "f": 1.8, "na": 1.45}],
+      "detection": [
+        {"kind": "objective", "at": 0, "f": 1.8, "na": 1.45},
+        {"kind": "lens", "at": 201.8, "f": 200, "note": "tube lens"},
+        {"kind": "lens", "at": 501.8, "f": 100, "note": "scan lens"},
+        {"kind": "dichroic", "at": 600},
+        {"kind": "lens", "at": 676.8, "f": 75},
+        {"kind": "pinhole", "at": 751.8, "diameter": 2.0},
+        {"kind": "lens", "at": 851.8, "f": 100},
+        {"kind": "lens", "at": 981.8, "f": 30},
+        {"kind": "detector", "at": 1011.8, "diameter": 0.18, "note": "APD"}]}
+
+(the positions here are the ideal 4f ones; the real ones are the point.)
+
+**What the parser derives** (`smappy/optical_path.py`, numpy, paraxial ray matrices with the real
+distances, microseconds):
+
+* the conjugate planes -- where each pupil and image plane falls -- and the magnification between any two
+  (SLM to back aperture ×4, sample to pinhole ×83.3, to the APD ×25);
+* each aperture in NA units and its distance from the nearest pupil plane (the iris's Fresnel shadow, 45 mm
+  before the SLM), and what clips where;
+* the beam's collimation at the back aperture from relays that are not exactly 4f, as defocus there, which
+  with the beam off the objective's axis is spherical turned partly into coma (scanned-psfs.md §8a);
+* the detector back-projected into the sample, its size and offset;
+* the mm per pupil radius at every plane, so alignment is reported in µm where it is adjusted (the SLM, the
+  scanner, the back aperture);
+* the drawing of the unfolded path (`benchmarks/uipsf/real/confocal_beam_path.py`, made general).
+
+**What it fills**: for a scanned model the iris's NA and distance, the SLM-to-back-aperture magnification,
+the detector's size and magnification; for a widefield entry the pixel from the camera's pixel and the
+magnification, where the entry gives none.  Each value carries its `Source` ("the optical path"), and a value
+typed in the entry wins over the parsed one.  A re-alignment that moves elements is a new version of the
+entry, so the paths over time are kept with their dates.
+
+Also the scanner's volts to nm (the PhaseFLUX's 1324 / 1907 nm per V) and the SLM's label device belong to
+the entry, beside the path.
 
 ## Next
 

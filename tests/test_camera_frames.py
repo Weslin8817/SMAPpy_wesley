@@ -75,7 +75,7 @@ def test_a_calibration_from_the_beads_fits_the_astigmatic_frames_in_z(tmp_path):
     against true, the slope was -0.96).  Both simulations use one PSF, so the
     fit must give z back with the right sign, no offset and no change of
     scale -- on the isolated spots: over all of them the slope was 0.93, from
-    the quarter with a neighbour in their ROI (NOTES.md, "Crowding
+    the quarter with a neighbour in their ROI (docs/NOTES.md, "Crowding
     compresses z").
     """
     tifffile = pytest.importorskip("tifffile")
@@ -218,7 +218,8 @@ def test_the_split_camera_frames_give_back_their_transformation_and_their_dyes(t
     from scipy.spatial import cKDTree
     from smappy.calibrate.transform import load_transform
     from smappy.plugins import Context
-    from smappy.plugins.fit import (CameraSettings, ChannelTransformSettings,
+    from smappy.plugins.fit import (CameraSettings, ChannelsSettings, ChannelTransformSettings,
+                                    DualGaussianModelSettings,
                                     DualGaussianFit, DualGaussianFitSettings,
                                     OutputSettings, SourceSettings)
     from smappy.simulate import dual_camera_frames, dual_transformation
@@ -228,7 +229,9 @@ def test_the_split_camera_frames_give_back_their_transformation_and_their_dyes(t
     result = DualGaussianFit().run(Context(), DualGaussianFitSettings(
         source=SourceSettings(path=str(tmp_path / "two.tif")),
         camera=CameraSettings(conversion=0.5, offset=100.0, pixelsize_um=0.1),
-        transform=ChannelTransformSettings(calibrate=True, calibrate_skip=0),
+        # the simulation names no microscope: its split is chosen, as the tutorial chooses it
+        channels=ChannelsSettings(layout="up-down", main_channel="upper"),
+        model=DualGaussianModelSettings(registration=ChannelTransformSettings(map="movie", calibrate_skip=0)),
         output=OutputSettings(path=str(tmp_path / "two.hdf5"))))
     probe = np.array([[5.0, 105.0], [95.0, 195.0], [50.0, 150.0]])
     true = (np.c_[probe, np.ones(3)] @ dual_transformation().T)[:, :2]

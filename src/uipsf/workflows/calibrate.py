@@ -81,6 +81,16 @@ def gaussian_transforms(model, batch) -> dict:
             and g["transform_fit"][c]["rms_px"] <= GAUSS_MAX_RMS_PX}
 
 
+def field_for(psf, centre_px, pixel_size_nm):
+    """The `FieldPolynomial` a channel with ``psf`` learns about ``centre_px``: the default terms of the modes
+    its pupil learns (astigmatism needs order 2, coma 3; a held mode has no centre to vary about), None when
+    it learns none of them."""
+    from ..model.field import DEFAULT_TERMS
+    learnt = set(getattr(psf.pupil, "phase_modes", ()))
+    terms = [t for t in DEFAULT_TERMS if t[0] in learnt]
+    return FieldPolynomial(centre_px, pixel_size_nm, terms=terms) if terms else None
+
+
 def bead_model(optics, settings: BeadSettings, roi_shape, transforms=None, z_max_nm: float = 0.0,
                device=None, dtype=torch.float32, held: Held | None = None, field_centre_px=None) -> ForwardModel:
     """The model a bead calibration learns: one channel per `Optics` in ``optics`` (one, or a list, the
@@ -90,6 +100,8 @@ def bead_model(optics, settings: BeadSettings, roi_shape, transforms=None, z_max
     ``z_max_nm`` from aliasing.  ``held``: what each channel's pupil holds (`Held`).  ``settings.fit_tilt``
     learns the coverslip's tilt (`BeadStackGeometry`): seen by beads only through a coverslip of another index
     than the immersion's, a water or silicone objective's (`Optics.coverslip_matters`).
+    ``settings.field_dependence``: astigmatism and coma varying over the chip in every channel, each its own
+    `FieldPolynomial` of the main channel's chip position about ``field_centre_px``.
 
     Each channel learns its own γ (the user's decision, November 2026): two colours pass the objective at
     different angles near the edge.  To revisit: if the channels' γ come out alike, one shared γ is fewer
@@ -103,18 +115,21 @@ def bead_model(optics, settings: BeadSettings, roi_shape, transforms=None, z_max
         psf = make_psf(o, settings.psf, roi_shape, held=held, bead_radius_nm=settings.bead_diameter_nm / 2,
                        z_max_nm=z_max_nm, device=device, dtype=dtype)
         field = None
-        if settings.field_dependence and not channels:          # the main channel only, for now
+        if settings.field_dependence:
             if field_centre_px is None:
                 raise ValueError("a field-dependent model needs the field's centre (the beads' chip positions)")
-            field = FieldPolynomial(field_centre_px, o.pixel_size_nm)
+            # every channel its own polynomial of the main channel's chip position, which is the sample's
+            # (`Batch.field_xy`): docs/uipsf/field-dependence.md §13.2
+            field = field_for(psf, field_centre_px, optics[0].pixel_size_nm)
         channels.append(Channel(psf, transform=H, field=field))
     return ForwardModel(channels, geometry=BeadStackGeometry(drift=settings.drift, fit_tilt=settings.fit_tilt))
 
 
 def insitu_model(optics, spec: PSFModelSettings, roi_shape, focus_nm: float, z_max_nm: float = 1000.0,
-                 device=None, dtype=torch.float32, held: Held | None = None, fit_focus: bool = True,
-                 fit_tilt: bool = False) -> ForwardModel:
-    """The model in situ learning learns (plan §9, M5): one channel, the pupil and blur as ``spec``
+                 device=None, dtype=torch.float32, held: Held | list | None = None, fit_focus: bool = True,
+                 fit_tilt: bool = False, field_centre_px=None, transforms=None,
+                 channel_options: list | None = None) -> ForwardModel:
+    """The model in situ learning learns (plan §9, M5): the pupil and blur as ``spec``
     describes them for a point (`make_psf`; no bead's size, and no SAF damping, which is the beads': a
     molecule's light beyond the critical angle follows its own depth), molecules in the sample seen through
     ``focus_nm`` (`InSituGeometry`; held there with ``fit_focus`` off, the coverslip's tilt learnt with
@@ -122,14 +137,71 @@ def insitu_model(optics, spec: PSFModelSettings, roi_shape, focus_nm: float, z_m
     orders (`held_from`).  The pupil sampling keeps defocus up to ``z_max_nm`` from aliasing: the
     molecules' distance from the plane in focus, not their depth, since the depth's and the focus's waves
     largely cancel there and the light beyond the critical angle decays rather than aliases.  ±1 µm needs
-    64 samples at NA 1.43; 2 µm asked for 96, 2.25 times the work."""
+    64 samples at NA 1.43; 2 µm asked for 96, 2.25 times the work.
+
+    ``field_centre_px``: astigmatism and coma varying over the chip about it (`FieldPolynomial`, as beads
+    learn them; `docs/uipsf/field-dependence.md` §13.3).  No focal surface: each molecule's height is free,
+    and takes a tilted or curved focus up as a bead's z does -- the coverslip's edge measured per region of the
+    field says how far the focus varies over it (`insitu_rounds.edge_over_field`).
+
+    **Several channels** (a chip split in two, Spline 3D 2C): ``optics`` one `Optics` per channel, the main
+    one first, ``transforms`` each secondary's map to the main chip (as `bead_model`'s), ``held`` one `Held`
+    per channel (each channel's own pupil, from a two-channel bead model), and ``channel_options`` one dict of
+    `Channel` keywords per secondary channel: whether its transform and defocus offset are learnt or held at
+    the bead model's, its starting share, one share per molecule for two dyes.  The focus is the main
+    channel's; a secondary's own plane is its ``ch<c>.dz`` from it."""
     from dataclasses import replace as replaced
 
     from ..model import Bleaching, InSituGeometry
-    psf = make_psf(optics, replaced(spec, saf_damping=False), roi_shape, held=held, z_max_nm=z_max_nm,
-                   device=device, dtype=dtype)
-    return ForwardModel([Channel(psf)], geometry=InSituGeometry(focus_nm, fit_focus=fit_focus, fit_tilt=fit_tilt),
+    several = isinstance(optics, (list, tuple))
+    optics = list(optics) if several else [optics]
+    held = list(held) if isinstance(held, (list, tuple)) else [held] * len(optics)
+    transforms = list(transforms) if transforms is not None else [None] * len(optics)
+    options = [{}] + list(channel_options or [{}] * (len(optics) - 1))
+    if not (len(held) == len(transforms) == len(options) == len(optics)):
+        raise ValueError(f"{len(optics)} channels of optics, {len(held)} held, {len(transforms)} transforms and "
+                         f"{len(options) - 1} secondaries' options")
+    channels = []
+    for c, (o, h, H, opts) in enumerate(zip(optics, held, transforms, options, strict=True)):
+        psf = make_psf(o, replaced(spec, saf_damping=False), roi_shape, held=h, z_max_nm=z_max_nm,
+                       device=device, dtype=dtype)
+        field = None if field_centre_px is None else field_for(psf, field_centre_px, optics[0].pixel_size_nm)
+        channels.append(Channel(psf, field=field, transform=H, **(opts if c else {})))
+    return ForwardModel(channels, geometry=InSituGeometry(focus_nm, fit_focus=fit_focus, fit_tilt=fit_tilt),
                         intensity=Bleaching(order=0))
+
+
+def molecule_stack_model(optics, spec: PSFModelSettings, roi_shape, sweeps: int, focus_nm, centre_px,
+                         height_nm: float | None = None, transforms=None, z_max_nm: float = 1100.0, device=None,
+                         dtype=torch.float32, field_dependence: bool = False) -> ForwardModel:
+    """The model learnt from single molecules on the coverslip through z sweeps (`CoverslipStackGeometry`,
+    `molecule_stack`): one channel per `Optics` in ``optics``, the main one first, secondaries started at
+    ``transforms`` as `bead_model`'s; each a point's PSF as ``spec`` describes it, with no SAF damping of
+    the pupil's own: the molecules' common height ``geometry.height`` (learnt, or held at ``height_nm``)
+    decays the supercritical light, and only that (`VectorPSF.saf_only_depth`: the phase at that height is
+    every molecule's, the pupil's and the foci's to take up; drawn, the pupil is the objective's with it taken
+    out, `VectorPSF.for_emitters`).  One focus per sweep, shared by the channels; one photon
+    count per molecule.  ``z_max_nm`` the sampling's defocus: the sweeps' ±1 µm and a margin.
+
+    ``field_dependence``: astigmatism and coma varying over the chip (`FieldPolynomial`, centred at
+    ``centre_px`` as the focal plane is) and the focal surface's curvature (`CoverslipStackGeometry`'s
+    ``curvature``), as beads learn them.  Each molecule is at its own place, so thousands of them sample the
+    field far more densely than 20-50 beads.  In every channel, each its own polynomial of the main
+    channel's chip position, as `bead_model`'s (`docs/uipsf/field-dependence.md` §13.2)."""
+    from dataclasses import replace as replaced
+
+    from ..model import Bleaching, CoverslipStackGeometry
+    optics = [optics] if not isinstance(optics, (list, tuple)) else list(optics)
+    transforms = list(transforms) if transforms is not None else [None] * len(optics)
+    channels = []
+    for o, H in zip(optics, transforms, strict=True):
+        psf = make_psf(o, replaced(spec, saf_damping=False), roi_shape, z_max_nm=z_max_nm, device=device, dtype=dtype)
+        psf.saf_only_depth = True
+        field = field_for(psf, centre_px, optics[0].pixel_size_nm) if field_dependence else None
+        channels.append(Channel(psf, transform=H, field=field))
+    geometry = CoverslipStackGeometry(sweeps, focus_nm, centre_px, optics[0].pixel_size_nm, height_nm=height_nm,
+                                      curvature=field_dependence)
+    return ForwardModel(channels, geometry=geometry, intensity=Bleaching(order=0))
 
 
 def start_values(model: ForwardModel, previous) -> dict:
@@ -159,9 +231,10 @@ def start_values(model: ForwardModel, previous) -> dict:
                 if j in old_modes:
                     value[i] = coeff[old_modes.index(j)]
             out[name] = value
-        if isinstance(new.psf.pupil, MinimalPupil) and isinstance(old.psf.pupil, MinimalPupil):
+        if isinstance(new.psf.pupil, ZernikePupil):
             learnt = {s.name for s in new.psf.pupil.specs()}          # not a held γ, nor h without a ring
-            for n in ("pupil.gamma", "pupil.ring_h", "pupil.na"):
+            mine = ("pupil.gamma", "pupil.ring_h", "pupil.na") if isinstance(old.psf.pupil, MinimalPupil) else ()
+            for n in mine + ("pupil.ring_h",):
                 if pre + n in shared and n in learnt:
                     out[pre + n] = shared[pre + n]
         if new.psf.fit_sigma and pre + "psf.sigma" in shared:
@@ -190,6 +263,17 @@ def pixel_converted(sigma, old, new):
     return torch.sqrt(torch.clamp(total - px(new) ** 2, min=1.0))
 
 
+def learning_batch(batch, settings=None):
+    """The slices a bead calibration learns from: every n-th, n·Δz at most the settings' *largest z step*
+    (`Batch.thinned`, the middle slice kept), then those within their *learn z range* of the focus
+    (`Batch.within`).  Settings without these (a model file of before November 2026, or None) learnt
+    every 50 nm over the whole stack.  Whatever reads a calibration's beads back takes the same slices,
+    from ``cal.options``: per-slice parameters (a drift per slice) belong to them."""
+    from .beads import MAX_DZ_NM
+    max_dz = getattr(settings, "max_dz_nm", MAX_DZ_NM)
+    return batch.thinned(max_dz).within(getattr(settings, "z_range_nm", None))
+
+
 def calibrate_beads(batch, optics, settings: BeadSettings | None = None, *, transforms=None,
                     geometry: dict | None = None, start=None, noise=None, decisions: dict | None = None,
                     warm_start: Calibration | None = None, progress=None, cancel=None, device=None,
@@ -204,6 +288,7 @@ def calibrate_beads(batch, optics, settings: BeadSettings | None = None, *, tran
     ``warm_start`` is the window's *Recalculate*: the same beads, the previous fit
     of this calibration.  ``decisions``, ``progress`` and ``cancel`` as in `learn_beads`."""
     settings = settings if settings is not None else BeadSettings()
+    batch = learning_batch(batch, settings)
     if warm_start is not None:
         model = warm_start.model
     else:
@@ -224,7 +309,7 @@ def calibrate_beads(batch, optics, settings: BeadSettings | None = None, *, tran
             values.pop(prefix(c) + "transform", None)
     rejection = RejectionSettings(k=settings.rejection_k)
     cal = learn_beads(model, batch, noise, decisions=decisions, warm_start=warm_start, rejection=rejection,
-                      heldout=settings.heldout, progress=progress, cancel=cancel, geometry=geometry,
+                      heldout=settings.heldout, progress=progress, cancel=cancel, geometry=geometry, max_dz_nm=None,
                       start=values, start_stage1=values is not None)
     cal.options = settings
     if warm_start is None and model.n_channels > 1:

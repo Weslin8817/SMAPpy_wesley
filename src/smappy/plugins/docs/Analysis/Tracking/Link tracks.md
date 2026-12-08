@@ -1,6 +1,6 @@
 ---
-version: "1"
-covers: [smappy.tracking.link.candidates, smappy.tracking.link.link_simple, smappy.tracking.link.link_global, smappy.tracking.link.track_ids, smappy.tracking.link.link_tracks, smappy.tracking.link.score, smappy.plugins.link_tracks.LinkTracks.run, smappy.simulate.tracks.simulate_tracks]
+version: "6"
+covers: [smappy.plugins.link_tracks.link_by_offsets, smappy.track_net.link_cues, smappy.track_net.link_options, smappy.tracking.link.candidates, smappy.tracking.link.link_simple, smappy.tracking.link.link_global, smappy.tracking.link.track_ids, smappy.tracking.link.link_tracks, smappy.tracking.link.score, smappy.plugins.link_tracks.LinkTracks.run, smappy.simulate.tracks.simulate_tracks]
 ---
 
 ## What it does
@@ -10,8 +10,8 @@ localized again in frame after frame as it moves, and its
 [track](plugin:Panels/Glossary) -- the localizations of one particle in
 time order -- shows how it moves: freely, slowly, confined, or switching
 between the two.  This plugin decides which localizations belong to one
-particle and names each track, writing two columns onto the table:
-`track_id` (1, 2, ... in the order the tracks start, 0 for a localization
+particle and names each track, writing two attributes onto the table:
+`track_id` (1, 2, ... in the order the tracks start, -1 for a localization
 in no track) and `track_length` (how many localizations the track has).
 
 Here the tracks are fitted from single molecules, so they are **sparse**:
@@ -37,19 +37,40 @@ On sparse tracks the two give the same links to within a few in a
 thousand, and the simple one is several times faster (the benchmark
 below).
 
-A track is a [region](plugin:Panels/Glossary): `track_id` is an id column
+A third, **predicted offsets**, is for a table of
+[Fit moving spots (network)](plugin:Localize/Track fit network) only, and is
+offered only where the table has the network's offsets and motion states.
+There the [neural network](plugin:Panels/Glossary) has said for each
+localization where its molecule was in the frame before, and how sure it
+is, and whether it is still, walking or diffusing.  Each localization joins
+the track whose motion predicts it best, a walker on its own line and a
+stuck molecule where it was, linked forwards and backwards in time.  That is
+the fitter's own linking: this runs it again with other settings, without
+fitting the movie again.
+
+A track is a [region](plugin:Panels/Glossary): `track_id` is an id attribute
 like `cluster_id`, so any measurement offered per region runs once per
 track (a **block** of a [chain](plugin:Panels/Glossary) set to *for each*
 `track_id`, or the [per-region steps](plugin:Panels/Regions tab)), a
 filter on `track_length` keeps the long tracks, and
 [Segment regions](plugin:Analysis/Regions/Segment regions), *from an id
-column*, makes an ROI of each track to review.
+attribute*, makes an ROI of each track to review.
 
 It links the localizations the layer's [filter](plugin:Panels/Glossary) and
-ROI keep; the rest get `track_id` 0.  It always links the single
+ROI keep; the rest of the files and channels the layer shows get `track_id`
+-1.  Other files and channels keep their tracks, and the new ones are
+numbered after them, so two files on two layers are linked one after the
+other.  It always links the single
 localizations, never [merged blinks](plugin:Panels/Glossary): merging joins
 the localizations in consecutive frames that lie close together, which for
 a slow particle is its whole track.
+
+**Which layers it reads.**  With more than one localization
+[layer](plugin:Panels/Glossary) visible, *layer* chooses: all visible layers
+together, the default, or one of them -- what it acts on is what those
+layers show.  With one layer visible the choice is not shown, and a hidden
+layer is never read.  Before version 4 it read layer 1 alone, whichever
+layers were shown.
 
 ## How it works
 
@@ -63,10 +84,10 @@ frame, truth = np.asarray(locs["frame"]), np.asarray(locs["track_id_true"])
 
 def draw(ax, ids, title):
     order = np.lexsort((frame, ids))
-    for t in np.unique(ids[ids > 0]):
+    for t in np.unique(ids[ids >= 0]):
         rows = order[ids[order] == t]
         ax.plot(x[rows] / 1000, y[rows] / 1000, lw=0.8, color=f"C{t % 10}")
-    ax.scatter(x[ids == 0] / 1000, y[ids == 0] / 1000, s=4, c="0.5", zorder=3)
+    ax.scatter(x[ids < 0] / 1000, y[ids < 0] / 1000, s=4, c="0.5", zorder=3)
     ax.set_title(title, fontsize=9)
     ax.set_aspect("equal")
     ax.set_xlabel("x (µm)")
@@ -88,7 +109,7 @@ with the smallest sum of squared jumps.
 
 **3. Tracks.**  The chains of links are numbered 1, 2, ... in the order
 they start.  A chain of fewer than *minimum length* localizations -- a lone
-localization included -- gets 0.
+localization included -- gets -1.
 
 ```figure Simulated tracks over 60 frames, the fluorophores dark in 15% of the frames for 1.5 frames on average. Left, the truth; middle, linked without memory: every dark frame cuts a track in two (and lone localizations, grey, are in none); right, with memory 2 the dark frames are bridged and most tracks come out whole; where three particles cross (bottom left) some are still mixed up.
 fig.set_size_inches(9, 3.4)
@@ -144,6 +165,27 @@ simple one gives the closest pair first and may leave the other particle
 with no link, where the global one may prefer two slightly longer jumps.
 On the benchmark below, global assignment found exactly trackpy's links.
 
+**Predicted offsets.**  The linking of
+[Fit moving spots (network)](plugin:Localize/Track fit network), whose page
+has the cost and the reasons.  With *linker* *states, both ways*: each
+track's still, walking and diffusing predictions weighted by its state
+probabilities, one optimal assignment per own frame of the links costing
+less than *link cost*, a moving track waiting *memory* own frames and a
+still one *still track memory*, run forwards and backwards and the links
+both make kept.  With *offsets, two layers*: the cost the distance between
+an end and where a localization says its molecule was, in units of that
+offset's sigma, no link beyond *gate* sigmas, the still localizations (still
+probability above *still above*) linked apart with *still memory* and
+*still gate*.  Either way each track is cut at jumps and sharp turns with
+*cut at jumps and turns*.  It counts in each colour's own frames -- under alternating
+excitation every other frame -- from the fit's record in the table, else
+every other frame where a colour's localizations keep to one parity, and
+*memory* is in those frames.  The positions are put into camera pixels by
+the table's pixel size, as the offsets are in pixels.  *maximum jump* and
+*in 3D* are not read.  Beside the ids it writes `layer`, 1 for a
+localization called still (above *still above*), as the fitter does, which
+[Classify tracks](plugin:Analysis/Tracking/Classify tracks) reads.
+
 **Groups.**  Each file is linked on its own, and with *per channel* each
 channel too, so that two files or two channels are never one track.  Track
 ids continue from one group to the next.
@@ -156,7 +198,7 @@ times the root-mean-square jump $J$ as it is measured, with the precision
 $\sigma$ of both ends.  Over densities of 0.02 to 1 particles per µm² and
 jumps of 50 to 400 nm, compared by the ratio of the jump to the mean
 distance between nearest neighbours, $1/(2\sqrt{\rho})$ at density
-$\rho$ (the study `studies/tracking/bench.py`):
+$\rho$ (the study `benchmarks/studies/tracking/bench.py`):
 
 | jump / spacing | true links found | wrong links | whole tracks |
 | --- | --- | --- | --- |
@@ -208,6 +250,9 @@ ax.legend(fontsize=7, loc="lower left")
 then *global assignment* gets a few percent more links right, at a few
 times the time (still seconds for a million localizations).
 
+*predicted offsets* only for a table of Fit moving spots (network), to try
+other linking settings on it without fitting the movie again.
+
 ### max_jump_nm
 About three times the root-mean-square jump as measured, precision
 included: for a particle with diffusion coefficient $D$ (µm²/s) over a
@@ -224,6 +269,31 @@ still cuts the track.  Each frame more lets a track continue after a
 longer gap, but also lets an ending track be joined to a particle that
 appears near its end.  0 cuts a track at every missed frame.
 
+With *predicted offsets* it counts own frames, and each one more found
+the simulations' walkers more often and their precision lower (see
+Fit moving spots (network)).
+
+### offsets.linker
+*states, both ways* is what the fitter links with; *offsets, two layers*
+gives the tracks of SMAPpy before 2026-12, for a comparison on the same
+table.
+
+### offsets.still_track_memory
+2 is the fitter's: at 10 a stuck molecule's track collected whatever passed
+it later.
+
+### offsets.link_cost
+3 is the fitter's; lower keeps fewer links, and a change of 1 is a factor
+of 2.7 in how much better than chance a link must be.
+
+### offsets.layers
+*offsets, two layers* only.  Off for slowly diffusing molecules, which the network calls still half of
+the time: linked apart, their tracks break at every flip.
+
+### offsets.gate
+*offsets, two layers* only.  3 on the kinesin simulations; wider joins a crowded field's neighbours,
+narrower breaks tracks whose offsets the network got a little wrong.
+
 ### min_length
 2 drops only the lone localizations.  An analysis of motion wants more:
 an MSD needs several steps per track, so 5 or more.  It
@@ -233,20 +303,21 @@ changes nothing about the links, only which tracks get an id.
 `track_id` unless there is a reason: link a second time with other
 settings into `track_id_strict`, say, to compare the two, or link a MINFLUX
 file without touching its `tid`.  The lengths go to the same name with
-`_length` for `_id` (`track_id_strict_length`).  It writes a new column,
-`track_id`, or one it wrote before -- never over a column of the table's
+`_length` for `_id` (`track_id_strict_length`).  It writes a new attribute,
+`track_id`, or one it wrote before -- never over an attribute of the table's
 own, so a typo cannot overwrite `frame`.  What reads tracks (the *tracks*
-render mode, Tracking analysis) has a *track id* to choose the column.
+render mode, Tracking analysis) has a *track id* to choose the attribute.
 
 ## Output
 
-The table with `track_id` and `track_length`, a line with the number of
+The table with `track_id` and `track_length` (and `layer` with *predicted
+offsets*), a line with the number of
 tracks, the localizations in them, the mean length and the settings, and
 a figure: the tracks drawn as lines (at most 3000 of them), and how many
 localizations the tracks have.  Good tracking shows long tracks with a
 length distribution that falls off smoothly; many tracks of 2-3
 localizations, where long ones are expected, mean the maximum jump or the
-memory is too small.  Both columns keep their value on merged blinks (the
+memory is too small.  Both attributes keep their value on merged blinks (the
 largest, a recipe with the rule `max`), so a layer that merges blinks
 still shows the tracks.
 
@@ -267,7 +338,7 @@ Crocker and Grier's code (`mytrack.m`).  The main changes:
   invites wrong links.
 * Every file is linked on its own, and each channel with *per channel*;
   SMAP linked all, per layer, or per channel of one file.
-* A localization in a track shorter than the minimum gets `track_id` 0, and
+* A localization in a track shorter than the minimum gets `track_id` -1, and
   `track_length` is written with the ids in one run.
 
 ## References

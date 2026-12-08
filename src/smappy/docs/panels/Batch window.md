@@ -2,7 +2,7 @@
 title: Batch window
 summary: Runs one chain of plugins over many files, each on its own, and writes every file's table, numbers and figures to an output folder with a summary of all of them.
 widget: smappy.gui.batch_window.BatchWindow
-covers: [smappy.gui.batch_window.BatchWindow, smappy.batch.resolve_inputs, smappy.batch.validate, smappy.batch.settings_for, smappy.batch.fingerprint, smappy.batch.run_one, smappy.batch.run, smappy.batch.write_summary, smappy.batch.summary_rows, smappy.batch.scalars, smappy.batch.json_safe, smappy.batch.publish, smappy.batch.watch, smappy.batch.is_complete, smappy.batch.stop_on_stdin, smappy.batch_page.write_page, smappy.batch_page.trend_columns, smappy.batch_page.draw_trends]
+covers: [smappy.gui.batch_window.BatchWindow, smappy.batch.resolve_inputs, smappy.batch.entry_datasets, smappy.datasets.find, smappy.datasets.parse_filter, smappy.batch.validate, smappy.batch.settings_for, smappy.batch.fingerprint, smappy.batch.run_one, smappy.batch.run, smappy.batch.write_summary, smappy.batch.summary_rows, smappy.batch.scalars, smappy.batch.json_safe, smappy.batch.publish, smappy.batch.watch, smappy.batch.is_complete, smappy.batch.stop_on_stdin, smappy.batch_page.write_page, smappy.batch_page.trend_columns, smappy.batch_page.draw_trends]
 ---
 
 ## What it does
@@ -23,10 +23,12 @@ table, the figures each step drew and a record of each step's numbers; the
 batch as a whole gets a table with one row per file.
 
 The chain can start with a fit (a *Localize* plugin), and then the inputs are
-camera images; otherwise the inputs are localization files.  Either way one
-input is one file.
+raw camera images; otherwise they are localization files.  The line above
+the files says which.  Either way the batch runs once per **data set**: a
+localization file, or one acquisition -- a TIFF stack, a Micro-Manager
+series however many files it fills, an NDTiff folder, a DCIMG series.
 
-With *watch* ticked, the batch does not end with the files there are: it
+With *watch the folders* ticked, the batch does not end with the files there are: it
 keeps looking at the folders and runs the chain on each new file as soon as
 the microscope has finished writing it -- for a folder that fills during a
 day of acquisitions, or the same bead sample measured every week.  A summary
@@ -34,7 +36,7 @@ page in the output folder shows every file with its figures and numbers, and
 plots chosen numbers across the files in the order they were taken, so a
 change in the instrument shows as a trend.
 
-It opens from **Plugins > Batch...**, or on its own as `smappy-batch-gui`.  It
+It opens from *Batch processing...* at the top of the Analysis tab, from **Plugins > Batch...**, or on its own as `smappy-batch-gui`.  It
 is a front end to the job file and the command `smappy-batch`: everything it
 does can be repeated from a terminal with the file it writes.  The **?** at
 its top right (or F1) opens this page.
@@ -54,15 +56,21 @@ input.  Errors stop the run and are listed in the log; warnings -- a step
 saved with an older version of its plugin, a second step that makes a table
 of its own -- are listed and the run goes ahead.
 
-**3. The files.**  A row of the *files* table is a file, or a folder with the
-patterns its files must match (searched in every subfolder).  The rows are
-resolved into one list at the start.  A file named twice -- by a folder and
-again on its own -- is processed once, in its first place.  The output
-folder is never searched, so a second run does not take its own results for
-input.
+**3. The files.**  A line of the *files* list is a data set added on its
+own, or a folder.  A folder stays a folder: it unfolds into the data sets
+found in it and its subfolders, of the kind the chain reads, and they are
+found again at every run and, while watching, every two seconds -- so a
+data set written later is run too.  A folder holding raw stacks and their
+fits gives the stacks to a chain that fits and the fits to one that does
+not.  A file of the other kind stays in the list, greyed and marked
+*skipped*: changing the chain back brings it back.  The *filter* narrows a
+folder by name (see *In detail*), and unticking a data set leaves it out.
+A data set named twice -- by a folder and again on its own -- is processed
+once, in its first place.  The output folder is never searched, so a
+second run does not take its own results for input.
 
 **4. One file.**  For each file the chain's settings are put together: the
-chain's values, then the row's *overrides*.  If the chain starts with a fit,
+chain's values, then the job file's overrides, if it has any.  If the chain starts with a fit,
 the file becomes the fit's input; otherwise it is opened as a localization
 file.  The chain then runs as it would in a plugin tab -- one step after the
 other, each seeing what the steps before it did -- and the result is saved.
@@ -82,22 +90,35 @@ one whose code changed without a new version is not.
 **6. The report.**  The output folder holds, per input, a folder named after
 it, and for the whole batch `summary.csv`, `batch_report.json` and the
 summary page, `index.html` (see *Output*), all written again after every
-file, so they can be read while the batch runs.  The table's *status* column follows the run as it goes:
-*running*, *done*, *skipped* or *failed*, with the reason in the tooltip,
-and a folder row counts its files.
+file, so they can be read while the batch runs.  The list's *status*
+follows the run as it goes: *running*, *done*, *skipped* or *failed*, with
+the reason in the tooltip, and a folder counts its data sets.
 
-**7. Watching.**  With *watch* ticked, Run processes the files there are,
-then looks at the folders every 2 seconds.  A new file is run once it is
+**7. Watching.**  With *watch the folders* ticked, Run processes the data
+there is, then looks at the folders every 2 seconds.  A new data set
+appears under its folder and is run once it is
 **complete**: a localization file written by SMAPpy's fitter once the fit
 has closed it -- the file says so itself, so a live acquisition that pauses
 for minutes is never taken half-way -- and any other file once neither its
-size nor its time stamp has changed for 10 seconds (for a Micro-Manager
-series, of all its files).  What is done already is skipped as in step 5,
+size nor its time stamp has changed for 10 seconds (of every file it is
+written in: all of a Micro-Manager series, all of an NDTiff folder).  What is done already is skipped as in step 5,
 so a watch started again on the same folder carries on where it was, and a
 file that changes after it was run is run again.  The watch runs until
 *Stop*.
 
 ## In detail
+
+**The filter** is shell patterns -- `*` any text, `?` one character,
+`[0-9]` one of a set, `[!0-9]` one not in it -- matched, regardless of
+case, against a data set's path inside the folder and against its name, so
+`*640*` finds 640 anywhere and `beads/*` a subfolder.  Patterns are joined
+by `,` or `|` (either), `&` (both) and `!` before one (not), or the words
+`OR`, `AND`, `NOT`, and grouped by parentheses; NOT binds tightest, then
+AND, then OR, as in most search boxes: `(*640* & !*647*), *600*` keeps the
+640 data sets that are not also 647, and every 600 one.  A pattern runs up to
+the next operator, so a name may hold spaces; one holding an operator or a
+parenthesis is quoted, `"cell (2)*"`.  A filter that cannot be read says
+where in the folder's status, and the job does not run.
 
 **The fingerprint** is the first 16 hex digits of a SHA-256 hash of
 
@@ -146,35 +167,53 @@ once stopped.
 ## Controls
 
 ### files
-The inputs, one per row.  *use* includes or leaves out a row without
-deleting it.  *input* is a file or a folder; *pattern*, for a folder, is the
-comma-separated file patterns to look for (it starts from the usual ones for
-the chain's input: `*.tif, *.tiff` for images, `*.h5, *.hdf5, *_sml.mat,
-*.csv` for localizations).  *overrides* changes settings for that file only,
-written `key.field: value` and separated by `;`, as in the job file --
-`drift.n_timepoints: 8` for a step labelled *drift*.  Files, folders, a
+What the batch runs.  The line at the top says what the chain reads.  A
+folder unfolds into the data sets found in it: untick one to leave it out.
+The *filter* column narrows a folder by name -- double-click it to type, for
+example `*640*`, `!*bead*` or `(*640* & !*647*), *600*` (see *In detail*).
+The *status* column says how many data sets a folder gives, why a file is
+skipped, and, while the batch runs, what became of each.  Files, folders, a
 `.chain.yaml` or a `.batch.yaml` can also be dropped onto the window.
 
-### add files...
-Adds files, one row each.
+### Add...
+Adds files.  On a Mac it takes files and folders together, several at
+once; elsewhere the system's dialog takes files only, and a folder is added
+with the arrow beside it.  A folder is added as a folder, and an NDTiff
+folder, which is one acquisition, as a data set.
 
-### add folder...
-Adds a folder, asking for the patterns its files must match.
+### Select several folders...
+In the arrow beside *Add...*: a dialog in which several folders can be
+selected at once (Cmd- or Ctrl-click).  It is not the system's own
+dialog, which takes only one folder.
 
 ### remove
-Removes the selected rows (in the *files* table), or, in the chain's step
-list, the selected step.
+Removes the selected inputs; a data set selected inside a folder is
+unticked instead, since the folder would find it again.
 
 ### clear
-Removes every row.
+Removes every input.
+
+### search subfolders
+Whether a folder's data sets are looked for in its subfolders too.
+
+### watch the folders
+Runs the data there is, then each new data set in the folders as soon as
+it is complete (see *How it works*), until *Stop*.  The folders may be
+empty at the start.  *first file only* does not apply.  Not needed after a
+live fit: a fitter's *after the fit* runs its steps there already.
 
 ### chain
 The chain to run: pick a saved one from the list (the chains in the plugin
 folders and the chains folder), open a file, or start a new one.  It shows
-the same panel a chain has in a plugin tab, one folded section per step with
-that step's settings, so a chain is edited here as it is there; it cannot be
-run on the session from here, only saved and run over the files.  To set up
-the layers and filters every file is to get, put a
+the same panel a chain has in a plugin tab, so a chain is edited here as it
+is there; it cannot be run on the session from here, only saved and run over
+the files.  Each step is a folded section with a tick in its title: ticked,
+the step runs; unticked, it stays in the chain with its settings and is
+skipped.  Unfolding a step shows its settings.  A right click on a step's
+title renames it, moves it up or down, or removes it.  The label a step is
+renamed to, made into an identifier, is the step's key: what overrides and
+the summary's columns are named by (`NPC radius` -> `npc_radius`).  To set
+up the layers and filters every file is to get, put a
 [Layers](plugin:Analysis/Process/Layers) step first: without it each file is
 filtered as a freshly opened one is.
 
@@ -182,35 +221,53 @@ filtered as a freshly opened one is.
 Opens a `.chain.yaml` file.
 
 ### new
-Starts an empty chain, with its step list open.
+Starts an empty chain, with *build* open.
 
-### edit steps
-Shows the chain's steps, each with a tick that enables it; an unticked
-step stays in the chain and is skipped.
+### paste
+Adds the plugins whose settings are on the clipboard as steps at the end of
+the chain, each with those settings: set a plugin up on the session in its
+tab, *Copy settings* in its menu (right-click its title) or *Edit > Copy
+settings* (Ctrl+Alt+C), then *paste* here.  With no chain shown it starts
+one.  The same menu's *Add to batch* does both at once and opens this
+window; for a chain it adds the chain's steps as its panel shows them.
+
+### build
+Folded under the chain's file name: the tools that change which steps it
+has.  Opened by itself for a new, empty chain.
 
 ### add...
-Adds a plugin as a step, after the selected one.
+In *build*'s title line, so it is there with *build* folded: adds a plugin
+as a step, after the step last opened, or into it if it is a block.
 
-### up
-Moves the selected step one place earlier.
+### block...
+In *build*: adds a block, steps repeated in each ROI or in each region of
+an id attribute (see `docs/regions.md`).
 
-### down
-Moves the selected step one place later.
+### check
+In *build*: times a block in a few of its regions and says what the whole
+will take, and which attributes its steps change without writing them back.
 
-### rename...
-Gives the selected step a label.  The label, made into an identifier, is the
-step's key: what overrides and the summary's columns are named by
-(`NPC radius` -> `npc_radius`).
+### interface...
+Chooses the settings the chain asks: tick a step's setting and type the label
+it goes by in the chain.  The chain's form then shows those at the top and
+its *steps* section starts folded: every step's settings are still saved and
+run, and unfolding *steps* shows them, each with its tick.
+The batch window shows the chain the same way.  Saved with the chain (`interface:` in its file); see
+`docs/batch.md`, "A chain's interface".
 
-### save chain
-Writes the chain to its file; one that has none asks where, starting in the
-chains folder.
+### Save chain
+In the ⋯ menu beside the chain's file name.  Writes the chain to its file;
+one that has none asks where, starting in the chains folder.
 Saved in a plugin folder or the chains folder, the chain also appears in the
 plugin tree.  A job refers to a saved, unchanged chain by its file; a chain
 that is not saved or has changes is written into the job itself.
 
-### save as...
-Writes the chain to a new file.
+### Save as...
+In the ⋯ menu.  Writes the chain to a new file.
+
+### Open chain...
+In the ⋯ menu.  Replaces the chain shown by a saved one; the same as
+*open...* above it.
 
 ### merge blinks
 Whether a step reads every localization or the blinks merged -- [merge
@@ -220,13 +277,20 @@ into one row: per step, and for the whole chain under *more*.  The choices
 are *merged*, *not merged* and *auto* (the chain's) or, for the chain, *as
 each layer* (as the Render tab has it).  The rules are in
 `docs/batch.md` ("Grouping"): the plugin's own requirement wins, then the
-step's choice, then the chain's, then each layer's.
+step's choice, then the chain's, then each layer's.  A step whose plugin
+needs one or the other, and a step inside a block (which reads each layer
+as it is shown), has no *merge blinks* to choose.
 
 ### output
 Where the results go and what is written.
 
 ### folder
 The output folder.  Empty: `<job>_output` beside the job file.
+
+### more
+Folds out the options most batches leave as they are: the file suffix,
+where a fit writes its file, what to do when a step asks, which files are
+re-run, and the trend columns.
 
 ### file suffix
 Added to the input's name for the processed table: `cell3_proc.h5`.  An
@@ -265,30 +329,24 @@ follow over time, the ones that say the instrument is as it was -- the
 precision, the photons, the number of localizations -- and leave out the
 ones that differ because the cells do.
 
-### open job...
+### job
+A menu: *Open job...* opens a `.batch.yaml` file into the window; *Save
+job...* writes the job to one, which `smappy-batch run` can run from a
+terminal.  *Run* saves it too.
+
+### Open job...
 Opens a `.batch.yaml` file into the window.
 
-### save job...
-Writes the job to a `.batch.yaml` file, which `smappy-batch run` can run
-from a terminal.
-
-### validate
-Checks the job and lists every problem in the log, without running
-anything.  The quickest way to learn a plugin's setting names is a failed
-validation, which lists them.
+### Save job...
+Writes the job to a `.batch.yaml` file.
 
 ### first file only
 Runs only the first file: a trial run, to check the numbers and figures
 before the rest.
 
-### watch
-Runs the files there are, then each new one in the folders as soon as it is
-complete (see *How it works*), until *Stop*.  The folders may be empty at
-the start.  *first file only* does not apply.  Not needed after a live fit:
-a fitter's *after the fit* runs its steps there already.
-
 ### Run
-Validates, saves the job (asking for a name the first time) and starts the
+Checks the job -- every setting a step names, every file and folder, every
+filter -- and lists what is wrong in the log, then saves the job (asking for a name the first time) and starts the
 batch.  The progress bar counts files; the status bar shows what the
 current step says.
 
@@ -298,10 +356,13 @@ so the next run does it again; the files already done are kept.  A watch is
 asked to stop instead, and ends once the file in hand is done, with its
 summary written; pressing *Stop* again ends it at once.
 
-### open summary
+### results
+A menu of what the batch wrote.
+
+### Open summary
 Opens the summary page, `index.html`, in the system's browser.
 
-### open output
+### Open output folder
 Opens the output folder in the system's file browser.  Opened from the main
 window, it asks for a processed file instead and opens it there.
 

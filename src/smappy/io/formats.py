@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,6 +23,7 @@ import numpy as np
 
 from ..locs import Localizations
 from ..metadata import pixel_sizes
+from .column_types import narrow, narrow_all, stored_itemsize
 
 
 # What a table's metadata says about the session rather than about the
@@ -69,7 +71,8 @@ class FileInfo:
             out["columns"] = list(self.columns)
         own = own_metadata(self.metadata)
         if own:
-            out["metadata"] = own
+            from .embedded import plain
+            out["metadata"] = plain(own)     # its calibration as base64 (`io.embedded`)
         return out
 
     @classmethod
@@ -79,9 +82,30 @@ class FileInfo:
         known = {"name", "path", "format", "pixelsize_nm", "metadata", "frame_time_ms",
                  "columns"}
         out = cls(**{k: v for k, v in d.items() if k in known})
+        if isinstance(out.metadata, dict):
+            from .embedded import unplain
+            out.metadata = unplain(dict(out.metadata))
         if out.columns is not None:
             out.columns = [str(c) for c in out.columns]
         return out
+
+
+@dataclass
+class Column:
+    """One column of a file before it is read: what `Reader.catalog` lists
+    for the column dialog and the memory estimate."""
+    name: str                 # as the table will call it
+    rows: int
+    itemsize: int             # bytes per row once read (`column_types.stored_itemsize`)
+    standard: bool = True     # read by *standard*; False: one of the reader's `drop`
+
+    @property
+    def nbytes(self) -> int:
+        return self.rows * self.itemsize
+
+
+#: what a table cannot be without: never left out, whatever the choice
+REQUIRED = ("x_nm", "y_nm", "x_pix", "y_pix", "frame", "filenumber")
 
 
 @dataclass
@@ -91,6 +115,19 @@ class Reader:
     load: Callable[..., Tuple[Localizations, FileInfo]]
     sniff: Optional[Callable[[Path], bool]] = None   # beyond the suffix
     needs: Tuple[str, ...] = ()       # extra arguments a GUI must ask for
+    # the file's columns without reading them (`Column`), for the column
+    # dialog and the memory estimate; None where the format cannot say
+    # cheaply (a csv must be parsed, a MATLAB v5 file read whole)
+    catalog: Optional[Callable[[Path], List["Column"]]] = None
+    # the columns *standard* leaves out: written by the format and read by
+    # nothing downstream (`SML_DROP`)
+    drop: Tuple[str, ...] = ()
+    # whether `load` takes ``columns`` and reads only those -- what lowers
+    # the peak; any other reader's table is cut after it is read
+    selects: bool = False
+    # whether its columns are narrowed (`column_types`); False for smappy's
+    # own files, which round-trip exactly as they were saved
+    narrows: bool = True
 
 
 READERS: List[Reader] = []
@@ -112,17 +149,96 @@ def reader_for(path) -> Reader:
                      + ", ".join(f"{r.name} ({' '.join(r.suffixes)})" for r in READERS))
 
 
-def load(path, reader: Optional[Reader] = None, **kwargs) -> Tuple[Localizations, FileInfo]:
+def load(path, reader: Optional[Reader] = None, columns="standard",
+         **kwargs) -> Tuple[Localizations, FileInfo]:
     """Read any known format.  ``kwargs`` go to the reader (a csv mapping, say).
 
     ``reader`` forces one instead of choosing by the file name, which is how a
     `File/Load/<format>` plugin means what it says: without it a `.hdf5` opened
     as SMAP would quietly be read as smappy.
+
+    ``columns`` says which columns to read: ``"standard"`` (the default) all
+    but the reader's `Reader.drop`, None or ``"all"`` every one, or a list of names as
+    the table calls them.  `REQUIRED` are read whatever it says.  A reader
+    that `selects` reads no others; any other is cut after reading, which
+    frees the memory but does not lower the peak.
     """
     reader = reader or reader_for(path)
+    keep = wanted_columns(reader, columns)
+    if keep is not None and reader.selects:
+        kwargs["columns"] = keep
     locs, info = reader.load(Path(path), **kwargs)
+    _one_value_per_row(locs, reader, path)
+    if keep is not None and not reader.selects:
+        locs = _only(locs, keep)
+    if reader.narrows:
+        # float32 but for time, offsets and integers (`column_types`); a
+        # selecting reader has done it column by column already
+        locs = Localizations(narrow_all(dict(locs.columns)), locs.metadata)
     info.n = len(locs)
     return with_nm(locs, info.pixelsize_nm), info
+
+
+def _one_value_per_row(locs: Localizations, reader: Reader, path) -> None:
+    """Refuse a column with several values per localization.
+
+    Everything after a reader -- filters, grouping, the renderers -- takes a
+    column as one value per row, and a 2-D array went through unnoticed until
+    merging broadcast it against a weight, 50 minutes and 51 M rows into a
+    session (DECODE-Plex's N x 2 ``phot``, 2026-12-01).  A reader splits such
+    an array into a column each (`io.decode`); this is the check that it did,
+    when the file is opened rather than when the table is first reduced.
+    """
+    wide = [f"{name} {np.shape(v)}" for name, v in locs.columns.items() if np.ndim(v) != 1]
+    if wide:
+        raise ValueError(f"{reader.name} reader: {Path(path).name} gave columns with more "
+                         f"than one value per localization: {', '.join(wide)}.  "
+                         "This is a bug in the reader; please report it.")
+
+
+def wanted_columns(reader: Reader, columns) -> Optional[Callable[[str], bool]]:
+    """``columns`` (see `load`) as a test of a column's name; None for all."""
+    if columns is None or columns == "all":
+        return None
+    if columns == "standard":
+        if not reader.drop:
+            return None
+        dropped = set(reader.drop) - set(REQUIRED)
+        return lambda name: name not in dropped
+    if isinstance(columns, str):
+        raise ValueError(f"columns: 'all', 'standard' or a list of names, not {columns!r}")
+    chosen = set(columns) | set(REQUIRED)
+    return lambda name: name in chosen
+
+
+def _only(locs: Localizations, keep: Callable[[str], bool]) -> Localizations:
+    return Localizations({c: v for c, v in locs.columns.items() if keep(c)}, locs.metadata)
+
+
+def catalog(path, reader: Optional[Reader] = None) -> Optional[List[Column]]:
+    """The file's columns before reading (`Column`), or None where its format
+    cannot list them cheaply or the file cannot be read."""
+    reader = reader or reader_for(path)
+    if reader.catalog is None:
+        return None
+    try:
+        found = reader.catalog(Path(path))
+    except (OSError, KeyError, ValueError):
+        return None
+    dropped = set(reader.drop) - set(REQUIRED)
+    for c in found:
+        c.standard = c.name not in dropped
+    return found
+
+
+def estimate_bytes(found: Sequence[Column], columns="standard") -> int:
+    """The memory the columns ``columns`` chooses (see `load`) take once read."""
+    if columns is None or columns == "all":
+        return sum(c.nbytes for c in found)
+    if columns == "standard":
+        return sum(c.nbytes for c in found if c.standard or c.name in REQUIRED)
+    chosen = set(columns) | set(REQUIRED)
+    return sum(c.nbytes for c in found if c.name in chosen)
 
 
 def with_nm(locs: Localizations, pixelsize_nm: Optional[float] = None
@@ -205,9 +321,9 @@ def reader_named(name: str) -> Optional[Reader]:
 
 
 # ------------------------------------------------------------------ smappy
-def _load_smappy(path: Path) -> Tuple[Localizations, FileInfo]:
+def _load_smappy(path: Path, columns=None) -> Tuple[Localizations, FileInfo]:
     from .hdf5 import load_localizations
-    locs = load_localizations(path)
+    locs = load_localizations(path, columns)
     cam = (locs.metadata.get("camera") or {})
     px = pixel_sizes(cam.get("pixelsize_um"))
     px = px and px[0]
@@ -225,7 +341,15 @@ def _is_smappy(path: Path) -> bool:
         return False
 
 
-register(Reader("smappy HDF5", (".hdf5", ".h5"), _load_smappy, _is_smappy))
+def _smappy_catalog(path: Path) -> List[Column]:
+    import h5py
+    with h5py.File(path, "r") as f:
+        return [Column(name, int(d.size), d.dtype.itemsize)
+                for name, d in f["locs"].items()]
+
+
+register(Reader("smappy HDF5", (".hdf5", ".h5"), _load_smappy, _is_smappy,
+                catalog=_smappy_catalog, selects=True, narrows=False))
 
 
 def _save_smappy(locs, path: Path, metadata=None) -> Path:
@@ -246,25 +370,76 @@ SML_COLUMNS = {
     "photerr": "photons_err", "iterations": "iterations",
     "xpix": "x_pix", "ypix": "y_pix", "PSFxpix": "sigma_pix",
 }
-# Columns to skip.  This is the wrong shape and is kept until the thing that
-# replaces it exists: a per-format set of columns to *keep*, chosen in a
-# settings dialog and remembered, rather than a hard-coded list of names to
-# drop.  It matters more than it looks -- of the 30 columns read from a real
-# `_sml.mat`, 13 are read by anything downstream, and opening a 57 M
-# localization one peaks at 20 GB, which is more memory than a microscope PC
-# has.  See "Loading only the columns that are used" in NOTES.md.
-SML_DROP = ("filenumber", "xnmf", "ynmf", "xpixf", "ypixf", "xpixerr", "ypixerr",
-            "PSFypix")
+# The columns *standard* leaves out of a SMAP file (`Reader.drop`), by the
+# names the table gives them: copies and pixel versions of what is kept, read
+# by nothing downstream.  Of the 30 columns of a real `_sml.mat` 13 are read
+# by anything; the rest stay in by default and are offered in the column
+# dialog when a file is too large (`gui.columns_dialog`).  ``filenumber`` is
+# never a column of its own here: it splits the table into its files.
+SML_DROP = ("xnmf", "ynmf", "xpixf", "ypixf", "xpixerr", "ypixerr", "PSFypix")
 
 
 def _h5_scalar(group, name):
     """A number or a MATLAB char array stored by ``save -v7.3``."""
     if name not in group:
         return None
-    v = np.array(group[name])
+    return _h5_value(group[name])
+
+
+def _h5_value(dataset):
+    v = np.array(dataset)
     if v.dtype.kind == "u" and v.dtype.itemsize == 2:      # a char array
         return bytes(v.ravel().astype("uint8")).decode("latin-1").strip("\x00")
     return v.ravel()
+
+
+def _sml_entries_h5(f) -> List[Tuple[str, Dict]]:
+    """``saveloc.file`` of a v7.3 file: each file's name and `_sml_info`.
+
+    SMAP saves every file it had open, and a file of several is common: the
+    positions of one experiment loaded together, and the image of averaged
+    sites, which SMAP adds as a file of its own.  MATLAB writes one file as
+    a struct, its fields the values, and several as a struct array, each
+    field a column of references, one per file -- where reading the fields
+    as values found nothing, and such a file came in without its pixel size
+    and camera.
+    """
+    import h5py
+    file = f["saveloc"].get("file")
+    if not isinstance(file, h5py.Group):
+        return []
+    infos, names = file.get("info"), file.get("name")
+    if isinstance(infos, h5py.Dataset) and h5py.check_ref_dtype(infos.dtype):
+        infos = [f[r] for r in np.ravel(infos[()])]
+        names = ([f[r] for r in np.ravel(names[()])] if isinstance(names, h5py.Dataset)
+                 and h5py.check_ref_dtype(names.dtype) else [None] * len(infos))
+    elif isinstance(infos, h5py.Group):
+        infos, names = [infos], [names]
+    else:
+        return []
+    entries = []
+    for inf, name in zip(infos, names):
+        name = _h5_value(name) if isinstance(name, h5py.Dataset) else None
+        info = (_sml_info(lambda k, inf=inf: _h5_scalar(inf, k))
+                if isinstance(inf, h5py.Group) else {})
+        entries.append((name if isinstance(name, str) else "", info))
+    return entries
+
+
+def _sml_entries_v5(saveloc) -> List[Tuple[str, Dict]]:
+    """The same of a v5-v7 file, read by scipy: ``file`` is one struct or an
+    array of them."""
+    files = getattr(saveloc, "file", None)
+    if files is None:
+        return []
+    entries = []
+    for each in np.ravel(np.asarray(files, dtype=object)):
+        inf = getattr(each, "info", None)
+        info = (_sml_info(lambda k: np.atleast_1d(getattr(inf, k))
+                          if hasattr(inf, k) else None) if inf is not None else {})
+        name = getattr(each, "name", "")
+        entries.append((name if isinstance(name, str) else "", info))
+    return entries
 
 
 def _superseded(name: str, names) -> bool:
@@ -278,9 +453,14 @@ def _superseded(name: str, names) -> bool:
     return name == "zerr" and "locprecznm" in names
 
 
-def _load_sml(path: Path) -> Tuple[Localizations, FileInfo]:
+def _load_sml(path: Path, columns=None) -> Tuple[Localizations, FileInfo]:
+    """A SMAP ``_sml.mat``; ``columns`` a test of the table's names, which to
+    read (`formats.load`).  A v7.3 file is HDF5 and is read a column at a time,
+    each narrowed (`column_types`) before the next is read: read whole as
+    double first, a 57 M localization file peaked at twice its table."""
     import h5py
-    columns, info, sites = {}, {}, None
+    keep, columns = columns, {}
+    entries, sites, filenumber = [], None, None
     try:
         f = h5py.File(path, "r")
     except OSError:
@@ -289,49 +469,104 @@ def _load_sml(path: Path) -> Tuple[Localizations, FileInfo]:
         with f:
             loc = f["saveloc"]["loc"]
             for name in loc:
-                if name in SML_DROP or _superseded(name, loc):
+                if name == "filenumber" or _superseded(name, loc):
                     continue
-                columns[SML_COLUMNS.get(name, name)] = np.array(loc[name]).ravel()
-            sites = _sml_sites(f)
-            file = f["saveloc"].get("file")
-            if file is not None and "info" in file:
-                # `file` may be a struct array: the first file's info then
-                inf = file["info"]
-                info = _sml_info(lambda k: _h5_scalar(inf, k))
+                target = SML_COLUMNS.get(name, name)
+                if keep is not None and not keep(target):
+                    continue
+                columns[target] = narrow(target, loc[name][()].ravel())
+            if "filenumber" in loc:
+                filenumber = np.array(loc["filenumber"]).ravel()
+            entries = _sml_entries_h5(f)
+            # the sites on their files where the localizations are on theirs
+            sites = _sml_sites(f, len(entries) if filenumber is not None else 1)
     else:                                                    # MATLAB v5-v7
         import scipy.io as sio
         m = sio.loadmat(path, squeeze_me=True, struct_as_record=False)
         loc = m["saveloc"].loc
         for name in loc._fieldnames:
-            if name in SML_DROP or _superseded(name, loc._fieldnames):
+            if name == "filenumber" or _superseded(name, loc._fieldnames):
                 continue
-            columns[SML_COLUMNS.get(name, name)] = np.atleast_1d(getattr(loc, name))
+            target = SML_COLUMNS.get(name, name)
+            if keep is not None and not keep(target):
+                continue
+            columns[target] = narrow(target, np.atleast_1d(getattr(loc, name)))
+        if "filenumber" in loc._fieldnames:
+            filenumber = np.atleast_1d(loc.filenumber)
         try:
-            files = m["saveloc"].file
-            first = files[0] if isinstance(files, np.ndarray) else files
-            info = _sml_info(lambda k: np.atleast_1d(getattr(first.info, k))
-                             if hasattr(first.info, k) else None)
+            entries = _sml_entries_v5(m["saveloc"])
         except (AttributeError, TypeError, ValueError):
             pass
+    numbers = None
+    if filenumber is not None and entries:
+        columns, numbers = _in_files(columns, filenumber, len(entries))
     if "frame" in columns:
         columns["frame"] = (np.asarray(columns["frame"]) - 1).astype(np.int64)  # MATLAB is 1-based
     for name in ("channel", "iterations"):
         if name in columns:
             columns[name] = np.asarray(columns[name]).astype(np.int32)
-    for name, values in columns.items():
-        if values.dtype == np.float64:
-            columns[name] = values.astype(np.float32)
-    px = pixel_sizes(info.get("pixelsize_um"))
-    px = px and px[0]                   # the file's one number: its x pixel
-    metadata = {"units": "nm", "source": str(path), "smap": info}
-    camera = _sml_camera(info)
-    if camera:
-        metadata["camera"] = camera
+    # the table's metadata is the first file's, as a session's is
+    info = entries[0][1] if entries else {}
+    metadata = _sml_metadata(path, info)
+    if numbers is not None and len(entries) > 1:
+        # several files stay several, each with its own name, camera and
+        # frame time, as a saved session's do (`session._saved_files`): the
+        # positions of an experiment share the camera's coordinates, and as
+        # one file each one's sites held the others' localizations
+        columns["filenumber"] = numbers.astype(np.int32)
+        counts = np.bincount(numbers, minlength=len(entries))
+        metadata["files"] = [_sml_file(path, k, name, own, int(counts[k]), columns).to_dict()
+                             for k, (name, own) in enumerate(entries)]
     if sites:
         metadata["roi_project"] = sites
     locs = Localizations(columns, metadata)
     return locs, FileInfo(path.name, str(path), "SMAP",
-                          pixelsize_nm=px * 1000 if px else None, metadata=info)
+                          pixelsize_nm=_sml_pixel_nm(info), metadata=info)
+
+
+def _sml_metadata(path: Path, info: Dict) -> Dict:
+    """One SMAP file's metadata: its `_sml_info` and its camera."""
+    metadata = {"units": "nm", "source": str(path), "smap": info}
+    camera = _sml_camera(info)
+    if camera:
+        metadata["camera"] = camera
+    return metadata
+
+
+def _sml_pixel_nm(info: Dict) -> Optional[float]:
+    px = pixel_sizes(info.get("pixelsize_um"))
+    return px[0] * 1000 if px else None     # the file's one number: its x pixel
+
+
+def _sml_file(path: Path, number: int, name: str, info: Dict, n: int,
+              columns: Dict) -> FileInfo:
+    """File ``number`` (from 0) of a SMAP file of several.  SMAP names it by
+    the path it was loaded from, on whichever computer that was: the name
+    here is its last part, the path the whole."""
+    label = re.split(r"[\\/]", name)[-1] if name else ""
+    return FileInfo(label or f"{path.name} [{number + 1}]", name or str(path), "SMAP", n=n,
+                    pixelsize_nm=_sml_pixel_nm(info), metadata=_sml_metadata(path, info),
+                    columns=[c for c in columns if c != "filenumber"])
+
+
+def _in_files(columns: Dict[str, np.ndarray], filenumber: np.ndarray,
+              n_files: int) -> Tuple[Dict[str, np.ndarray], np.ndarray]:
+    """The rows of SMAP's files, numbered from 1, without those of none, and
+    their files numbered from 0.
+
+    A row whose ``filenumber`` names none of the file's files is shown by
+    SMAP nowhere.  In the files where they were found (two experiments,
+    November 2026: 1,493 of 2.9 M rows and 57,246 of 22.4 M, all with
+    ``filenumber`` 0) they were all zeros but for ``class``,
+    ``origin`` and ``groupindex`` -- leftovers of a SMAP step -- and read
+    as localizations they sat at (0, 0) in frame -1.
+    """
+    number = np.asarray(filenumber).ravel().astype(np.int64)
+    keep = (number >= 1) & (number <= n_files)
+    if keep.all():
+        return columns, number - 1
+    return ({name: np.asarray(values)[keep] for name, values in columns.items()},
+            number[keep] - 1)
 
 
 def _sml_info(get: Callable) -> Dict:
@@ -406,24 +641,25 @@ SML_LISTS = ("list1", "list2", "list3", "list4")
 DIRECTION_LINE = "direction"            # `roi_manager.core.DIRECTION`
 
 
-def _sml_sites(f) -> Optional[dict]:
+def _sml_sites(f, n_files: int = 1) -> Optional[dict]:
     """The ROI manager's sites of a v7.3 `_sml.mat`, as an ROI project
     (`ROIProject.from_dict`), or None.  SMAP keeps them as objects, which
     `io.mcos` reads; a v5-v7 file keeps them in a store that is not read."""
     from .mcos import read_objects
     sites = read_objects(f, "saveloc/siteexplorer/sites")
-    return sml_sites_project(sites) if sites else None
+    return sml_sites_project(sites, n_files) if sites else None
 
 
-def sml_sites_project(sites: List[dict]) -> Optional[dict]:
+def sml_sites_project(sites: List[dict], n_files: int = 1) -> Optional[dict]:
     """SMAP's sites -- each a dict of an ``SEsites`` object's properties --
-    as an ROI project of one file.
+    as an ROI project.
 
     A site is an ROI at its ``pos`` (nm), numbered by its SMAP ID, with
     *use* and the comment.  Its lines (µm in SMAP) become named lines in nm:
-    the orientation line ``rotationpos`` is `direction`, ``line1`` and
-    ``line2`` keep their names; a line never drawn is all zeros and is left
-    out.  ``line3``, the shape drawn by hand inside the site, is the ROI's
+    the orientation line ``rotationpos`` is `direction`, and its angle the
+    ROI's (``ROI.angle``, SMAP's ``rotationpos.angle``), which the ROI
+    manager turns the ROI by when *rotate* is on; ``line1`` and ``line2``
+    keep their names; a line never drawn is all zeros and is left out.  ``line3``, the shape drawn by hand inside the site, is the ROI's
     polygon: a polygon or free-hand outline as drawn, a rectangle
     (``[x y w h]``) by its corners, an ellipse (``[cx cy a b angle]``) as
     64 vertices; a polyline is not a shape and is left out.  SMAP stores
@@ -431,9 +667,11 @@ def sml_sites_project(sites: List[dict]) -> Optional[dict]:
     orientation line when *rotate* is on (a setting the file does not keep),
     so for such a site the polygon is turned by that angle.  The keyword
     lists ``list1``-``list4`` become annotations with the keywords SMAP
-    offered; a list of nothing but ``empty`` is not one.  All sites go to
-    the first file, as the localizations do.  The ROI size is not in the
-    file (SMAP keeps it in its GUI's settings), so the project's stays.
+    offered; a list of nothing but ``empty`` is not one.  A site is on its
+    file, SMAP's ``info.filenumber`` counted from 1, where the localizations
+    are read as ``n_files`` files; on the first where they are one.  The
+    ROI size is not in the file (SMAP keeps it in its GUI's settings), so
+    the project's stays.
     """
     rois, lists, numbers = [], {}, []
     for site in sites:
@@ -458,14 +696,22 @@ def sml_sites_project(sites: List[dict]) -> Optional[dict]:
             value = _numbers(entry.get("value"))
             if value is not None and value.size and 1 <= int(value[0]) <= len(words):
                 annotations[name] = words[int(value[0]) - 1]
+        angle = 0.0
+        if DIRECTION_LINE in lines:
+            (x0, y0), (x1, y1) = lines[DIRECTION_LINE]
+            angle = float(np.degrees(np.arctan2(y1 - y0, x1 - x0)))
+        file = _numbers((site.get("info") or {}).get("filenumber")
+                        if isinstance(site.get("info"), dict) else None)
+        file = int(file[0]) - 1 if file is not None and file.size \
+            and 1 <= file[0] <= n_files else 0
         ident = _numbers(site.get("ID"))
         number = int(ident[0]) if ident is not None and ident.size else len(rois) + 1
         numbers.append(number)
         use = _numbers(note.get("use"))
         comment = note.get("comments")
-        rois.append({"file_id": "file0", "center": [float(pos[0]), float(pos[1])],
+        rois.append({"file_id": f"file{file}", "center": [float(pos[0]), float(pos[1])],
                      "number": number, "polygon": _sml_shape(note.get("line3")),
-                     "lines": lines, "use": bool(use[0]) if use is not None and use.size else True,
+                     "lines": lines, "angle": angle, "use": bool(use[0]) if use is not None and use.size else True,
                      "comment": comment if isinstance(comment, str) else "",
                      "origin": {"method": "SMAP", "name": str(site.get("name") or "")},
                      "annotations": annotations})
@@ -473,7 +719,8 @@ def sml_sites_project(sites: List[dict]) -> Optional[dict]:
         return None
     names = [DIRECTION_LINE] + [n for _, n in SML_LINES[1:]
                                 if any(n in r["lines"] for r in rois)]
-    project = {"format_version": 1, "sources": [{"id": "file0", "number": 0, "name": ""}],
+    sources = [{"id": f"file{k}", "number": k, "name": ""} for k in range(max(n_files, 1))]
+    project = {"format_version": 1, "sources": sources,
                "rois": rois, "next_number": max(numbers) + 1, "line_names": names}
     if lists:
         project["annotation_lists"] = lists
@@ -525,8 +772,25 @@ def _roi_function(entry) -> str:
     return ""
 
 
+def _sml_catalog(path: Path) -> List[Column]:
+    """A v7.3 file's columns from its HDF5 header; a v5 file is read whole by
+    scipy and is under MATLAB v5's 2 GB a variable anyway, so not listed."""
+    import h5py
+    with h5py.File(path, "r") as f:
+        loc = f["saveloc"]["loc"]
+        out = []
+        for name in loc:
+            if name == "filenumber" or _superseded(name, loc):
+                continue
+            target = SML_COLUMNS.get(name, name)
+            out.append(Column(target, int(loc[name].size),
+                              stored_itemsize(target, loc[name].dtype)))
+        return out
+
+
 register(Reader("SMAP", ("_sml.mat", ".mat"), _load_sml,
-                lambda p: p.name.endswith("_sml.mat") or _has_saveloc(p)))
+                lambda p: p.name.endswith("_sml.mat") or _has_saveloc(p),
+                catalog=_sml_catalog, drop=SML_DROP, selects=True))
 
 
 def _has_saveloc(path: Path) -> bool:
@@ -546,15 +810,16 @@ def _has_saveloc(path: Path) -> bool:
 # the records and both of Imspector's layouts: `io.minflux`; the `.msr`
 # container with its images and beads: `io.msr`
 
-def _load_minflux(path: Path, valid_only: bool = True, z_scale: float = 1.0):
+def _load_minflux(path: Path, valid_only: bool = True, z_scale: float = 1.0,
+                  every: bool = False):
     from .minflux import load as load_minflux
-    return load_minflux(path, valid_only, z_scale)
+    return load_minflux(path, valid_only, z_scale, every)
 
 
 def _load_msr(path: Path, measurements=None, valid_only: bool = True,
-              z_scale: float = 1.0, beads: bool = False):
+              z_scale: float = 1.0, beads: bool = False, every: bool = False):
     from .msr import load as load_msr
-    return load_msr(path, measurements, valid_only, z_scale, beads=beads)
+    return load_msr(path, measurements, valid_only, z_scale, beads=beads, every=every)
 
 
 register(Reader("MINFLUX", (".npy", ".zip", ".json"), _load_minflux))
@@ -756,7 +1021,7 @@ def _save_csv(locs, path: Path, metadata=None, columns: Optional[Sequence[str]] 
     the other columns under their own names."""
     columns = [c for c in (columns or locs.keys()) if c in locs]
     if not columns:
-        raise ValueError("no columns to write")
+        raise ValueError("no attributes to write")
     thunder = names.lower() == "thunderstorm"
     delimiter = "," if path.suffix.lower() == ".csv" else "\t"
     headers, arrays, formats = [], [], []

@@ -156,15 +156,36 @@ def component_state(scene: SceneSettings) -> FormState:
         state.choices[at + "photophysics_from"] = [("", "its own")] + others[1:]
         kind = c.structure.kind
         structure = kind == "structure"
+        molecules = kind == "molecules"
         state.shown.update({
             at + "structure.preset": structure,
             at + "structure.file": structure and c.structure.preset == "file",
             at + "structure.density_um2": not structure,
             at + "structure.z_range_nm": kind == "homogeneous",
             at + "placement": structure,
-            at + "blinking": not c.photophysics_from,
-            at + "split_ratio": split,
+            at + "blinking": not c.photophysics_from and not molecules,
+            at + "split_ratio": split and not molecules,
+            # molecules carry their dyes' colours, labelling, photophysics and motion
+            at + "channel": not molecules,
+            at + "labelling": not molecules,
+            at + "photophysics_from": not molecules,
+            at + "motion": not molecules,
+            at + "molecules": molecules,
+            at + "molecules.ratio_1": split,
+            at + "molecules.ratio_2": split,
         })
+        if molecules:
+            m = c.molecules.motion
+            walking = m == "walking"
+            state.active.update({
+                at + "molecules.track": m != "cytosolic",
+                at + "molecules.speed_um_s": walking,
+                at + "molecules.speed_std_um_s": walking,
+                at + "molecules.pause_rate_s": walking,
+                at + "molecules.resume_rate_s": walking,
+                at + "molecules.detach_rate_s": m != "stuck",
+                at + "molecules.detach_paused_rate_s": m in ("walking", "stuck"),
+                at + "molecules.d_um2_s": m in ("diffusing", "cytosolic")})
         mode = c.placement.mode
         for name in ("n", "density_um2", "rotation", "tilt_deg", "jitter_nm",
                      "min_distance_nm"):
@@ -211,14 +232,26 @@ def present_density(scene: SceneSettings, c) -> float:
     its on time of the frames.  0 for a structure, where it means little."""
     if c.structure.kind == "structure":
         return 0.0
+    if c.structure.kind == "molecules":
+        return c.structure.density_um2
     b = c.blinking
     on = 1.0 if b.activation == "always" else min(1.0, b.blinks * b.on_time / scene.n_frames)
     return c.structure.density_um2 * c.labelling.efficiency * on
 
 
 def colours(scene: SceneSettings) -> int:
-    """How many colours (`channel`) the switched-on components are in."""
-    return len({c.channel for c in scene.components if c.enabled})
+    """How many colours (`channel`) the switched-on components are in; a
+    component of molecules is in each colour its dyes may be."""
+    found = set()
+    for c in scene.components:
+        if not c.enabled:
+            continue
+        if c.structure.kind == "molecules":
+            found.update(k for k, p in ((1, c.molecules.p_colour1), (2, c.molecules.p_colour2))
+                         if p > 0)
+        else:
+            found.add(c.channel)
+    return len(found)
 
 
 def motion_notice(scene: SceneSettings) -> Optional[Notice]:
@@ -227,7 +260,12 @@ def motion_notice(scene: SceneSettings) -> Optional[Notice]:
     from ..simulate import jump_nm, spacing_nm
     bits = []
     for c in scene.components:
-        if not (c.enabled and c.motion.diffusion):
+        if not c.enabled:
+            continue
+        if c.structure.kind == "molecules":
+            bits.append(molecule_line(scene, c))
+            continue
+        if not c.motion.diffusion:
             continue
         d = max(c.motion.d_um2_s, c.motion.d2_um2_s if c.motion.slow_fraction > 0 else 0.0)
         jump = jump_nm(d, scene.frame_time_ms)
@@ -236,6 +274,34 @@ def motion_notice(scene: SceneSettings) -> Optional[Notice]:
                  else "")
         bits.append(f"{c.name}: rms jump {jump:.0f} nm{apart}")
     return Notice("; ".join(bits), kind="info") if bits else None
+
+
+def molecule_line(scene: SceneSettings, c) -> str:
+    """What a component of molecules moves in a frame, and how long one
+    stays bound (`simulate.molecules`)."""
+    from ..simulate import jump_nm
+    from ..simulate.molecules import mean_bound_s
+    m = c.molecules
+    life = mean_bound_s(m)
+    stays = f"bound {life:.1f} s on average" if life < 1e6 else "bound for good"
+    if m.motion == "walking":
+        move = f"walks {m.speed_um_s * scene.frame_time_ms:.0f} nm a frame"
+    elif m.motion == "stuck":
+        move = "still"
+    else:
+        move = f"rms jump {jump_nm(m.d_um2_s, scene.frame_time_ms):.0f} nm"
+    return f"{c.name}: {move}, {stays}"
+
+
+def scene_state(scene: SceneSettings, state: FormState) -> None:
+    """The scene's own parts: the excitation order only while alternating,
+    the cell only while it holds a component of molecules, the halves'
+    arrangement only for a split camera without a calibration of its own."""
+    state.shown["cell"] = any(c.enabled and c.structure.kind == "molecules"
+                              for c in scene.components)
+    state.active["acquisition.order"] = scene.acquisition.excitation == "alternating"
+    state.shown["camera.split_arrangement"] = scene.camera.split
+    state.active["camera.split_arrangement"] = not scene.optics.calibration
 
 
 # ------------------------------------------------------------------ the plugin
@@ -253,13 +319,34 @@ class Simulate(Plugin):
     # 3: a split camera with a dual-colour calibration drawn as calibrated
     # 4: that camera's truth in the main half's own pixels, where the
     #    two-colour fitters report positions
-    version = "4"
+    version = "5"
+
+    def _sample_form(self, settings, state, single: bool) -> None:
+        """*in the sample* for a one-camera spline drawn from a pupil (Zernike) calibration only
+        (`calibrate.depth.sample_state`); its focus typed or as calibrated, the two a simulation can draw."""
+        from ..calibrate.depth import sample_state
+        from ..simulate.camera import spline_calibration
+        cal = None
+        if single:
+            try:
+                cal = spline_calibration(settings.optics.calibration)
+            except Exception:
+                cal = None
+        shown, active, hints = sample_state(cal, settings.optics.sample, prefix="optics.sample.")
+        shown["optics.sample"] = shown.pop("optics.sample.focus")
+        state.shown.update(shown)
+        state.active.update(active)
+        state.hints.update(hints)
+        state.choices["optics.sample.focus"] = [("typed", "typed"), ("calibrated", "beads' focus")]
+        state.shown["optics.sample.learn"] = False      # frames are drawn, nothing learnt from them
+        state.shown["optics.sample.learn_order"] = False
 
     def describe(self, ctx: Optional[Context], settings: SimulateSettings) -> FormState:
         """The preset's key parameters at the top; each component's fields
         those it reads; the camera's settings for a camera only; and, for
         a camera, *Fit this*."""
         state = component_state(settings)
+        scene_state(settings, state)
         camera = settings.output == "camera"
         from ..simulate.camera import psf_problem
         problem = psf_problem(settings)
@@ -286,6 +373,13 @@ class Simulate(Plugin):
         state.keys = key_labels(settings, keys)
         state.hints["preset"] = "modified" if modified(settings) else ""
         state.notice = motion_notice(settings)
+        self._sample_form(settings, state, drawn and not settings.camera.split and not settings.camera.fourpi)
+        # the pupils kept with the microscopes, drawn into a spline when one is chosen (`react`)
+        from ..calibrate.microscope_psf import choices
+        try:
+            state.choices["optics.calibration"] = choices()
+        except Exception:
+            pass
         # two colours on one unsplit camera are one colour to any fitter
         unsplit = (f"{colours(settings)} colours drawn on one camera, as one: tick "
                    f"split camera for frames the two-colour fitter can tell apart"
@@ -316,6 +410,17 @@ class Simulate(Plugin):
         file no longer shown cannot decide the structure."""
         if changed == "preset" and settings.preset:
             return preset_values(settings.preset)
+        if changed in ("optics.sample.medium", "optics.sample.sample_index"):
+            from ..calibrate.medium import cleared
+            sample = settings.optics.sample
+            return cleared(changed, sample.medium, sample.sample_index, "optics.sample.medium",
+                           "optics.sample.sample_index") or None
+        from ..calibrate.microscope_psf import MICROSCOPE, simulation_path
+        if changed == "optics.calibration" and settings.optics.calibration.startswith(MICROSCOPE + ":"):
+            # a microscope's pupil from the menu, drawn at the simulation's pixel and kept as a file: the
+            # recipe and Fit this then name a calibration as for any other (`calibrate.microscope_psf`)
+            return {"optics.calibration": str(simulation_path(settings.optics.calibration,
+                                                              settings.optics.pixelsize_nm))}
         parts = changed.split(".")
         if (len(parts) == 4 and parts[0] == "components" and parts[2:] == ["structure", "preset"]
                 and parts[1].isdigit()):

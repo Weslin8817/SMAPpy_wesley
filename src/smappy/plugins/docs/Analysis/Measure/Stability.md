@@ -1,6 +1,6 @@
 ---
-version: "2"
-covers: [smappy.stability.grid_step, smappy.stability.resample, smappy.stability.bead_traces, smappy.stability.combine, smappy.stability.longest_run, smappy.stability.highpass, smappy.stability.smooth, smappy.stability.spectrum, smappy.stability.cumulative_rms, smappy.stability.peak_amplitude, smappy.stability.peak_frequency, smappy.stability.peaks, smappy.stability.vibration_rms, smappy.stability.analyse, smappy.stability.pooled, smappy.stability.averaging_points, smappy.stability.runs_of, smappy.stability.allan_sums, smappy.stability.Scatter, smappy.stability.scatter, smappy.stability.pooled_scatter, smappy.plugins.stability.Stability.run]
+version: "4"
+covers: [smappy.stability.grid_step, smappy.stability.noise_floor, smappy.stability.resample, smappy.stability.bead_traces, smappy.stability.combine, smappy.stability.longest_run, smappy.stability.highpass, smappy.stability.smooth, smappy.stability.spectrum, smappy.stability.cumulative_rms, smappy.stability.peak_amplitude, smappy.stability.peak_frequency, smappy.stability.peaks, smappy.stability.vibration_rms, smappy.stability.analyse, smappy.stability.pooled, smappy.stability.averaging_points, smappy.stability.runs_of, smappy.stability.allan_sums, smappy.stability.Scatter, smappy.stability.scatter, smappy.stability.pooled_scatter, smappy.plugins.stability.Stability.run]
 ---
 
 ## What it does
@@ -39,7 +39,7 @@ Long-term drift and the drift between two channels are to follow as
 approaches of their own.  To *correct* drift from beads, use
 [Fiducials](plugin:Analysis/Drift/Fiducials).
 
-It needs the beads' localizations with an id column that says which
+It needs the beads' localizations with an id attribute that says which
 belong to one bead: `track_id` from [Link
 tracks](plugin:Analysis/Tracking/Link tracks), by default.  It reads the
 localizations, not merged blinks, those the layer's filter and the drawn
@@ -172,7 +172,11 @@ further apart than *gap* typical steps, so a difference never spans a long
 pause.  Nothing is high-passed: drift moves two neighbouring points by
 the same amount and cancels in their difference.  The scatter is given as
 the RMS of the steps, robustly from their median absolute deviation, and
-as a ratio to the precision.
+as a ratio to the precision.  Along the averaging it is split in two: the
+part that falls as 1/√n -- noise that averaging removes, as a multiple of
+the precision the fit claims -- and a floor that does not fall, the noise
+correlated over longer times.  A multiple near 1 and no floor is a bead
+measured as well as its photons allow.
 
 ```figure One bead (simulated, a frame per ms, 3 nm precision) with drift and the 6 nm vibration at 37 Hz on x. Left: the Allan deviation of x and y against the time averaged, with the precision over √n (dashed) -- y follows the line of pure noise; x stands above it -- a bump at half the vibration's period, dips where the mean is over whole periods -- and rises with the drift. Right: the steps of y, diff(y)/√2, whose spread is the precision.
 from smappy.plugins.stability import draw_steps
@@ -267,7 +271,18 @@ measured points.  The curve takes about 24 values of $m$ evenly spaced in
 log from 1 to *longest*, and the one that is *time scale* when it is set.
 The robust value is $1.4826\,\mathrm{MAD}$ of the steps
 $(x_{k+1} - x_k)/\sqrt{2}$, the factor making a median absolute deviation
-a Gaussian's SD.  A run ends where a step is longer than *gap* times
+a Gaussian's SD.
+
+**The floor.**  The Allan variance from $m = 1$ up to its minimum -- past
+it, drift makes it rise -- is fitted by weighted least squares as
+$\sigma_A^2(m) = (\eta\,\sigma_\mathrm{fit})^2 / m + F^2$, each value weighted
+by the square root of the differences behind it, both terms held at zero
+or above: $\eta$ is how much of the claimed precision $\sigma_\mathrm{fit}$ the
+averaged noise is, $F$ the floor in quadrature.  The MFX scripts fit the
+same form, $\sigma^2 = \eta^2\,\mathrm{CRB}^2 + F^2$, across laser powers;
+here the photons grow with the points averaged instead.
+
+A run ends where a step is longer than *gap* times
 $\Delta t$; a point filled over a missed frame is not measured and ends
 one too.  This differs from NeNA's estimate in the
 [Localization Precision](plugin:Analysis/Measure/Localization Precision) plugin in two ways: the
@@ -280,10 +295,10 @@ slow one.
 ## Parameters
 
 ### id_column
-Any integer column whose value is the same on one bead's localizations:
+Any integer attribute whose value is the same on one bead's localizations:
 `track_id` from Link tracks (link with a generous *memory*, so a missed
 frame does not split a bead), `bead_true` of a simulation, or `tid` from a
-MINFLUX file.  Ids of 0 and below are not beads.
+MINFLUX file.  An id of -1 is no bead.
 
 ### traces
 *each bead* to see whether all beads agree; *the mean over beads* for the
@@ -328,10 +343,10 @@ the precision dashed, and a table of the peaks, also in the text.  Up to
 8 traces are drawn over each other.
 
 With *each bead*, run on the view, the same numbers for every bead are
-also kept as a [region table](plugin:Panels/Glossary) of the id column
+also kept as a [region table](plugin:Panels/Glossary) of the id attribute
 ("per track_id: Stability"): per axis `x_sd_nm`, `x_precision_nm`,
 `x_vibration_nm`, `x_peak_hz` and `x_peak_nm` (and y, z), with `n_points`.
-*Summarize/Histograms* then compares the beads, and the
+[Histogram](plugin:Analysis/Measure/Histogram) on region results then compares the beads, and the
 [region filter](plugin:Analysis/Regions/Filter regions) can leave out one
 that shakes more than the others.  Not when an ROI is drawn, since the table
 stands for every bead the layer shows.
@@ -354,10 +369,12 @@ its robust value, the precision and their ratio, and the deviation at
 what was achieved; above 1, there is noise the fit does not know about --
 vibration faster than a frame, a PSF model that is off, or the emitter
 moving.  The figures: the Allan deviation against the time averaged with
-the precision over √n dashed, and the histogram of the steps with the
+the precision over √n dashed and the fit of the floor dash-dotted, and the
+histogram of the steps with the
 Gaussians of the precision and of the scatter (heavy tails are jumps,
 which the robust value ignores).  The values are `x_scatter_nm`,
-`x_scatter_robust_nm`, `x_scatter_ratio` and `x_scatter_at_nm`, with
+`x_scatter_robust_nm`, `x_scatter_ratio`, `x_scatter_eta`,
+`x_noise_floor_nm` and `x_scatter_at_nm`, with
 `x_precision_nm`; the arrays `allan_tau_s` and `x_allan_nm`.  With *each
 bead* the per-bead table gains `x_scatter_nm` and `x_scatter_ratio`.
 
@@ -375,7 +392,7 @@ Ported from SMAP's *Analyze/measure/Vibrations* (Ries 2020).
 * **The SD** is of the trace with the slow drift removed, and the
   vibration's RMS is given beside it; SMAP's SD included the drift.
 * **Several beads**: SMAP analysed one bead per layer in the ROI.  Here
-  every bead of the id column, their mean, or their differences.
+  every bead of the id attribute, their mean, or their differences.
 * **The random scatter** is new: SMAP's plugin had no Allan deviation and
   no comparison of the point-to-point steps with the precision.
 * **Irregular times** are put on a grid at the 20th percentile of the

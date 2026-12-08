@@ -9,7 +9,7 @@ Writes the localizations to an HDF5 file (`.hdf5` or `.h5`), together with
 the record of what was done to them, so that the file can be opened again
 here -- by File > Open or [Load from path](plugin:File/Load/Auto) -- and still
 says how it was made.  HDF5 is
-an open format; any language can read the columns (in Python with `h5py`,
+an open format; any language can read the attributes (in Python with `h5py`,
 in MATLAB with `h5read`).
 
 It is the only format this program writes localizations in.  Saving is also
@@ -40,19 +40,19 @@ with tempfile.TemporaryDirectory() as folder:
         extra = [name for name in ("results/saved", "gui/state", "gui/session") if name in f]
 ```
 
-**1. The table.**  Every column of the current table is written as it is
--- or those ticked under *columns* --
-one dataset per column under `/locs`, with its own type, compressed.  It is
+**1. The table.**  Every attribute of the current table is written as it is
+-- or those ticked under *attributes* --
+one dataset per attribute under `/locs`, with its own type, compressed.  It is
 the single localizations: the merged blinks -- [merge
 blinks](plugin:Panels/Glossary), also called grouping or linking, combines
 the localizations in consecutive frames that come from one blinking event
 into one -- are made again when the file
 is opened.  If blinks have been merged, `group_id` and `n_in_group` are
-among the columns.
+among the attributes.
 
 **2. The record.**  The table's metadata goes into one attribute of the
 file, as JSON: the history (every change made to the table, with its
-settings), the recipes of derived columns, the bounds a plugin asked to
+settings), the recipes of derived attributes, the bounds a plugin asked to
 keep with the table, a drift correction's summary, the camera and the fit
 settings of a table that came from a fit, the simulation's settings for a
 simulated one, the [ROI](plugin:Panels/Glossary) (region of interest) that is drawn, and the ROI manager's project if it
@@ -77,9 +77,9 @@ each shows), the settings blinks are merged with, the 2D view's range, the
 3D view's angle and its box, which windows were open -- the 3D view, the ROI
 manager, plugins opened from the Plugins menu with their settings -- and
 where every window was.  None of it is put back when the file is opened
-with File > Open.  File > Open and restore opens the file and puts all of
-it back, and File > Restore saved session does the same for the file that
-is open; File > Workspace > From data file takes the tabs alone.  The
+with File > Open.  File > Restore saved session opens the file and puts all
+of it back -- onto the table, when it is the file already open; View >
+Workspace > From data file takes the tabs alone.  The
 windows come back on the screens there are: a window saved on a monitor
 that is not connected now is moved onto the nearest one and shrunk to fit
 it.  A script's save, with no windows, writes the layers and the 3D view.
@@ -127,8 +127,8 @@ localizations takes
 
 $$S = N \sum_c b_c$$
 
-bytes, $b_c$ the bytes per value of column $c$: 4 for most columns, 8 for
-`frame`.  A fitted 3D table with a dozen or so columns is some 60 bytes per
+bytes, $b_c$ the bytes per value of attribute $c$: 4 for most attributes, 8 for
+`frame`.  A fitted 3D table with a dozen or so attributes is some 60 bytes per
 localization, 600 MB for ten million; the compression takes part of that
 off.
 
@@ -145,7 +145,7 @@ opening a `_sml.mat` or a csv, give the new file a name.
 ### gui_state
 Useful for a file that is a record of how it was analysed, and for coming
 back to a piece of work where it was left; it costs a few kB.  Nothing is
-restored unless someone asks for it (File > Open and restore), so it does
+restored unless someone asks for it (File > Restore saved session), so it does
 no harm in a file that is shared.
 
 ### region_results
@@ -162,15 +162,15 @@ drawn by running its step again, which for most plugins takes
 milliseconds and for a slow one is the reason to keep it.
 
 ### columns
-Untick what nobody will read again -- a simulation's truth columns, the
-four `bg*` columns of a MINFLUX file -- for a smaller file that opens
+Untick what nobody will read again -- a simulation's truth attributes, the
+four `bg*` attributes of a MINFLUX file -- for a smaller file that opens
 faster.  The positions (`x_nm`, `y_nm`, `z_nm`) and `filenumber` are saved
 whatever is ticked, or the file would not open as the same files.  A derived
-column left out takes its recipe with it, and so does one whose expression
-reads a column left out; a filter bound the table keeps on a column left out
-goes too.  The session keeps every column: it stays marked unsaved, and
-File > Save goes on saving to the file it had.  To take columns out of the
-session itself, use [Edit columns](plugin:Analysis/Process/Edit columns).
+attribute left out takes its recipe with it, and so does one whose expression
+reads an attribute left out; a filter bound the table keeps on an attribute left out
+goes too.  The session keeps every attribute: it stays marked unsaved, and
+File > Save goes on saving to the file it had.  To take attributes out of the
+session itself, use [Edit attributes](plugin:Analysis/Process/Edit attributes).
 
 ## Output
 
@@ -178,9 +178,9 @@ The file.  The text says how many localizations went where.
 
 With *save the ROI results* or *save the ROI figures' data* off, a line
 under the settings says what the session has that the save will leave out
--- "The results measured in 40 ROIs and 2000 regions of id columns will not
+-- "The results measured in 40 ROIs and 2000 regions of id attributes will not
 be saved" -- as soon as there is any, and the text after the save says it
-again, so it reaches the history.  The regions of id columns are the
+again, so it reaches the history.  The regions of id attributes are the
 clusters a block measured in; ROIs and clusters are both
 [regions](plugin:Panels/Glossary), sets of localizations measured
 together.  The save is

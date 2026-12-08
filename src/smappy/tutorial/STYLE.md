@@ -40,7 +40,10 @@ it was about.  Say who asked and when, so a later reader can weigh it.
 
 * Aimed at lab members who know SMLM; a short reminder of a concept
   (merging blinks, the selection) is welcome, a lecture is not.
-* Simulated data, so anyone can follow along.
+* Simulated data, so anyone can follow along -- and said to be: every
+  frame carries "simulated data" in a corner (`player.SIMULATED`, a
+  module's `DATA` to say more), and a tutorial whose data looks like a
+  measurement says so in its words too.  (Jonas Ries, 2026-11-16)
 * Menus and shortcuts are mentioned as the alternative to the tabs.
   (Jonas Ries, 2026-09-24)
 * Only what is true of the program now: the storyboard drives the real GUI,
@@ -106,3 +109,9 @@ it was about.  Say who asked and when, so a later reader can weigh it.
 ### assistant -- An AI assistant: asking SMAPpy in plain words
 
 * (none yet)
+
+### minflux -- MINFLUX: opening, checking and analysing traces
+
+* For a reader who knows MINFLUX but not abberior's words: explain each
+  (iteration, sequence, trace, efo, cfr, thread, MBM) once, on a card,
+  and say where the tools are before using them.  (Jonas Ries, 2026-11-16)

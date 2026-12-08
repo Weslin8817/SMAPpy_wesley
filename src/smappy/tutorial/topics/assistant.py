@@ -137,15 +137,19 @@ def _no_terminal():
     tutorial's configuration's."""
     from ... import config
     from ...assistant import launch
-    kept = launch.open_terminal, launch.raise_terminal, launch.default_folder
+    kept = (launch.open_terminal, launch.raise_terminal, launch.default_folder,
+            launch.terminal_running)
     try:
         # the script is written as for anyone; only the terminal is not opened
+        # -- nor an assistant running on this machine moved to the tutorial
         launch.open_terminal = lambda *a, **k: None
         launch.raise_terminal = lambda *a, **k: False
         launch.default_folder = lambda: config.config_dir() / "SMAPpy assistant"
+        launch.terminal_running = lambda *a, **k: False
         yield
     finally:
-        launch.open_terminal, launch.raise_terminal, launch.default_folder = kept
+        (launch.open_terminal, launch.raise_terminal, launch.default_folder,
+         launch.terminal_running) = kept
 
 
 def _menu_action(d, title: str, text: str):
@@ -328,20 +332,20 @@ def make(d) -> None:
            spot=[listed.card], point=listed.go, click=True, zoom=d.around(overlay, 900))
     listed.go.click()
     d.settle()
-    window = control._plugin_windows["Analysis/Regions/Find clusters"]
-    _place(d, window)
-    assert window.panel.form.value().dbscan.radius_nm == 60
-    d.shot("Nothing has run yet. Check the settings, change them if you like, "
-           "and press Run.",
-           spot=[d.window_rect(window)], point=window.panel.run_button, click=True)
-    window.panel.run_button.click()
+    # pinned in the Analysis tab: Open shows it there, the proposed settings outlined
+    _, tab, instance = control._pinned("Analysis/Regions/Find clusters")
+    panel = tab.slots[instance.id].ensure()
+    assert panel.form.value().dbscan.radius_nm == 60
+    d.shot("It opens where you would find it yourself, the settings it proposes "
+           "outlined. Nothing has run yet. Change them if you like, and press Run.",
+           spot=[d.rect(panel)], point=panel.run_button, click=True)
+    panel.run_button.click()
     d.settle()
     found = server.assistant.proposals[0]
     assert found.status == "done", found.status
-    figure = getattr(window.panel, "_window", None)
+    figure = getattr(panel, "_window", None)
     if figure is not None:
         figure.hide()
-    window.hide()
     d.settle()
     d.shot("Your Run carries it out, and the assistant reads the result. The "
            "next proposal takes its place.",

@@ -1,6 +1,6 @@
 ---
-version: "4"
-covers: [smappy.plugins.fit.in_region, smappy.plugins.fit.RegionFinder, smappy.pipeline.LocalizationEngine, smappy.detect.PeakFinder, smappy.detect.DynamicCutoff, smappy.psf.GaussianPSF, smappy.camera.to_photons, smappy.rawframes.RawFrameKeeper]
+version: "6"
+covers: [smappy.plugins.fit.in_region, smappy.plugins.fit.RegionFinder, smappy.pipeline.LocalizationEngine, smappy.pipeline.one_per_molecule, smappy.detect.PeakFinder, smappy.detect.DynamicCutoff, smappy.psf.GaussianPSF, smappy.camera.to_photons, smappy.rawframes.RawFrameKeeper, smappy.plugins.fit.region_copies, smappy.plugins.fit.region_problem]
 ---
 
 ## What it does
@@ -126,6 +126,12 @@ distributed around $\mu_i$ -- the **maximum likelihood** estimate.  This is
 the best that can be done with the data: it makes use of every photon, and
 weighs each pixel by how noisy it really is.
 
+Two fits of one frame that end less than a pixel apart are one molecule's,
+and only the one nearest its own candidate is kept.  Far from focus an
+astigmatic spot (*elliptical*) is a streak, and the peak finder finds a maximum
+at each of its ends; both boxes hold the whole spot and both fits slide to the
+molecule, which would otherwise be in the table twice.
+
 ```figure One fit box from the frame above: the data, the fitted model, and what is left over.  A good fit leaves only noise.
 roi = cut_rois(photons, here, 13)
 fit = GaussianPSF(sigma=1.2).fit(roi.images, iterations=50)
@@ -236,6 +242,14 @@ $N \geq 1$, $b \geq 0.01$ and $0 \leq \sigma \leq$ half the box.  The position
 is not held inside the box: a fit that runs away is visible, and *max fit
 distance* rejects those that end further than that from their candidate.
 
+**One fit per molecule.**  After the fit, pairs of fits in one frame less than
+1 pixel apart are taken to be one molecule (a single-emitter fit cannot put two
+molecules that close: both slide to the light's centre).  Of each pair the fit
+nearer its candidate, `peak_x_pix` / `peak_y_pix`, is kept -- the box that
+holds most of the spot -- greedily, so a chain of three keeps one.  In focus
+this almost never happens; on simulated astigmatic movies 12 -- 20 % of
+isolated molecules 300 -- 700 nm from focus had been fitted twice.
+
 **The CRLB.**  The Fisher information is the matrix $H$ above at the fitted
 parameters; its inverse is the covariance of the best possible unbiased
 estimate, and its diagonal the CRLB; `x_err` is $\sigma_x$:
@@ -313,6 +327,29 @@ Usually 100 or a few hundred.
 ### camera.em_on
 It changes both the conversion and the noise model; see *In detail*.
 
+### channels.split
+*two channels* is for a split camera: the frame is cut into its two channels
+by *layout* and *split position*, a mirror undone, and each channel is
+detected and fitted on its own -- a dim channel then has a threshold of its
+own instead of the bright one's.  Nothing pairs the two, and nothing maps one
+onto the other: each localization is on the chip where its channel saw it,
+with `camera_channel` saying which.  That table is what *Calibrate
+transform* registers the channels from.  For two dyes each seen in one half
+only, *after the fit*'s *overlay channels* then moves the second half onto
+the first by beads
+([Overlay channels](plugin:Analysis/After fit/Overlay channels)).  No file
+records whether the splitting dichroic was in, so the choice is yours.
+
+### channels.layout
+On *microscope*, the entry of the microscope the file was taken on gives it
+([Microscope manager](plugin:Panels/Microscope manager)) -- the layout, the
+main channel and where the channels lie, its arms' regions or the frame's
+halves -- and the part says it in one line; a file no entry recognises asks
+for it to be chosen.  *main channel* is shown either way: on *the
+microscope's* it is the entry's, its transmitted arm, and choosing the other
+half swaps the two dyes while the entry's regions and mirror stay.  Choose a
+layout by hand and *split position* appears too.  Read only on *two
+channels*.
 ### detection.sigma
 1 to 1.5 for a well-sampled microscope.
 
@@ -336,6 +373,15 @@ corrects z as well.
 Large enough to hold the spot and some background around it: about 7 PSF
 widths.  Larger boxes catch more neighbours.
 
+### fit.per_pixel_noise
+For an sCMOS: each pixel's own offset and read noise, from the noise map of
+the file's camera and readout mode, which
+[Camera noise calibration](plugin:Localize/Camera noise calibration) makes from
+a dark movie.  It helps most at low backgrounds and near hot pixels, costs
+about 1 % of the fitting time, and the precisions then account for each
+pixel's noise.  Without a map for the readout mode, or with frames outside the
+map, the fit is refused and the form says why.
+
 ### output.raw_frames
 50 is enough to see what the camera saw at the start, the end and a few
 points between.  Each kept frame costs its size in the file: for a
@@ -344,31 +390,53 @@ chip 16 MB, so fifty of those are 800 MB -- set fewer there.
 
 ### output.show_tags
 `PIZStage` draws the piezo position, which shows at once whether the focus
-lock held.  The figure opens while the fit runs and is redrawn every 5
-seconds, so a focus lock that slips is seen during the acquisition; when the
-fit is done the same window shows the final figure.  On a microscope whose
+lock held.  The figure opens when the fit is done; a window of it still
+open from an earlier fit is redrawn every 5 seconds while the fit runs, in
+place and without coming to the front, so a focus lock that slips is seen
+during the acquisition.  On a microscope whose
 piezo has another name, put that name (or part of it) here.  Every tag that changed is kept in the file whatever this
-says; Analysis/Process/Image Tags draws any of them later.
+says; Analysis/Measure/Time Course draws any of them later.
 
 ### region.shapes
 To fit only part of the camera frame -- one cell of several, or everything
 but a bright bead or a dirty corner -- press *Preview* and draw on the
-frame it shows: the buttons above the figure draw a rectangle or a polygon
-to *fit in* (green) or to *leave out* (dashed red); *undo* and *clear* take
-shapes away.  With shapes to fit in, only the candidates inside one of them
+frame it shows.  Press *fit in: rectangle* (green) or *leave out: rectangle*
+(dashed red) above the figure and drag: the shape is drawn and the button
+lets go, so a drag with no button pressed never draws one by mistake.  A
+right-click on a button chooses its shape -- rectangle, ellipse (along x and
+y) or polygon, drawn by clicking its corners and then the first one again.
+Every shape drawn stays editable: click it and drag a handle to resize it (a
+polygon's corners one by one) or its inside to move it; right-click it to
+change its shape, to fit it in or leave it out, or to delete it.  A
+right-click on empty space offers *clear all regions*; Delete removes the
+selected shape and Ctrl+Z undoes.  The Preview's panels sit side by side,
+below each other or two by two, whichever shows the frame largest in the
+window.  With shapes to fit in, only the candidates inside one of them
 are fitted; a candidate inside a shape left out never is.  The frame is
 still filtered whole, so a dynamic cutoff is set as without a region.  The
 shapes are in the frame's pixels and kept with the settings -- in the
 workspace, a chain or a batch they apply to every file.
 
+Read as *two channels*, a shape marks a part of the sample, not of the
+camera: its part on either channel is copied onto the other, where the
+channels' layout puts the same part of the sample (dotted on the Preview).
+A cell outlined on one half is fitted in both, and a strip left out along
+the boundary between the channels -- where the filter's edge and scattered
+light give dim, false localizations -- crops both channels' inner edges.
+Before version 5 a shape acted only on the half it was drawn on, so a *fit
+in* rectangle on one half left the other unfitted.  A region that leaves a
+channel nothing to fit is said under the form, in the Preview and at the
+run.
+
 ## Output
 
 The table, with one row per fitted spot:
 
-| column | meaning |
+| attribute | meaning |
 | --- | --- |
 | `frame` | the camera frame |
-| `x_nm`, `y_nm` | the position |
+| `x_nm`, `y_nm` | the position on the camera chip (the camera ROI's corner added) |
+| `camera_channel` | on *two channels*: which channel saw it, 0 the main one |
 | `photons`, `background` | $N$, and $b$ per pixel |
 | `x_err_nm`, `y_err_nm`, `xy_err_nm` | the precision (CRLB) |
 | `photons_err`, `background_err` | their CRLB |
@@ -378,7 +446,7 @@ The table, with one row per fitted spot:
 | `iterations` | how many steps the fit took |
 
 All lengths are in nm.  The fit measures in camera pixels and converts
-at the end; it keeps no pixel copy of these columns, because the file
+at the end; it keeps no pixel copy of these attributes, because the file
 records the pixel size (`pixelsize_nm`, and `pixelsize_nm_xy` for pixels
 that are not square): a position on the camera is `x_nm` divided by it.
 Only the candidate, `peak_x_pix` and `peak_y_pix`, stays in camera pixels.

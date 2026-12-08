@@ -40,7 +40,7 @@ SELECTION = InSituSettings(block_frames=150, molecules=63)          # 3 a bin
 
 
 def small_model(optics, spec, roi_shape, focus_nm, z_max_nm=2000.0, device=None, dtype=torch.float32, held=None,
-                fit_focus=True, fit_tilt=False):
+                fit_focus=True, fit_tilt=False, field_centre_px=None):
     """`insitu_model` with a pupil of 16 samples on the CPU instead of 64, for seconds rather than a minute: the
     same builder (`uipsf.model.build`), a smaller grid."""
     from dataclasses import replace
@@ -51,7 +51,10 @@ def small_model(optics, spec, roi_shape, focus_nm, z_max_nm=2000.0, device=None,
     grid = pupil_grid(optics, spec, size=16, device="cpu", dtype=dtype)
     psf = make_psf(optics, spec, roi_shape, held=held, grid=grid)
     geometry = uipsf.model.InSituGeometry(focus_nm, fit_focus=fit_focus, fit_tilt=fit_tilt)
-    return uipsf.ForwardModel(psf, geometry=geometry, intensity=uipsf.model.Bleaching(order=0))
+    from uipsf.workflows.calibrate import field_for
+    field = None if field_centre_px is None else field_for(psf, field_centre_px, optics.pixel_size_nm)
+    return uipsf.ForwardModel([uipsf.model.Channel(psf, field=field)], geometry=geometry,
+                              intensity=uipsf.model.Bleaching(order=0))
 
 
 def small(**kw):
@@ -134,7 +137,7 @@ def test_a_movie_becomes_a_saved_in_situ_calibration(movie_file, tmp_path, monke
     # rounds learn is test_insitu_rounds', the window's full-size model the benchmark's
     # (benchmarks/uipsf/synthetic/insitu_movie.py).
     from smappy.calibrate.insitu_run import run_insitu
-    from smappy.calibrate.pupil import model_path
+    from smappy.calibrate.pupil import carries_model
 
     import uipsf
     import uipsf.workflows
@@ -145,11 +148,66 @@ def test_a_movie_becomes_a_saved_in_situ_calibration(movie_file, tmp_path, monke
     result = run_insitu([path], OPTICS_SETTINGS, small(),
                         InSituModelSettings(focus_nm=500.0, astigmatism_nm=0.4 * 680 / (2 * np.pi), max_rounds=1),
                         SELECTION, camera=CAMERA, save_to=tmp_path / "insitu_3dcal.h5")
-    assert result.saved.exists() and model_path(result.saved).exists()
+    assert result.saved.exists() and carries_model(result.saved)
     assert result.calibration.parameters["method"] == "uipsf2_insitu"
-    learned = uipsf.load_model(model_path(result.saved), device="cpu")
+    learned = uipsf.load_model(result.saved, device="cpu")
     assert learned.model.geometry.focus_nm == pytest.approx(result.model.geometry.focus_nm)
     assert float(learned.shared["geometry.focus"]) == pytest.approx(float(result.cal.shared()["geometry.focus"]))
+
+
+@pytest.mark.slow
+def test_field_dependence_in_situ_draws_over_the_field_reports_it_and_saves_node_splines(movie_file, tmp_path,
+                                                                                         monkeypatch):
+    """*field dependence* through a whole in situ run, on a small model: the molecules redrawn evenly over the
+    field, the field learnt (the movie has none, so it is reported not significant), the coverslip's edge
+    measured over the field, and the spline saved -- one spline, since 8 µm tell no field."""
+    from smappy.calibrate.insitu_run import run_insitu
+    from smappy.calibrate.psf_methods import _field_text
+
+    import uipsf.workflows
+    import uipsf.workflows.insitu as insitu_module
+    monkeypatch.setattr(uipsf.workflows, "insitu_model", small_model)
+    monkeypatch.setattr(insitu_module, "HEIGHT_STEP_NM", 300.0)
+    path, _ = movie_file
+    result = run_insitu([path], OPTICS_SETTINGS, replace(small(zernike_order=3), field_dependence=True),
+                        InSituModelSettings(focus_nm=500.0, astigmatism_nm=0.4 * 680 / (2 * np.pi), max_rounds=1),
+                        SELECTION, camera=CAMERA, save_to=tmp_path / "insitu_3dcal.h5")
+    field = result.cal.model.channels[0].field
+    assert field is not None and [j for j, _ in field.terms] == [5, 6, 7, 8]
+    assert result.rois.state.count("used") > 0
+    # the movie's 64 px (8 µm) are no field: what the polynomial takes up there is the small model's misfit,
+    # which varies over the movie's Gaussian illumination with the brightness -- 31 nats against a threshold of
+    # 27 -- so a field this small is not judged (`diagnostics.field.MIN_SPAN_UM`)
+    text = _field_text(result.cal, result.calibration)
+    assert "cannot be told over only" in text and "molecules" in text
+    # 63 molecules are too few to measure the coverslip's edge in regions (`edge_over_field`): no line about it
+    assert not any("coverslip's edge over the field" in m for m in result.messages)
+    # and so the spline is one, not a grid of that misfit
+    assert result.calibration.field_splines is None
+    import uipsf
+    learned = uipsf.load_model(result.saved, device="cpu")
+    assert learned.model.channels[0].field is not None
+
+
+def test_an_in_situ_spline_of_a_field_dependent_model_has_node_splines_over_the_molecules():
+    from smappy.calibrate.insitu_run import insitu_spline
+
+    import uipsf
+    from uipsf.model import Channel
+    from uipsf.workflows.calibrate import field_for
+    model, shared = model_and_shared()
+    psf = model.channels[0].psf
+    fielded = uipsf.ForwardModel([Channel(psf, field=field_for(psf, (500.0, 500.0), psf.grid.optics.pixel_size_nm))],
+                                 geometry=model.geometry, intensity=model.intensity)
+    field = fielded.channels[0].field
+    shared = dict(shared, **{"field.phase": torch.tensor([0.5 if t == (6, 1, 0) else 0.0 for t in field.layout],
+                                                         dtype=f64)})
+    cal = insitu_spline(fielded, shared, (100.0, 1300.0), 50.0, 15, extent=((0.0, 0.0), (1000.0, 1000.0)))
+    assert cal.field_splines is not None and cal.field_splines.shape[0] >= 3
+    assert cal.parameters["field_grid"] == list(cal.field_splines.shape)
+    assert cal.field_splines.coeff.shape[1:] == cal.coeff.shape
+    plain = insitu_spline(model, {k: v for k, v in shared.items() if k != "field.phase"}, (100.0, 1300.0), 50.0, 15)
+    assert np.allclose(plain.coeff, cal.coeff, atol=1e-6)      # the centre is the field's centre
 
 
 @pytest.mark.slow
@@ -159,7 +217,6 @@ def test_learn_coverslip_tilt_learns_it_in_situ_and_keeps_it_in_the_files(movie_
     # asserted.  Whether a tilt is found is test_tilt's (the model) and test_coverslip_calibration's (the
     # window, beads).
     from smappy.calibrate.insitu_run import run_insitu
-    from smappy.calibrate.pupil import model_path
 
     import uipsf
     import uipsf.workflows
@@ -175,7 +232,7 @@ def test_learn_coverslip_tilt_learns_it_in_situ_and_keeps_it_in_the_files(movie_
     degrees, crlb = coverslip_tilt(result.cal)
     assert np.all(np.isfinite(crlb)) and np.all(crlb > 0), (degrees, crlb)
     assert np.allclose([v for v, _ in result.calibration.parameters["coverslip_tilt_deg"]], degrees)
-    learned = uipsf.load_model(model_path(result.saved), device="cpu")
+    learned = uipsf.load_model(result.saved, device="cpu")
     assert np.allclose(np.degrees(learned.shared["geometry.tilt"].numpy()), degrees, atol=1e-6)
 
 
@@ -209,11 +266,17 @@ def test_the_window_offers_in_situ_with_its_own_section_and_finds_molecules_in_a
     monkeypatch.setattr(run_module, "movie_rois", lambda paths, s, camera=None, progress=None:
                         original(paths, s, CAMERA, progress))
     window = PSFCalibrationWindow([path])
-    window.method_box.setCurrentText("in situ (blinking molecules)")
+    window.sample_box.setCurrentText("blinking molecules in the sample (in situ)")
     shown = {k: v.isVisibleTo(window) for k, v in window.sections.items()}
     assert shown["in situ"] and not shown["beads"] and window.detect_button.text() == "Detect molecules"
     assert window.files_section.button.text() == "movies" and window.mode_box.currentText() == "Single channel"
-    window.optics_form.set_values(dict(NA=1.43, wavelength_nm=680.0, n_immersion=1.516, n_medium=1.335))
+    form = window.model_form                                  # *field dependence*, offered in situ and read
+    assert form.row_layouts["field_dependence"].isRowVisible(form.fields["field_dependence"])
+    form.set_values(dict(field_dependence=True))
+    assert window._part("model").field_dependence
+    form.set_values(dict(field_dependence=False))
+    window.optics_form.set_values(dict(NA=1.43, wavelength_nm=680.0, n_immersion=1.516))
+    window.medium_form.set_values(dict(medium="typed", n_medium=1.335))
     window.insitu_detection_form.set_values(dict(molecules=63))
     window.detect()
     start = time.time()
@@ -311,9 +374,8 @@ def test_a_start_model_s_pupil_is_held_whole_its_own_held_modes_included():
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("hold", ["start", "nothing"])
-def test_in_situ_holds_the_start_or_learns_gamma_with_the_focus_pinned(movie_file, monkeypatch,
-                                                                                         hold):
+@pytest.mark.parametrize("learn", ["phase", "apodisation"])
+def test_in_situ_holds_the_start_or_learns_gamma_with_the_focus_pinned(movie_file, monkeypatch, learn):
     # the microscope's kept pupil (`microscope_db.pupil_of`), one round on the small model, nothing saved
     import smappy.microscope_db as db
     from smappy.calibrate.insitu_run import run_insitu
@@ -328,10 +390,11 @@ def test_in_situ_holds_the_start_or_learns_gamma_with_the_focus_pinned(movie_fil
     path, _ = movie_file
     result = run_insitu([path], OPTICS_SETTINGS, small(),
                         InSituModelSettings(focus_nm=500.0, astigmatism_nm=0.4 * 680 / (2 * np.pi), max_rounds=1,
-                                            hold=hold), SELECTION, camera=CAMERA, run=RunSettings(save_model=False))
+                                            learn=learn), SELECTION, camera=CAMERA,
+                        run=RunSettings(save_model=False))
     pupil = result.model.psf.pupil
     assert pupil.magnitude_modes == []                                  # m != 0 never learnt in situ
-    if hold == "start":
+    if learn == "phase":
         assert pupil.held_magnitude == {4: -0.1, 11: -0.07, 22: -0.05} and 22 in pupil.held_phase
         assert result.model.geometry.fit_focus and "held from" in result.messages[0]
     else:
@@ -423,7 +486,7 @@ def test_in_situ_holding_every_aberration_learns_only_the_focus_and_finds_it(mov
     monkeypatch.setattr(db, "pupil_of", lambda scope: kept)
     path, _ = movie_file
     result = run_insitu([path], OPTICS_SETTINGS, small(),
-                        InSituModelSettings(focus_nm=450.0, max_rounds=3, hold="all"), SELECTION, camera=CAMERA,
+                        InSituModelSettings(focus_nm=450.0, max_rounds=3, learn="blur"), SELECTION, camera=CAMERA,
                         run=RunSettings(save_model=False))
     pupil = result.model.psf.pupil
     assert pupil.phase_modes == [] and pupil.magnitude_modes == []
@@ -476,7 +539,7 @@ def test_spline_3d_in_situ_learns_the_focus_with_the_beads_aberrations_and_keeps
     settings = SplineFitSettings(source=SourceSettings(path=str(path)),
                                  camera=CameraSettings(conversion=2.0, offset=100.0, pixelsize_um=0.127,
                                                        pixelsize_y_um=0.116),
-                                 model=SplineModelSettings(calibration=str(calibration), focus="insitu"),
+                                 model=SplineModelSettings(calibration=str(calibration), learn="blur"),
                                  output=OutputSettings(save=False))
     plugin = SplineFit()
     preview = plugin.preview(Context(), settings)
@@ -489,3 +552,218 @@ def test_spline_3d_in_situ_learns_the_focus_with_the_beads_aberrations_and_keeps
     assert used.focus == "calibrated" and "sample_depth" in used.calibration
     assert used.focus_nm == pytest.approx(found.focus_nm, abs=0.1)
     assert np.quantile(np.asarray(result.locs["z_nm"]), 0.05) > -150    # heights above the coverslip
+
+
+def test_in_situ_keeps_what_it_learnt_only_where_the_molecules_held_out_agree(monkeypatch):
+    # the decision alone: the focus learnt first, the aberrations from the same molecules, the better on the
+    # molecules held out kept -- here twice, once each way
+    from types import SimpleNamespace
+
+    from smappy.calibrate import depth, insitu_run
+    runs = []
+
+    def one(cal, paths, camera, n_med, focus_nm, learn, detection, rounds, progress, cancel, rois=None,
+            hold_focus=False, order=None):
+        rois = rois or SimpleNamespace(ids=lambda state: np.arange(7))
+        out = depth.AutoDepth(650.0 if learn == "blur" else 700.0, 10.0, 0.1, 50, method="in situ")
+        out.result = SimpleNamespace(learn=learn, rois=rois)
+        runs.append((learn, focus_nm, rois))
+        return out
+    monkeypatch.setattr(depth, "_insitu", one)
+    for better, kept in ((5.0, "phase"), (20.0, "blur")):
+        runs.clear()
+        monkeypatch.setattr(insitu_run, "heldout_deviance",
+                            lambda result, b=better: 10.0 if result.learn == "blur" else b)
+        found = depth.insitu_focus(None, ["movie.tif"], CAMERA, learn="phase")
+        # the pupil learnt from the focus alone's focus and molecules: both judged on the same ones held out
+        assert [r[0] for r in runs] == ["blur", "phase"] and runs[1][1] == 650.0
+        assert runs[1][2] is runs[0][2]
+        assert found.heldout == {"blur": 10.0, "phase": better}
+        if kept == "phase":
+            assert found.focus_nm == 700.0 and found.fallback is None
+            # (10 - 5) / 2 / 7 nats per molecule
+            assert any("explain the 7 molecules held out better than the start's with the focus learnt, by 0.36 "
+                       "nats each" in n for n in found.notes)
+        else:
+            assert found.focus_nm == 650.0 and found.fallback == "phase"
+            assert any("no better" in m for m in found.messages)
+
+
+def test_a_pupil_that_moves_the_focus_beyond_the_guard_is_refused_however_well_it_fits(monkeypatch):
+    # M2 August: a better fit of the molecules held out, bought with the focus a micrometre off
+    from types import SimpleNamespace
+
+    from smappy.calibrate import depth, insitu_run
+
+    def one(cal, paths, camera, n_med, focus_nm, learn, detection, rounds, progress, cancel, rois=None,
+            hold_focus=False, order=None):
+        rois = rois or SimpleNamespace(ids=lambda state: np.arange(7))
+        out = depth.AutoDepth(692.0 if learn == "blur" else 1718.0, 10.0, 0.1, 50, method="in situ")
+        out.result = SimpleNamespace(learn=learn, rois=rois)
+        return out
+    monkeypatch.setattr(depth, "_insitu", one)
+    monkeypatch.setattr(insitu_run, "heldout_deviance", lambda result: 10.0 if result.learn == "blur" else 1.0)
+    found = depth.insitu_focus(None, ["movie.tif"], CAMERA, learn="apodisation")
+    assert found.focus_nm == 692.0 and found.fallback == "apodisation"
+    assert any("+1026 nm" in m and "type the focus" in m for m in found.messages)
+
+
+def test_a_typed_focus_is_held_while_the_rest_is_learnt(monkeypatch):
+    from types import SimpleNamespace
+
+    from smappy.calibrate import depth, insitu_run
+    runs = []
+
+    def one(cal, paths, camera, n_med, focus_nm, learn, detection, rounds, progress, cancel, rois=None,
+            hold_focus=False, order=None):
+        runs.append((learn, focus_nm, hold_focus))
+        out = depth.AutoDepth(focus_nm, 10.0, 0.1, 50, method="in situ")
+        out.result = SimpleNamespace(learn=learn, rois=rois or SimpleNamespace(ids=lambda state: np.arange(7)))
+        return out
+    monkeypatch.setattr(depth, "_insitu", one)
+    monkeypatch.setattr(insitu_run, "heldout_deviance", lambda result: 10.0 if result.learn == "blur" else 1.0)
+    found = depth.insitu_focus(None, ["movie.tif"], CAMERA, focus_nm=450.0, learn="phase", hold_focus=True)
+    assert runs == [("blur", 450.0, True), ("phase", 450.0, True)] and found.focus_nm == 450.0
+    with pytest.raises(ValueError, match="type it"):
+        depth.insitu_focus(None, ["movie.tif"], CAMERA, learn="phase", hold_focus=True)
+    # the words before 2026-11-27 still reach the learning
+    runs.clear()
+    depth.insitu_focus(None, ["movie.tif"], CAMERA, focus_nm=450.0, learn="aberrations")
+    assert [r[0] for r in runs] == ["blur", "phase"]
+
+
+@pytest.mark.long
+def test_in_situ_learns_the_astigmatism_a_start_lacks_and_explains_the_held_out_molecules_better(movie_file,
+                                                                                                  tmp_path,
+                                                                                                  monkeypatch):
+    # a start with half the movie's astigmatism: the focus alone cannot make up for it; the aberrations learnt
+    # do, which the molecules held out of both runs show
+    from smappy.calibrate import depth
+    from smappy.calibrate import pupil as pupil_module
+    from smappy.calibrate.pupil import spline_calibration
+
+    import uipsf.workflows
+    import uipsf.workflows.insitu as insitu_module
+    from uipsf.export import LearnedPSF, describe
+    monkeypatch.setattr(uipsf.workflows, "insitu_model", small_model)
+    monkeypatch.setattr(insitu_module, "HEIGHT_STEP_NM", 300.0)
+    model, shared = model_and_shared()
+    shared = dict(shared, **{"pupil.phase": shared["pupil.phase"].clone()})
+    shared["pupil.phase"][1] *= 0.5
+    start = LearnedPSF(model, shared, {}, describe(model),
+                       options={"psf": {"zernike_order": 4, "blur_nm": 30.0, "pixel_blur": False}})
+    monkeypatch.setattr(depth, "load", lambda path, channels=1: start)
+    monkeypatch.setattr(pupil_module, "load_start", lambda path: start)
+    cal = spline_calibration(start, 20.0, 700.0, 17)
+    cal.source = tmp_path / "beads_3dcal.h5"
+    cal.parameters = dict(cal.parameters, model_file="beads_3dcal.uipsf.h5")
+    (tmp_path / "beads_3dcal.uipsf.h5").write_bytes(b"")
+    path, _ = movie_file
+    found = depth.insitu_focus(cal, [path], CAMERA, focus_nm=FOCUS, learn="phase")
+    assert found.fallback is None, found.messages
+    assert found.heldout["phase"] < found.heldout["blur"]
+    assert found.spline.parameters["sample_depth"]["learnt"] == "phase"
+    assert found.focus_nm == pytest.approx(FOCUS, abs=150)
+
+
+def test_spline_3d_asks_before_learning_more_than_the_focus_and_hands_learn_on(monkeypatch, tmp_path):
+    # more than the focus asks first (minutes), offering the focus alone; a run hands *learn* to the learning
+    # and keys what it keeps by it
+    from smappy.calibrate import depth
+    from smappy.plugins import Context, PreflightQuestion
+    from smappy.plugins.fit import SplineFit, SplineFitSettings, SplineModelSettings
+    monkeypatch.setenv("SMAPPY_CONFIG_DIR", str(tmp_path / "config"))
+    plugin = SplineFit()
+    focus = SplineFitSettings(model=SplineModelSettings(learn="blur"))
+    more = SplineFitSettings(model=SplineModelSettings(learn="phase"))
+    monkeypatch.setattr(SplineFit, "unknown_camera", lambda self, settings: None)
+    assert plugin.preflight(Context(), focus) is None
+    asked = plugin.preflight(Context(), more)
+    assert isinstance(asked, PreflightQuestion) and "minutes" in asked.text
+    assert asked.choices[0].settings.model.learn == "blur"
+    assert plugin._focus_key(focus) != plugin._focus_key(more)
+    # a focus alone keeps the key it always had: what earlier runs kept is found again
+    assert "aberrations" not in plugin._focus_key(focus) and "aberrations" in plugin._focus_key(more)
+    monkeypatch.setattr(depth, "found", lambda key: object() if "aberrations" in key else None)
+    assert plugin.preflight(Context(), more) is None                       # learnt before: no question
+
+
+def test_a_pupil_that_puts_the_molecules_under_the_coverslip_is_refused(monkeypatch):
+    # M2 Sep from theory: a fifth of the localizations under the coverslip, a focus far from the edge, and
+    # still within the depth guard of the focus alone
+    from types import SimpleNamespace
+
+    from smappy.calibrate import depth, insitu_run
+
+    def one(cal, paths, camera, n_med, focus_nm, learn, detection, rounds, progress, cancel, rois=None,
+            hold_focus=False, order=None):
+        rois = rois or SimpleNamespace(ids=lambda state: np.arange(7))
+        out = depth.AutoDepth(500.0 if learn == "blur" else 300.0, 10.0, 0.1, 50, method="in situ",
+                              below=0.04 if learn == "blur" else 0.22)
+        out.result = SimpleNamespace(learn=learn, rois=rois)
+        return out
+    monkeypatch.setattr(depth, "_insitu", one)
+    monkeypatch.setattr(insitu_run, "heldout_deviance", lambda result: 10.0 if result.learn == "blur" else 1.0)
+    found = depth.insitu_focus(None, ["movie.tif"], CAMERA, learn="phase")
+    assert found.focus_nm == 500.0 and found.fallback == "phase"
+    assert any("22 %" in m and "under the coverslip" in m for m in found.messages)
+
+
+def test_a_theory_start_holds_the_focus_at_the_edge_until_the_phase_is_learnt(monkeypatch):
+    from types import SimpleNamespace
+
+    from smappy.calibrate import depth, insitu_run, microscope_psf
+    runs = []
+
+    def one(cal, paths, camera, n_med, focus_nm, learn, detection, rounds, progress, cancel, rois=None,
+            hold_focus=False, order=None):
+        runs.append((learn, focus_nm, hold_focus))
+        out = depth.AutoDepth(focus_nm if hold_focus else 163.0, 10.0, 0.1, 50, method="in situ", below=0.03)
+        out.result = SimpleNamespace(learn=learn, rois=rois or SimpleNamespace(ids=lambda state: np.arange(7)))
+        return out
+    monkeypatch.setattr(depth, "_insitu", one)
+    monkeypatch.setattr(insitu_run, "heldout_deviance", lambda result: 10.0 if result.learn == "blur" else 1.0)
+    monkeypatch.setattr(microscope_psf, "is_theory", lambda cal: True)
+    depth.insitu_focus("theory", ["movie.tif"], CAMERA, focus_nm=590.0, learn="phase")
+    # the first stage holds the edge's focus; the phase starts there and learns the focus
+    assert runs == [("blur", 590.0, True), ("phase", 590.0, False)]
+    runs.clear()
+    found = depth.insitu_focus("theory", ["movie.tif"], CAMERA, focus_nm=590.0, learn="blur")
+    assert runs == [("blur", 590.0, True)] and any("held at the edge" in n for n in found.notes)
+    # a bead start learns the focus in the first stage, as before
+    monkeypatch.setattr(microscope_psf, "is_theory", lambda cal: False)
+    runs.clear()
+    depth.insitu_focus("beads", ["movie.tif"], CAMERA, focus_nm=590.0, learn="phase")
+    assert runs == [("blur", 590.0, False), ("phase", 163.0, False)]
+
+
+@pytest.mark.parametrize("asked", [None, 4])
+def test_in_situ_learns_the_phase_up_to_the_order_asked_never_the_start_models(monkeypatch, asked):
+    # M2 Sep: the theory's astigmatism alone made its model order 2, so *phase* had no spherical aberration to
+    # learn and the focus made up for it.  The order is the form's *Zernike order* -- auto the one a calibration
+    # learns up to -- whatever the start model's
+    from types import SimpleNamespace
+
+    from smappy.calibrate import depth, insitu_run
+    from smappy.calibrate.insitu import InSituSettings
+    from smappy.calibrate.pupil import AUTO_ORDER
+    optics = SimpleNamespace(NA=1.5, wavelength_nm=590.0, n_imm=1.518, n_cov=1.52, d_cov_nm=0.0,
+                             pixel_size_nm=(110.0, 110.0))
+    channel = SimpleNamespace(psf=SimpleNamespace(grid=SimpleNamespace(optics=optics), pupil=SimpleNamespace(na=1.43)))
+    learned = SimpleNamespace(model=SimpleNamespace(channels=[channel]),
+                              options={"psf": {"magnitude": "minimal", "zernike_order": 2}})
+    monkeypatch.setattr(depth, "model_file", lambda cal: None)
+    monkeypatch.setattr(depth, "model_of", lambda cal: learned)
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def run(paths, optics, model, *args, **kwargs):
+        seen["order"] = model.order
+        raise Stop
+    monkeypatch.setattr(insitu_run, "run_insitu", run)
+    cal = SimpleNamespace(parameters={"pupil": {"pupil": {}}})
+    with pytest.raises(Stop):
+        depth._insitu(cal, ["movie.tif"], CAMERA, 1.33, 590.0, "phase", InSituSettings(), 4, None, None, order=asked)
+    assert seen["order"] == (AUTO_ORDER if asked is None else asked)

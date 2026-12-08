@@ -17,7 +17,7 @@ from smappy.session import Session
 from test_clusters import SIZES, blobs, table
 
 STATS = "Analysis/Measure/Localization Statistics"
-IDSTATS = "Analysis/Measure/Id statistics"
+IDSTATS = "Analysis/Measure/Region statistics"
 PER_CLUSTER = "per cluster_id: Localization Statistics"
 
 
@@ -28,7 +28,7 @@ def clusters():
     session = Session(table(xy, cluster_id=truth))
     session.show_grouped(0, False)
     cls = plugins.get(IDSTATS)
-    session.run(cls(), cls.Settings(id_column="cluster_id"))
+    session.run(cls(), cls.Settings(regions="cluster_id"))
     return session, truth
 
 
@@ -37,7 +37,7 @@ def shown(session, layer=0) -> np.ndarray:
 
 
 def by_size(n):
-    return Condition("cluster_id", "Id statistics", "n_locs", lo=n)
+    return Condition("cluster_id", "Region statistics", "n_locs", lo=n)
 
 
 def test_the_flag_keeps_the_localizations_of_the_clusters_that_pass_and_no_noise():
@@ -73,7 +73,7 @@ def test_clearing_the_conditions_takes_the_flag_and_its_bound_away():
 
 def test_the_summaries_count_the_regions_the_filter_keeps():
     session, _ = clusters()
-    ev = Evaluation("cluster_id", "Id statistics")
+    ev = Evaluation("cluster_id", "Region statistics")
     assert len(rows(session.context(), ev)) == 3
     session.set_region_filter([by_size(30)])
     assert sorted(r["n_locs"] for r in rows(session.context(), ev)) == [40, 60]
@@ -90,19 +90,27 @@ def test_a_filter_on_a_result_neither_dates_nor_narrows_the_next_measurement():
                                                steps=[Step(plugin=STATS)])]))
     session.run(block(), block.Settings())
     session.run(RegionsToColumn(), RegionsToColumn.Settings(
-        source=PER_CLUSTER, values="n_localizations", prefix="cluster_"))
-    session.layers[0].set_bound("cluster_n_localizations", 30, None)
+        source=PER_CLUSTER, values="n_locs", prefix="cluster_"))
+    session.layers[0].set_bound("cluster_n_locs", 30, None)
     session.set_region_filter([
-        Condition("cluster_id", "Localization Statistics", "n_localizations", lo=30)])
+        Condition("cluster_id", "Localization Statistics", "n_locs", lo=30)])
     ctx = session.context()
     ev = Evaluation.parse(PER_CLUSTER)
     assert is_current(ctx, ev)
     session.run(block(), block.Settings())                 # measured again
-    measured = sorted(r["n_localizations"] for r in
+    measured = sorted(r["n_locs"] for r in
                       rows(session.context(), ev))          # the filter keeps two
     assert measured == [40, 60]
     table_ = session.id_regions["cluster_id"]["Localization Statistics"]
     assert len(table_) == 3                                # but all three measured
+
+
+def data_of(project, roi_id):
+    """The ROI's data signature as it is: a made-up row stored with it
+    describes the ROI (`ROIProject.stored`)."""
+    import json
+    from smappy.roi_manager.core import digest, json_text
+    return digest(json.loads(json_text(project.inputs(project.rois[roi_id]))))
 
 
 def overlapping_rois():
@@ -121,7 +129,8 @@ def overlapping_rois():
     a, b, c = list(project.rois)
     made = RegionTable("Made up")
     for roi_id, corners, diameter in ((a, 8, 50), (b, 3, 110), (c, 8, 108)):
-        made.set(roi_id, {"values": {"corners": corners, "diameter_nm": diameter}})
+        made.set(roi_id, {"values": {"corners": corners, "diameter_nm": diameter}},
+                 data=data_of(project, roi_id))
     project.tables["Made up"] = made
     return session, project, (a, b, c), xy
 
@@ -195,7 +204,7 @@ def test_a_saved_file_opens_filtered(tmp_path):
 def test_the_plugin_adds_replaces_and_clears_and_a_chain_hands_the_filter_back():
     session, truth = clusters()
     cls = plugins.get("Analysis/Regions/Filter regions")
-    ev = "per cluster_id: Id statistics"
+    ev = "per cluster_id: Region statistics"
     form = cls().describe(session.context(), cls.Settings(evaluation=ev, value="n_locs",
                                                           low=30))
     assert form.notice.text == "keeps 2 of 3 regions"           # before running
@@ -224,8 +233,8 @@ def test_the_plugin_adds_replaces_and_clears_and_a_chain_hands_the_filter_back()
 
 
 def test_a_condition_says_what_it_keeps():
-    c = Condition("cluster_id", "Id statistics", "n_locs", lo=20)
-    assert c.text() == "per cluster_id › Id statistics › n_locs  20 … ∞"
+    c = Condition("cluster_id", "Region statistics", "n_locs", lo=20)
+    assert c.text() == "per cluster_id › Region statistics › n_locs  20 … ∞"
     assert c.passes(25) and not c.passes(10) and not c.passes(None)
     assert not c.passes(float("nan"))
     k = Condition("rois", ANNOTATIONS, "quality", accept=["good"])

@@ -166,7 +166,7 @@ class CircleFit(Plugin):
         for i, (name, colour, (table, selection)) in enumerate(_layers(ctx)):
             for column in ("x_nm", "y_nm"):
                 if column not in table:
-                    raise ValueError(f"layer {name} has no column {column!r}; it has "
+                    raise ValueError(f"layer {name} has no attribute {column!r}; it has "
                                      + ", ".join(sorted(table.keys())))
             locs = selection.apply(table)
             x = np.asarray(locs["x_nm"], dtype=float)
@@ -187,6 +187,15 @@ class CircleFit(Plugin):
         def plot(ax):
             draw(ax, fits)
 
+        # the fitted circles over the ROI image, per layer
+        overlays = [{"kind": "circle", "points": [[f["values"]["x_nm"], f["values"]["y_nm"]]],
+                     "radius": f["values"]["radius_nm"], "label": f"circle {f['name']}"}
+                    for f in fits if np.isfinite(f["values"]["radius_nm"])
+                    and np.isfinite(f["values"]["x_nm"]) and np.isfinite(f["values"]["y_nm"])]
+        # in an ROI, the fitted centre (the first layer's) proposed as the ROI's
+        proposals = {}
+        if ctx.per_region and overlays:
+            proposals = {"centre": list(overlays[0]["points"][0])}
         return Result(text="\n".join(lines), plot=Plot(plot, size=(4.6, 4.2)),
                       values=values, data={"fits": fits}, settings=settings,
-                      title="circle fit")
+                      title="circle fit", overlays=overlays, proposals=proposals)

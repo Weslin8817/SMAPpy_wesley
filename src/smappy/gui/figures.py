@@ -21,12 +21,13 @@ from __future__ import annotations
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QAction, QFontDatabase, QTextCursor
-from PySide6.QtWidgets import (QMainWindow, QPlainTextEdit, QTabWidget,
-                               QVBoxLayout, QWidget)
+from PySide6.QtGui import QAction, QTextCursor
+from PySide6.QtWidgets import (QApplication, QCheckBox, QMainWindow, QPlainTextEdit,
+                               QTabWidget, QVBoxLayout, QWidget)
 
 from ..figures import summary_plot as _summary_page
 from ..plugins import Plot
+from .widgets import fixed_font
 
 # the summary page's key.  A tab character cannot be in a plot's name as
 # anyone would write one, so nothing a plugin calls its figure collides here
@@ -66,30 +67,131 @@ class FigurePane(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        layout.addWidget(toolbar_cls(self.canvas, self))
-        # the drawing tools of a figure whose panel takes shapes (`ShapeEdit`);
-        # hidden for every other figure
-        from .shape_tools import ShapeTools
-        self.shape_tools = ShapeTools(self.canvas, self._redraw, self)
-        layout.addWidget(self.shape_tools)
+        self.toolbar = toolbar_cls(self.canvas, self)
+        layout.addWidget(self.toolbar)
+        # the region editor of a figure whose panel takes shapes (`ShapeEdit`):
+        # its two buttons, hidden for every other figure
+        from .region_editor import RegionEditor
+        self.region_editor = RegionEditor(self.canvas, self._redraw, self)
+        # a figure whose panels follow its size (`Plot.relayout`) is arranged again once a resize ends
+        from PySide6.QtCore import QTimer
+        self._arranged = None
+        self._resize_timer = QTimer(self)
+        self._resize_timer.setSingleShot(True)
+        self._resize_timer.setInterval(250)
+        self._resize_timer.timeout.connect(self._relayout)
+        self.canvas.mpl_connect("resize_event", self._resized)
+        layout.addWidget(self.region_editor)
         layout.addWidget(self.canvas, 1)
+        # a figure that is a movie (`Plot.movie`) is played here instead of
+        # drawn: made the first time one is offered
+        self.player = None
         self.plot: Optional[Plot] = None
         self.stale = True
+        # the figure's own ticks (`Plot.switches`), at the toolbar's end: what
+        # was clicked stays as it was for the next ROI or run, which reuse
+        # this pane, until the figure stops offering that tick
+        self.switches: Dict[str, bool] = {}
+        self._ticks: Dict[str, QCheckBox] = {}
+        self._tick_actions: list = []
+        self._declared: Dict[str, bool] = {}
 
     def offer(self, plot: Plot) -> None:
         """This is what to draw next time the pane is looked at."""
         self.plot = plot
         self.stale = True
+        movie = getattr(plot, "movie", None) is not None
+        if movie and self.player is None:
+            from .movie_player import MoviePlayer
+            self.player = MoviePlayer(self)
+            self.layout().addWidget(self.player, 1)
+        for w in (self.toolbar, self.canvas):
+            w.setVisible(not movie)
+        if movie:
+            self.region_editor.hide()
+        if self.player is not None:
+            if not movie:
+                self.player.stop()
+            self.player.setVisible(movie)
+        self._offer_ticks(plot.switches)
+
+    def _offer_ticks(self, declared: Dict[str, bool]) -> None:
+        changed = {k for k, on in declared.items() if self._declared.get(k, on) != on}
+        self._declared = dict(declared)
+        if changed:              # the plugin's setting moved: it wins over a click
+            for label in changed:
+                self.switches[label] = declared[label]
+                box = self._ticks.get(label)
+                if box is not None:          # quietly: the pane draws when looked at
+                    box.blockSignals(True)
+                    box.setChecked(declared[label])
+                    box.blockSignals(False)
+        if list(declared) == list(self._ticks):
+            return
+        for action in self._tick_actions:
+            self.toolbar.removeAction(action)
+        for box in self._ticks.values():
+            box.hide()
+            box.deleteLater()
+        self._tick_actions = []
+        self._ticks = {}
+        self.switches = {label: self.switches.get(label, on)
+                         for label, on in declared.items()}
+        if declared:
+            self._tick_actions.append(self.toolbar.addSeparator())
+        for label in declared:
+            box = QCheckBox(label, self.toolbar)
+            box.setChecked(self.switches[label])
+            box.setToolTip(f"show or hide the {label} in this figure; drawn again, "
+                           "nothing is run")
+            box.toggled.connect(lambda on, name=label: self._switch(name, on))
+            self._tick_actions.append(self.toolbar.addWidget(box))
+            self._ticks[label] = box
+
+    def _switch(self, label: str, on: bool) -> None:
+        self.switches[label] = bool(on)
+        self._redraw()
 
     def draw(self) -> None:
         """Draw what was last offered, unless it is already on the screen."""
         if not self.stale or self.plot is None:
             return
+        if getattr(self.plot, "movie", None) is not None:
+            self.player.set_movie(self.plot.movie)
+            self.stale = False
+            return
         self.figure.clear()
-        self.plot.draw_into(self.figure)
+        self.plot.draw_into(self.figure, self.switches)
+        self._arranged = self._arrangement()
         self.canvas.draw_idle()
         self.stale = False
-        self.shape_tools.attach(getattr(self.plot, "edit", None), self.figure)
+        self.region_editor.attach(getattr(self.plot, "edit", None), self.figure)
+
+    def _arrangement(self):
+        """What the figure's arrangement is at its size now (`Plot.relayout`), or None."""
+        relayout = getattr(self.plot, "relayout", None)
+        if relayout is None:
+            return None
+        try:
+            return relayout(self.figure)
+        except Exception as error:
+            print(f"the figure's arrangement could not be found: {error}")
+            return None
+
+    def _resized(self, _event=None) -> None:
+        if getattr(self.plot, "relayout", None) is not None:
+            self._resize_timer.start()
+
+    def _relayout(self) -> None:
+        """After a resize: the figure drawn again if its size now asks for another arrangement --
+        its panels below each other instead of side by side, say."""
+        try:
+            if self.plot is None or self.stale or getattr(self.plot, "movie", None) is not None:
+                return
+            if self._arrangement() != self._arranged:
+                self._redraw()
+        except Exception as error:                       # never out of a Qt slot
+            print(f"the figure could not be arranged again: {error}")
 
     def _redraw(self) -> None:
         """Draw the figure again, keeping the zoom: the shapes changed."""
@@ -106,6 +208,8 @@ class FigurePane(QWidget):
         if self.plot is None:
             return None
         self.draw()
+        if getattr(self.plot, "movie", None) is not None:
+            return self.player.clipboard_image()
         return figure_image(self.figure)
 
 
@@ -339,6 +443,10 @@ class FigureTabs(QWidget):
             window.close()
 
 
+#: a result window opens at most this share of the screen's width and height (`_take_size`)
+MAX_SCREEN_SHARE = (0.5, 0.6)
+
+
 class ResultWindow(QMainWindow):
     """One result's figures in a window of their own.
 
@@ -394,7 +502,15 @@ class ResultWindow(QMainWindow):
             return
         self._sized = True
         dpi = self.figures.dpi()
-        self.resize(int(hint[0] * dpi), int(hint[1] * dpi))
+        width, height = int(hint[0] * dpi), int(hint[1] * dpi)
+        # a wide figure (three panels in a row) asked for the whole width of a large screen,
+        # where it is read from too far: a share of the screen at most, and the figure reflows
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            room = screen.availableGeometry()
+            width = min(width, int(MAX_SCREEN_SHARE[0] * room.width()))
+            height = min(height, int(MAX_SCREEN_SHARE[1] * room.height()))
+        self.resize(width, height)
 
     def closeEvent(self, event) -> None:           # noqa: N802 (Qt's name)
         self.figures.close_detached()
@@ -417,7 +533,7 @@ class TextWindow(QMainWindow):
         self.setWindowTitle(title)
         self.view = QPlainTextEdit(readOnly=True)
         self.view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        self.view.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
+        self.view.setFont(fixed_font())
         self.setCentralWidget(self.view)
         self.resize(760, 520)
 

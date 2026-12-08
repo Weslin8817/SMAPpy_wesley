@@ -251,9 +251,10 @@ def absolute_imax(rendered: RenderedImage, maximum: float) -> float:
     return float(maximum) * area / PER_UM2
 
 
-def to_rgb(rendered: RenderedImage, lut: luts.LUT = "hot", invert=False,
+def to_rgb(rendered: RenderedImage, lut: luts.LUT = luts.INTENSITY_LUT, invert=False,
            imax: Optional[float] = None, contrast: float = DEFAULT_CONTRAST,
-           gamma: float = 1.0, white_background: bool = False) -> np.ndarray:
+           gamma: float = 1.0, white_background: bool = False,
+           paper: Optional[bool] = None) -> np.ndarray:
     """Turn accumulated planes into a float32 ``(ny, nx, 3)`` RGB image in [0, 1].
 
     For an intensity image ``lut`` recolours the normalised weight plane.  For a
@@ -266,18 +267,23 @@ def to_rgb(rendered: RenderedImage, lut: luts.LUT = "hot", invert=False,
     LUT is baked into the accumulation, is turned over as well -- and, where
     several layers are summed, so that it can be done once to the sum instead
     of once per layer, which would wash the picture out.
+
+    ``paper`` says the picture will end up on white, turned over now or
+    later with the sum (None: ``white_background``): a black-to-white
+    intensity ramp is then looked up backwards (`lut.intensity_table`).
     """
-    rgb = _to_rgb(rendered, lut, invert, imax, contrast, gamma)
+    white = white_background if paper is None else paper
+    rgb = _to_rgb(rendered, lut, invert, imax, contrast, gamma, white)
     return luts.on_white(rgb) if white_background else rgb
 
 
-def _to_rgb(rendered: RenderedImage, lut, invert, imax, contrast, gamma
-            ) -> np.ndarray:
+def _to_rgb(rendered: RenderedImage, lut, invert, imax, contrast, gamma,
+            white: bool = False) -> np.ndarray:
     if rendered.color is None:
         norm, _ = normalize(rendered.weight, imax, contrast)
         if gamma != 1.0:
             norm = norm ** gamma
-        table = luts.get(lut, invert)
+        table = luts.intensity_table(lut, invert, white)
         index = np.clip((norm * len(table)).astype(np.int32), 0, len(table) - 1)
         # take, not table[index]: half the time on a view-sized image, which
         # is most of a player step's render on a small view
@@ -463,7 +469,7 @@ def _pick(locs: Localizations, names, what: str):
         if (all(n in locs for n in name) if isinstance(name, tuple)
                 else name in locs):
             return name
-    raise KeyError(f"no {what} column in the table; looked for {names}")
+    raise KeyError(f"no {what} attribute in the table; looked for {names}")
 
 
 def positions(locs: Localizations, select=None):
@@ -591,7 +597,7 @@ class RenderAxes:
     @staticmethod
     def _values(locs: Localizations, name: str, scale: float, select):
         if name not in locs:
-            raise KeyError(f"no column {name!r} in the table; it has "
+            raise KeyError(f"no attribute {name!r} in the table; it has "
                            f"{', '.join(sorted(locs.keys()))}")
         values = locs[name]
         if select is not None:
@@ -630,6 +636,9 @@ class RenderSettings:
     # its crossings with others are no brighter than the line, and the
     # quantile contrast is set by the lines rather than by their knots
     lines_add: bool = False
+    # coloured by an attribute: leave out the localizations without a value
+    # (NaN, which the LUT draws grey) -- a region's value outside every region
+    hide_missing: bool = False
 
 
 @dataclass
@@ -638,7 +647,7 @@ class DisplaySettings:
     re-renders -- except ``lut``/``invert`` when colouring by a field, because
     then the colour is baked into the accumulation."""
 
-    lut: luts.LUT = "hot"
+    lut: luts.LUT = luts.INTENSITY_LUT
     # SMAP's: an intensity ramp is inverted (`lut.invert_sum`), a LUT that
     # codes a column is turned round (`lut.field_inversion`)
     invert: bool = False
@@ -658,12 +667,17 @@ class DisplaySettings:
     # once, with `white_background=False` per layer -- but it is kept here so
     # that a single-layer render (an export, a script) needs nothing else.
     white_background: bool = False
+    # the ids table's seed (`lut.id_index`): a new one on choosing the table
+    # again, kept so that the same picture comes back from a saved session
+    ids_offset: float = 0.0
 
     def apply(self, rendered: RenderedImage,
               white_background: Optional[bool] = None) -> np.ndarray:
         white = self.white_background if white_background is None else white_background
+        # the table follows this layer's paper even when the sum is turned
+        # over later (``white_background=False`` here)
         return to_rgb(rendered, self.lut, self.invert, self.pixel_max(rendered),
-                      self.contrast, self.gamma, white)
+                      self.contrast, self.gamma, white, paper=self.white_background)
 
     def pixel_max(self, rendered: RenderedImage) -> Optional[float]:
         """The value shown at full scale on this render, or None for the
@@ -732,7 +746,7 @@ def render_sigmas(locs: Localizations, settings: "RenderSettings", fov: FieldOfV
         field_name = precision_for(locs, name) if settings.mode == "precision" else None
         if field_name is None:
             if settings.mode == "precision" and is_position(name):
-                raise KeyError("no localization precision column in the table; "
+                raise KeyError("no localization precision attribute in the table; "
                                f"looked for {PRECISION_FIELDS}")
             out.append(np.float32(explicit))          # already in render units
         else:
@@ -752,7 +766,7 @@ def with_columns_of(locs: Localizations, settings: RenderSettings) -> RenderSett
     """The settings without a colour or weight column the table does not have.
 
     A layer keeps the column it colours by while the table changes under it
-    -- *Edit columns* renames or removes one, an undo brings back a table
+    -- *Edit attributes* renames or removes one, an undo brings back a table
     without it -- and the picture then is the plain one, not a KeyError on
     every redraw.  An empty table (a live fit before its first block) has no
     columns yet and is left alone: it draws nothing either way.
@@ -818,7 +832,8 @@ def _render_locs(locs: Localizations, fov: FieldOfView, settings: RenderSettings
         values = locs[settings.color_field]
         values = values if select is None else values[select]
         lo, hi = settings.color_range or finite_range(values)
-        colors = luts.colors(values, display.lut, lo, hi, display.invert)
+        colors = luts.colors(values, display.lut, lo, hi, display.invert,
+                             display.ids_offset)
 
     if settings.mode == "dl":
         if not settings.axes.is_default:
@@ -976,8 +991,8 @@ def _select_mask(select, n: int) -> np.ndarray:
 # ------------------------------------------------------------------- tracks
 #
 # The fifth mode: each track drawn as the line through its localizations in
-# time order -- a track is the localizations sharing an id column's value
-# above 0 (`track_id` from Link tracks, MINFLUX's `tid`).  A raster like the
+# time order -- a track is the localizations sharing an id column's value,
+# -1 being none (`track_id` from Link tracks, MINFLUX's `tid`).  A raster like the
 # others, so the export, the overlays and the sum of layers need nothing new;
 # a vector layer was rejected because the exports would miss it.  The view
 # draws each track whole within the rows the layer's filter keeps; its
@@ -996,7 +1011,7 @@ def track_segments(locs: Localizations, settings: "RenderSettings", select=None
             else np.asarray(select) if np.asarray(select).dtype != bool
             else np.flatnonzero(select))
     ids = np.asarray(locs[column])[rows]
-    keep = ids > 0
+    keep = ids >= 0                         # -1: in no track (`ids.NONE`)
     rows, ids = rows[keep], ids[keep]
     time = np.asarray(locs["time_s"] if "time_s" in locs else locs["frame"])[rows]
     order = np.lexsort((time, ids))
@@ -1048,9 +1063,10 @@ def render_tracks(locs: Localizations, fov: FieldOfView, settings: "RenderSettin
     colors = None
     if settings.color_field is not None:
         values = np.asarray(locs[settings.color_field], np.float64)
-        mid = 0.5 * (values[a] + values[b])
+        # an id is not averaged: the mean of two ids is a third one's colour
+        mid = values[a] if luts.is_ids(display.lut) else 0.5 * (values[a] + values[b])
         lo, hi = settings.color_range or finite_range(values)
-        colors = luts.colors(mid, display.lut, lo, hi, display.invert)
+        colors = luts.colors(mid, display.lut, lo, hi, display.invert, display.ids_offset)
     out = render_segments(x[a], y[a], x[b], y[b], fov, settings.line_width, weights,
                           colors, n_threads, use_extension)
     if not settings.lines_add:
@@ -1283,7 +1299,8 @@ def render_voronoi(locs: Localizations, fov: FieldOfView, settings: "RenderSetti
     small = np.isfinite(cells.area) & (cells.area < pixel_area)
     counted = small[cells.cell] if len(cells.cell) else np.zeros(0, bool)
     colors = (None if values is None else
-              luts.colors(values[counted], display.lut, lo, hi, display.invert))
+              luts.colors(values[counted], display.lut, lo, hi, display.invert,
+                          display.ids_offset))
     mass = render_histogram(x[counted], y[counted], fov, colors=colors)
     share = cells.area[cells.cell[counted]] / cells.repeats[cells.cell[counted]]
     covered = render_histogram(x[counted], y[counted], fov, weights=share).weight
@@ -1306,7 +1323,8 @@ def render_voronoi(locs: Localizations, fov: FieldOfView, settings: "RenderSetti
             row, col = np.divmod(chunk, fov.nx)
             centres = np.column_stack([fov.x0 + (col + 0.5) * fov.pixelsize,
                                        fov.y0 + (row + 0.5) * fov.pixelsize])
-            _, site = tree.query(centres, workers=n_threads if n_threads > 0 else -1)
+            from .resources import threads as allowed
+            _, site = tree.query(centres, workers=n_threads if n_threads > 0 else allowed())
             rho = cells.density[site]
             # a centre in a small cell is already counted, an open one is empty
             use = np.isfinite(rho) & ~small[site]
@@ -1314,7 +1332,8 @@ def render_voronoi(locs: Localizations, fov: FieldOfView, settings: "RenderSetti
             flat_w[chunk[use]] += add
             if flat_c is not None:
                 flat_c[chunk[use]] += add[:, None] * luts.colors(
-                    site_values[site[use]], display.lut, lo, hi, display.invert)
+                    site_values[site[use]], display.lut, lo, hi, display.invert,
+                    display.ids_offset)
     inside = ((x >= fov.x0) & (x < fov.x1) & (y >= fov.y0) & (y < fov.y1))
     return RenderedImage(fov, weight.astype(np.float32),
                          None if color is None else color.astype(np.float32),

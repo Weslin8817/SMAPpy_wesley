@@ -114,13 +114,16 @@ class BlockPlugin(ChainPlugin):
     # whether it writes columns back: `block_class` answers for the block's
     # own values, `changes_locs_for` for the form's
     changes_locs = True
+    # the chain it runs in, set by `ChainPlugin.run`: its run on the ROIs is
+    # logged as ``"<chain> / <block title>"`` (`run_name`)
+    chain_name = ""
 
     def changes_locs_for(self, settings) -> bool:
         return bool(_columns(settings.write_back) or _columns(settings.write_values))
 
     def describe(self, ctx: Optional[Context], settings) -> FormState:
         """Its steps' own, and no grouping to choose: in a region every layer
-        is cut as it is shown.  *overlaps* is read only when something is
+        is cut as it is shown, so a step's *merge blinks* is not shown at all.  *overlaps* is read only when something is
         written, and *any* not for written values (`ANY_FOR_VALUES`)."""
         from .chain import GROUPING_FIELD
         from .plugins import Notice
@@ -128,7 +131,7 @@ class BlockPlugin(ChainPlugin):
         state = super().describe(ctx, settings)
         for key, step, cls in self.steps:
             if hasattr(getattr(settings, key), GROUPING_FIELD):
-                state.active[f"{key}.{GROUPING_FIELD}"] = False
+                state.shown[f"{key}.{GROUPING_FIELD}"] = False
         state.active["merge"] = bool(_columns(settings.write_back)
                                      or _columns(settings.write_values))
         said = []
@@ -186,7 +189,8 @@ class BlockPlugin(ChainPlugin):
 
         def cut(k):
             return RegionScratch(source.tables(k), source.region(k),
-                                 source.region_ids()[k], tag=True)
+                                 source.region_ids()[k], tag=True,
+                                 frame=source.frame(k))
         if not n or not steps:
             return None
         picks = np.unique(np.linspace(0, n - 1, min(n, SAMPLE_REGIONS)).astype(int))
@@ -236,7 +240,8 @@ class BlockPlugin(ChainPlugin):
         block.write_back = _columns(settings.write_back)
         block.write_values = _columns(settings.write_values)
         block.merge = settings.merge
-        inner = {key: (step, cls) for key, step, cls in self.steps}
+        inner = {key: (step, cls) for key, step, cls in
+                 list(self.steps) + list(getattr(self, "off", ()))}
         steps = []
         for key, step in zip(self.block.keys(), self.block.steps):
             step = copy.deepcopy(step)
@@ -301,7 +306,9 @@ class BlockPlugin(ChainPlugin):
         source = regions_of(ctx, settings.regions)
         tables, n = source.evaluate(steps, report=ctx.report, stop=ctx.stop,
                                     after=after, tag=bool(back), reuse=not back,
-                                    chain=f"block {self.block.title()}")
+                                    chain=(f"{self.chain_name} / {self.block.title()}"
+                                           if self.chain_name
+                                           else f"block {self.block.title()}"))
         tables = {s.label: tables[s.label] for s in steps if s.label in tables}
         total, where = len(source), source.where
         stopped = ctx.stopped and n < total
@@ -335,7 +342,7 @@ class BlockPlugin(ChainPlugin):
 
     def _write_values(self, ctx, settings, tables, names, locs):
         """The steps' numbers ``names`` onto the rows of their regions
-        (`region_runs.write_values`, as *Regions to column* writes them); a
+        (`region_runs.write_values`, as *Write results* (to the localizations) writes them); a
         number two steps return is the later step's."""
         from .region_runs import table_values, write_values
         values: Dict[str, Dict[str, float]] = {}
@@ -380,10 +387,10 @@ def block_class(block: Block) -> type:
         ("regions", str, param(
             block.regions, label="for each",
             help="rois: every included ROI of the ROI manager; or the name of "
-                 "an id column, such as cluster_id")),
+                 "an id attribute, such as cluster_id")),
         ("write_back", str, param(
             ", ".join(block.write_back), label="write back",
-            help="columns the steps make that go into the real table, comma "
+            help="attributes the steps make that go into the real table, comma "
                  "separated; empty: nothing changes the table")),
         ("write_values", str, param(
             ", ".join(block.write_values), label="write values",
@@ -395,8 +402,24 @@ def block_class(block: Block) -> type:
                  "first's, their mean, or any (a flag written back)")),
     ]
     extras: Dict[str, ParamInfo] = {}
+    off: List[tuple] = []
     for key, step in zip(keys, block.steps):
         if not step.enabled:
+            # in the settings, ticked off in the panel, never run (as a
+            # chain's, `chain.chain_class`)
+            try:
+                if isinstance(step, Block):
+                    cls = block_class(step)
+                    step_cls = cls.Settings
+                else:
+                    cls = step_plugin(step)
+                    step_cls = step_settings_class(key, cls, step)
+            except ChainError:
+                continue
+            columns.append((key, step_cls, param(
+                default_factory=step_cls, label=step.title(), collapsed=True,
+                help=cls.description or getattr(step, "plugin", ""))))
+            off.append((key, step, cls))
             continue
         if isinstance(step, Block):
             cls = block_class(step)
@@ -419,7 +442,8 @@ def block_class(block: Block) -> type:
     settings_cls = make_dataclass("BlockSettings", columns,
                                   namespace={"__module__": __name__})
     name = block.title()
-    attrs = {"block": block, "spec": None, "steps": steps, "Settings": settings_cls,
+    attrs = {"block": block, "spec": None, "steps": steps, "off": off,
+             "Settings": settings_cls,
              "params": extras, "name": name, "path": "Chain/Block",
              "description": name + ": " + " -> ".join(s.title() for _, s, _ in steps),
              "version": "1",

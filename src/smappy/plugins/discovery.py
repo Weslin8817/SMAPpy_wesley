@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 # attributes we read off the class body when they are plain literals
-_READ = ("name", "description", "per_region")
+_READ = ("name", "description", "per_region", "window", "chain_only")
 
 
 @dataclass
@@ -46,6 +46,15 @@ class Diagnostic:
         return f"{self.origin}: {self.message}"
 
 
+def summary(doc: str) -> str:
+    """A class docstring's first paragraph, on one line: the plugin's summary.
+
+    Its first *line* had been taken, and a docstring wraps -- "Whether the
+    localizations are clustered, and at what scale: the pair" was the whole
+    summary the menus, the pages and the assistant's catalog showed."""
+    return " ".join(doc.strip().split("\n\n", 1)[0].split())
+
+
 @dataclass(frozen=True)
 class PluginRef:
     """What the scanner knows about a plugin before anything is imported."""
@@ -57,6 +66,12 @@ class PluginRef:
     attr: Optional[str] = None      # the class; None for a chain
     per_region: bool = False        # hands back Result.values: can run per region
     kind: str = "plugin"            # "plugin": a class in a .py.  "chain": a .chain.yaml
+    # names a window it opens (`Plugin.window`): a launcher, whose panel a
+    # tab builds at once, to put its buttons in the section's title bar
+    window: bool = False
+    # a step for chains and batches only (`Plugin.chain_only`): left out of
+    # the menus and the chooser, offered where chain steps are picked
+    chain_only: bool = False
 
     @property
     def group(self) -> str:
@@ -251,6 +266,17 @@ def _refs_in_file(origin: Path, path_prefix: str, root: str
     classes: List[_Class] = []
     used_as_base = set()
     for node in tree.body:
+        # ``__plugin_bases__ = ("SiteAnalysisPlugin", ...)``: classes that are
+        # bases for plugins in other files, as a class used as a base here is
+        # -- a module of bases alone (`roi.py`) is then a helper, not a file
+        # with several unregistered plugins
+        if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "__plugin_bases__" for t in node.targets):
+            try:
+                used_as_base.update(str(n) for n in ast.literal_eval(node.value))
+            except ValueError:
+                pass
+            continue
         if not isinstance(node, ast.ClassDef):
             continue
         bases = _base_names(node)
@@ -261,14 +287,15 @@ def _refs_in_file(origin: Path, path_prefix: str, root: str
     def make(path: str, cls: _Class, default_name: str) -> PluginRef:
         attrs = cls.attrs
         leaf = path.rsplit("/", 1)[-1]
-        doc = cls.doc.strip().splitlines()
         return PluginRef(
             path=path,
             name=str(attrs.get("name") or leaf or default_name),
-            description=str(attrs.get("description") or (doc[0] if doc else "")),
+            description=str(attrs.get("description") or summary(cls.doc)),
             origin=origin, root=root,
             attr=cls.name,
             per_region=attrs.get("per_region") is True,
+            window=isinstance(attrs.get("window"), str),
+            chain_only=attrs.get("chain_only") is True,
         )
 
     # 1. explicit @register wins, and is the only way to get several from one file
@@ -283,7 +310,7 @@ def _refs_in_file(origin: Path, path_prefix: str, root: str
     derived = f"{path_prefix}/{title(stem)}" if path_prefix else title(stem)
     if len(candidates) == 1:
         return [make(derived, candidates[0], title(stem))], []
-    if not any(_looks_like_plugin(c) for c in classes):
+    if not any(_looks_like_plugin(c) and c.name not in used_as_base for c in classes):
         return [], []           # a helper module living beside the plugins
     if not candidates:
         return [], [Diagnostic(origin, "every plugin class here is private or is "

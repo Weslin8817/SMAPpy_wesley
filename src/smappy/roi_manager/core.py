@@ -23,7 +23,7 @@ from ..group import GROUP_COLUMNS, GroupSettings
 from ..layer_state import Tables, ViewState
 from ..locs import Localizations
 from ..region_table import RegionTable
-from ..regions import Region
+from ..regions import SITE_X, SITE_Y, Region, SiteFrame
 from ..render import RenderAxes
 
 
@@ -68,6 +68,22 @@ def polygon_vertices(value):
     return v.tolist()
 
 
+def ellipse_shape(value) -> dict:
+    """``{"center": [x, y], "axes": [a, b], "tilt": degrees}`` as floats,
+    or a ValueError: finite, both semi-axes positive."""
+    try:
+        center = [float(v) for v in value["center"]]
+        axes = [abs(float(v)) for v in value["axes"]]
+        tilt = float(value.get("tilt", 0.0))
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("an ellipse is a center, two semi-axes and a tilt, "
+                         f"not {value!r}") from None
+    if len(center) != 2 or len(axes) != 2 or not np.isfinite(center + axes + [tilt]).all() \
+            or min(axes) <= 0:
+        raise ValueError("an ellipse needs a finite centre and two positive semi-axes")
+    return {"center": center, "axes": axes, "tilt": tilt}
+
+
 def rows_in(locs, index, region, keep=None):
     """The rows of ``locs`` inside ``region``, sorted, through its spatial
     index: only the rows in the region's bounding box are tested.  ``keep``,
@@ -88,6 +104,180 @@ def changes_table(step) -> bool:
         return bool(step.plugin.changes_locs_for(step.settings))
     except Exception:
         return bool(getattr(step.plugin, "changes_locs", False))
+
+
+def run_changes(run) -> set:
+    """The labels of the steps of a logged run that changed the region's
+    table -- what the steps after them measured, and so part of their rows'
+    signatures (`ROIProject.step_signature`).  A run logs them
+    (``changes_table``); for one logged before it did, the plugins are asked,
+    and one that is not installed counts as changing nothing."""
+    if "changes_table" in run:
+        return set(run.get("changes_table") or ())
+    from .. import plugins
+    out = set()
+    for record in run.get("pipeline") or []:
+        if not isinstance(record, dict):
+            continue
+        try:
+            cls = plugins.get(str(record.get("plugin") or ""))
+            settings = plugins.settings_from(cls.Settings, record.get("parameters") or {})
+            if cls().changes_locs_for(settings):
+                out.add(record.get("label"))
+        except Exception:  # noqa: BLE001, S110 -- not installed: changes nothing
+            pass
+    return out
+
+
+def signed(inputs, identity, before=()) -> str:
+    """A step's signature (`ROIProject.step_signature`) from its identity."""
+    if not before:
+        return digest({"inputs": inputs, "step": identity})
+    return digest({"inputs": inputs, "step": identity, "after": list(before)})
+
+
+def record_identity(record) -> Dict[str, Any]:
+    """A logged step's identity (`pipeline.Step.identity`): its record
+    without its label."""
+    return {k: v for k, v in (record or {}).items() if k != "label"}
+
+
+#: the name the per-region steps' chain panel runs its block under
+#: (`gui.region_steps.PATH`): a run of it is the project's own, not a chain's
+OWN_STEPS = "Per-region steps"
+#: what results of the project's own steps that are no longer among them are
+#: shown as, and those of a run that said nothing about who ran it
+EARLIER_STEPS = "earlier per-region steps"
+SCRIPT = "a script"
+
+
+def run_name(run) -> str:
+    """What the Regions tab calls the results a logged run left: the chain
+    that ran it (``"NPC Analysis / each pore"`` -> *NPC Analysis*), the
+    block's title for a block run outside a chain or logged before chains
+    were named (``"block each pore"``), the project's earlier steps, or *a
+    script*."""
+    mark = str(run.get("chain") or "")
+    if not mark:
+        return EARLIER_STEPS if run.get("scope") == "site" else SCRIPT
+    if mark.startswith("block "):
+        return mark[len("block "):]
+    name = mark.split(" / ", 1)[0]
+    return EARLIER_STEPS if name == OWN_STEPS else name
+
+
+@dataclass
+class RunGroup:
+    """The results on the ROIs that one chain (or script) made and the
+    project's own steps did not: shown as a group of its own in the Regions
+    tab (`ROIProject.groups`, docs/region-runs-plan.md)."""
+    name: str
+    labels: List[str]          # its steps that left results, in run order
+    rois: List[str]            # the ROIs it left results on
+    runs: List[dict]           # the logged runs that made them, newest first
+
+    @property
+    def mark(self) -> str:
+        """What a run of it is logged under, so its results stay its own."""
+        return str(self.runs[0].get("chain") or "") if self.runs else ""
+
+
+@dataclass
+class Browse:
+    """Steps to draw or measure the ROI being looked at with: the project's
+    own (``name`` empty), or a group's as its run ran them (`browse_steps`).
+    ``labels`` are those whose figures are drawn; ``owned`` those whose
+    results are the group's, the only ones a measurement of it stores."""
+    name: str
+    steps: list
+    labels: List[str]
+    owned: List[str]
+    mark: str = ""
+
+    def key(self, label: str) -> str:
+        """A step's tab in the ROI results window: its label, and the
+        group's name after it for a group's."""
+        return f"{label} · {self.name}" if self.name else label
+
+
+#: shapes a run may draw over its region, and how many points in all: a
+#: picture to look at, so a few thousand are plenty.  A plugin outside the
+#: package asks ``"polygon" in OVERLAY_KINDS`` before sending one (LocMoFit
+#: does), so the name stays and a kind is only ever added.
+OVERLAY_KINDS = ("line", "points", "circle", "polygon")
+MAX_OVERLAY_POINTS = 5000
+
+
+def overlay_shapes(shapes) -> List[Dict[str, Any]]:
+    """`Result.overlays` checked and made plain: each a known kind with
+    finite ``points`` (``(n, 2)``, nm), a circle a positive ``radius``, a
+    polygon at least three corners, an optional ``label``.  A wrong one is
+    refused, naming what is wrong, as a value that is not a number is: an
+    overlay is a promise of a picture.
+
+    A polygon is closed by the drawing, so a last corner repeating the
+    first is dropped: stored either way, the same polygon is the same
+    entry."""
+    out, total = [], 0
+    for k, shape in enumerate(shapes):
+        kind = shape.get("kind") if isinstance(shape, dict) else None
+        if kind not in OVERLAY_KINDS:
+            raise ValueError(f"overlay {k} is {kind!r}: one of {', '.join(OVERLAY_KINDS)}")
+        p = np.asarray(shape.get("points", []), dtype=float).reshape(-1, 2)
+        if not len(p) or not np.isfinite(p).all():
+            raise ValueError(f"overlay {k} ({kind}) needs finite points, [[x, y], ...] in nm")
+        if kind == "polygon":
+            if len(p) > 1 and (p[-1] == p[0]).all():
+                p = p[:-1]
+            if len(p) < 3:
+                raise ValueError(f"overlay {k} (polygon) needs at least 3 corners, "
+                                 f"has {len(p)}")
+        plain: Dict[str, Any] = {"kind": kind, "points": p.tolist()}
+        if kind == "circle":
+            r = float(shape.get("radius", 0) or 0)
+            if not np.isfinite(r) or r <= 0:
+                raise ValueError(f"overlay {k} (circle) needs a positive radius")
+            plain["radius"] = r
+        if shape.get("label"):
+            plain["label"] = str(shape["label"])
+        total += len(p)
+        out.append(plain)
+    if total > MAX_OVERLAY_POINTS:
+        raise ValueError(f"the overlays have {total} points; at most "
+                         f"{MAX_OVERLAY_POINTS}: they are a picture over the ROI")
+    return out
+
+
+def proposal_values(proposals) -> Dict[str, Any]:
+    """`Result.proposals` checked and made plain, each by what its key says
+    it is: ``angle`` a finite number of degrees (kept between -180 and
+    180), ``centre`` a point, ``range:<attribute>`` a range, ``line:<name>``
+    two points, ``keyword:<list>`` a word.  A key of anything else, or a
+    value that is not what its key says, is refused, naming it."""
+    out: Dict[str, Any] = {}
+    for key, value in (proposals or {}).items():
+        key = str(key)
+        kind, _, name = key.partition(":")
+        try:
+            if key == "angle":
+                out[key] = normal_angle(value)
+            elif key == "centre":
+                out[key] = [float(v) for v in point(value)]
+            elif kind == "range" and name:
+                bounds = value_range(value, f"{name} range")
+                if bounds is None:
+                    raise ValueError("a range proposed is no range: both ends open")
+                out[key] = bounds
+            elif kind == "line" and name:
+                out[key] = line_points(value)
+            elif kind == "keyword" and name and value:
+                out[key] = str(value)
+            else:
+                raise ValueError("not a property: angle, centre, range:<attribute>, "
+                                 "line:<name> or keyword:<list>")
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"proposal {key!r}: {error}") from None
+    return out
 
 
 def region_entry(result, plugin=None, keep: bool = False) -> Dict:
@@ -113,6 +303,12 @@ def region_entry(result, plugin=None, keep: bool = False) -> Dict:
                             "number: put it in Result.arrays")
         values[name] = value
     entry = {"values": values}
+    overlays = overlay_shapes(getattr(result, "overlays", None) or [])
+    if overlays:
+        entry["overlays"] = overlays
+    proposals = proposal_values(getattr(result, "proposals", None) or {})
+    if proposals:
+        entry["proposals"] = proposals
     if result.arrays:
         entry["arrays"] = {name: np.asarray(a).tolist()
                            for name, a in result.arrays.items()}
@@ -137,11 +333,29 @@ class ROI:
     # uuid stays the key the results are stored under.
     number: int = 0
     polygon: Optional[list] = None
+    # an ellipse drawn round the structure, ``{"center": [x, y], "axes":
+    # [a, b], "tilt": degrees}`` in absolute nm (`Region.ellipse`): the ROI's
+    # own shape, as a polygon is, never turned by `angle`.  Replaced, never
+    # edited in place.  At most one of the two
+    ellipse: Optional[dict] = None
     # named lines, ``{name: [[x0, y0], [x1, y1]]}`` in absolute nm, start
     # then end: an orientation or a distance drawn by hand (SMAP's ``line1``
     # and ``line2``, with names).  Replaced, never edited in place, as
     # `annotations` is
     lines: dict = field(default_factory=dict)
+    # the structure's orientation in degrees, ``atan2(dy, dx)`` as a line's
+    # (`line_angle_length`), 0 until set: the ROI's own frame (`SiteFrame`),
+    # which every measurement in it gets (`SITE_X`), whether or not the
+    # project shows it turned (`ROIProject.rotate`).  SMAP's ``rotationpos``
+    # line
+    angle: float = 0.0
+    # who set which of its properties, ``{property: who}``: "hand" in the ROI
+    # manager, or the method that measured it (a segmenter, *Write results* (to the ROIs)),
+    # so a method run again can leave what was corrected by hand alone --
+    # "angle" now; frame and z ranges, lines and keywords set from results
+    # later.  A property not in it was never set.  Replaced, never edited
+    # in place (`copy_rois`): use `source` and `set_source`
+    set_by: dict = field(default_factory=dict)
     use: bool = True
     comment: str = ""
     origin: dict = field(default_factory=lambda: {"method": "manual"})
@@ -153,26 +367,64 @@ class ROI:
     # ``{column: id}``, keeps only the rows with that id -- a track, a
     # cluster; with ``spatial`` off the shape takes no part and the id alone
     # decides, since a shape drawn round one track also takes in every track
-    # that crosses it.  ``frames`` and ``z`` are ``[low, high]``, inclusive,
-    # either end None for open, the whole None for all: a frame range and a
-    # z range kept with the ROI, so what is measured in it is that part.
+    # that crosses it.  ``ranges``, ``{attribute: [low, high]}``, inclusive,
+    # either end None for open, an attribute not in it all of it: the part
+    # of the ROI that is measured -- frames and z most often, any attribute
+    # of the table (``time_s`` for MINFLUX, ``sigma_nm``) as well.  Replaced,
+    # never edited in place (`copy_rois`)
     ids: dict = field(default_factory=dict)
     spatial: bool = True
-    frames: Optional[list] = None
-    z: Optional[list] = None
+    ranges: dict = field(default_factory=dict)
+
+    # the two ranges most ROIs have, by the names they had before any
+    # attribute could have one: ``roi.frames`` is ``roi.ranges["frame"]``
+    @property
+    def frames(self) -> Optional[list]:
+        return self.ranges.get(FRAME_RANGE)
+
+    @frames.setter
+    def frames(self, bounds) -> None:
+        self.set_range(FRAME_RANGE, bounds)
+
+    @property
+    def z(self) -> Optional[list]:
+        return self.ranges.get(Z_RANGE)
+
+    @z.setter
+    def z(self, bounds) -> None:
+        self.set_range(Z_RANGE, bounds)
+
+    def set_range(self, column: str, bounds) -> None:
+        """One attribute's range, ``[low, high]``; None removes it (all of
+        it).  A new dict, so that a copy an undo keeps is not changed."""
+        bounds = value_range(bounds, f"{column} range")
+        others = {k: v for k, v in self.ranges.items() if k != column}
+        self.ranges = {**others, column: bounds} if bounds is not None else others
 
     @property
     def narrowed(self) -> bool:
         """Is anything but the shape part of its membership?"""
-        return bool(self.ids) or not self.spatial or self.frames is not None \
-            or self.z is not None
+        return bool(self.ids) or not self.spatial or bool(self.ranges)
 
-    def region(self, shape: str, size_nm: float) -> Region:
+    def region(self, shape: str, size_nm: float, angle: float = 0.0) -> Region:
         """This ROI's shape: its own polygon, or the project's ``shape`` of
         ``size_nm`` around its centre -- which the ROI does not know, since
         changing it is one edit for every ROI of the project.  So the shape
-        is worked out when asked for rather than held."""
-        return Region.site(self.center, shape, size_nm, self.polygon)
+        is worked out when asked for rather than held.  ``angle`` turns a
+        square with the structure (`Region.site`): the project's to say,
+        since only a project that rotates its ROIs turns it."""
+        return Region.site(self.center, shape, size_nm, self.polygon, angle, self.ellipse)
+
+    def source(self, prop: str) -> str:
+        """Who set ``prop`` (`set_by`): "hand", a method's name, or "" for
+        never set."""
+        return str((self.set_by or {}).get(prop, ""))
+
+    def set_source(self, prop: str, who: str) -> None:
+        """Note who set ``prop``; "" forgets it.  A new dict, so that a copy
+        an undo keeps is not changed with it."""
+        others = {k: v for k, v in (self.set_by or {}).items() if k != prop}
+        self.set_by = {**others, prop: str(who)} if who else others
 
     @classmethod
     def from_dict(cls, saved: dict) -> "ROI":
@@ -180,19 +432,39 @@ class ROI:
         carry ``reviewed``: it was never shown in the GUI, where every ROI
         counted as reviewed, so it is dropped and ``use`` alone decides.
         Files from before the named lines carry one ``direction``: it is the
-        line called ``direction``."""
+        line called ``direction``.  Files from before the angle take it from
+        that line, which was the orientation the ROI was drawn with; the line
+        stays, as any other."""
         names = {f.name for f in fields(cls)}
         roi = cls(**{k: v for k, v in saved.items() if k in names})
         point(roi.center)
         if roi.polygon is not None:
             polygon_vertices(roi.polygon)
+        if roi.ellipse is not None:
+            roi.ellipse = ellipse_shape(roi.ellipse)
         lines = {str(k): line_points(v) for k, v in (roi.lines or {}).items()}
         if saved.get("direction") is not None and DIRECTION not in lines:
             lines[DIRECTION] = line_points(saved["direction"])
         roi.lines = lines
+        if "angle" in saved:
+            roi.angle = normal_angle(saved["angle"])
+        elif DIRECTION in lines:
+            roi.angle = normal_angle(line_angle_length(lines[DIRECTION])[0])
+        # an angle from before its origin was kept was set by hand: here, or
+        # as SMAP's rotation line -- never to be overwritten by a method
+        roi.set_by = {str(k): str(v) for k, v in (roi.set_by or {}).items() if v}
+        if roi.angle and "angle" not in roi.set_by:
+            roi.set_source("angle", "hand")
         roi.ids = id_values(roi.ids)
-        roi.frames = value_range(roi.frames, "frame range")
-        roi.z = value_range(roi.z, "z range")
+        # files from before any attribute could have a range carry two
+        ranges = {str(k): v for k, v in (roi.ranges or {}).items()}
+        if saved.get("frames") is not None:
+            ranges.setdefault(FRAME_RANGE, saved["frames"])
+        if saved.get("z") is not None:
+            ranges.setdefault(Z_RANGE, saved["z"])
+        roi.ranges = {}
+        for column, bounds in ranges.items():
+            roi.set_range(column, bounds)
         if not roi.spatial and not roi.ids:
             raise ValueError("an ROI that is not a shape needs an id")
         return roi
@@ -237,7 +509,7 @@ def narrow(roi: "ROI", locs, rows: np.ndarray) -> np.ndarray:
         if column not in locs:
             return rows[:0]
         keep &= np.asarray(locs[column])[rows] == value
-    for column, bounds in (("frame", roi.frames), ("z_nm", roi.z)):
+    for column, bounds in roi.ranges.items():
         if bounds is None or column not in locs:
             continue
         v = np.asarray(locs[column])[rows]
@@ -285,7 +557,29 @@ class ROIStep:
     rois: Dict[str, "ROI"]
 
 
-# The line a new project offers, and the name an old file's one line had.
+# the attributes of the two ranges every project starts with (`ROI.ranges`)
+FRAME_RANGE, Z_RANGE = "frame", "z_nm"
+DEFAULT_RANGES = [FRAME_RANGE, Z_RANGE]
+
+
+def range_kind(column: str) -> str:
+    """How a range's attribute is drawn: ``"bars"``, the localizations
+    counted over it, for a time or an id, where each value has many; or
+    ``"dots"``, the attribute against the position, for a measured quantity
+    such as z or sigma, where a band is set by looking at where the points
+    lie."""
+    name = str(column).lower()
+    if name in ("frame", "time", "time_s", "tim", "tid", "id") or name.endswith("_id") \
+            or name.startswith("time"):
+        return "bars"
+    return "dots"
+
+
+# The line a new project offers.  Before an ROI had an angle it was called
+# ``direction``; the angle took that role, and a line is now only a line
+LINE = "line"
+# the name an old file's one line had, and SMAP's ``rotationpos``: kept, so
+# their lines, angles and signatures read as they were written
 DIRECTION = "direction"
 
 
@@ -293,6 +587,30 @@ def range_text(bounds, unit: str = "") -> str:
     """``[low, high]`` as ``low-high``, an open end left blank."""
     lo, hi = (("" if b is None else f"{b:g}") for b in bounds)
     return f"{lo}\u2013{hi}{unit}"
+
+
+def range_name(column: str) -> str:
+    """How a range is named in a sentence: frames, z, or the attribute."""
+    return {FRAME_RANGE: "frames", Z_RANGE: "z range"}.get(column, f"{column} range")
+
+
+def range_description(column: str, bounds) -> str:
+    """``frames 3-10``, ``z 20-60 nm``, ``time_s 1.5-``."""
+    if column == FRAME_RANGE:
+        return "frames " + range_text(bounds)
+    if column == Z_RANGE:
+        return "z " + range_text(bounds, " nm")
+    return f"{column} " + range_text(bounds)
+
+
+def normal_angle(value) -> float:
+    """An angle in degrees, finite, in (-180, 180] as `line_angle_length`
+    gives them, so the same orientation is always the same number."""
+    angle = float(value)
+    if not np.isfinite(angle):
+        raise ValueError(f"an ROI's angle must be a finite number, not {value!r}")
+    angle = -((-angle + 180.0) % 360.0 - 180.0)
+    return 0.0 if angle == 0 else angle
 
 
 def line_points(line) -> list:
@@ -314,10 +632,15 @@ def line_angle_length(line) -> tuple:
             float(np.hypot(x1 - x0, y1 - y0)))
 
 
-def line_columns(roi: "ROI") -> Dict[str, float]:
-    """An ROI's lines as numbers of its row: ``<name>_angle_deg`` and
-    ``<name>_length_nm``."""
-    out = {}
+def line_columns(roi: "ROI", angle: bool = False) -> Dict[str, float]:
+    """An ROI's orientation and lines as numbers of its row: with ``angle``,
+    ``roi_angle_deg``, the ROI's angle (an annotation, whether or not the
+    ROIs are rotated; named as ``roi_x_nm``, since *Cluster shape* measures
+    an ``angle_deg``), and ``<name>_angle_deg`` and ``<name>_length_nm``
+    per line.  ``angle`` is the project's `ROIProject.uses_angles`: a column
+    of zeros in every project that never turned an ROI was only noise in
+    the summaries."""
+    out = {"roi_angle_deg": float(roi.angle)} if angle else {}
     for name, line in roi.lines.items():
         angle, length = line_angle_length(line)
         out[f"{name}_angle_deg"] = angle
@@ -370,7 +693,8 @@ def annotation_lists_text(lists: Dict[str, List[str]]) -> str:
     return "\n".join(f"{name}: {', '.join(words)}" for name, words in lists.items())
 
 
-def annotation_columns(roi: ROI, values: Dict[str, Any]) -> Dict[str, Any]:
+def annotation_columns(roi: ROI, values: Dict[str, Any],
+                       angle: bool = False) -> Dict[str, Any]:
     """What was said of an ROI by hand, as columns of its row in the results
     table: its keywords, named after their lists -- ``annotation.<list>``
     where a measurement already has the name -- as text, so the numeric
@@ -379,7 +703,7 @@ def annotation_columns(roi: ROI, values: Dict[str, Any]) -> Dict[str, Any]:
     out: Dict[str, Any] = {(name if name not in values else f"annotation.{name}"): keyword
                            for name, keyword in roi.annotations.items()}
     out.update({(name if name not in values else f"annotation.{name}"): value
-                for name, value in line_columns(roi).items()})
+                for name, value in line_columns(roi, angle).items()})
     return out
 
 
@@ -486,7 +810,33 @@ class Source:
         self.path = path
         self.number = number          # the table's `filenumber`
         self.state: Optional[ViewState] = None
+        # the other layers' views of this file, by layer: what the panes
+        # draw beside `state` (`ROIProject.view`)
+        self.layer_states: Dict[int, ViewState] = {}
         self.fingerprint = ""
+
+
+def drawn_shape(region: Region) -> dict:
+    """`ROIProject.add_roi`'s keywords for a region drawn in the 2D view, as the kind the ROI
+    manager edits: a circle or an ellipse an ellipse (its handles), a polygon its corners, a
+    rectangle four corners, a line the band round it with the line itself kept as the ROI's line
+    named ``line`` -- its direction and length, which the band alone loses.  Until 2026-12 every
+    kind became a polygon, a circle one of 63 corners that could not be edited as a circle."""
+    if region.kind in ("circle", "ellipse"):
+        (cx, cy) = (float(v) for v in region.points[0])
+        if region.kind == "circle":
+            a = b = float(region.radius)
+            tilt = 0.0
+        else:
+            (a, b), tilt = (float(v) for v in region.axes), float(region.tilt)
+        return {"center": [cx, cy], "ellipse": {"center": [cx, cy], "axes": [a, b], "tilt": tilt}}
+    polygon = region.vertices().tolist()
+    centre = np.asarray(polygon, float).mean(axis=0)
+    out = {"center": [float(centre[0]), float(centre[1])], "polygon": polygon}
+    if region.kind == "line":
+        p0, p1 = region.ends()
+        out["lines"] = {LINE: [[float(p0[0]), float(p0[1])], [float(p1[0]), float(p1[1])]]}
+    return out
 
 
 class ROIProject:
@@ -496,7 +846,9 @@ class ROIProject:
     The data stays in the session: a plugin may replace the table (a drift
     correction, a fit), and the project follows (`sync`).  ``layer`` says
     which layer's filter and grouping the ROIs follow; the layer's *file*
-    choice is deliberately ignored, since an ROI already knows its file.  A
+    choice is deliberately ignored, since an ROI already knows its file.
+    The panes draw every visible layer that shows the file, as the main
+    view does (`view`); the ROIs are measured on this one.  A
     script makes ROIs through a headless session, ``Session(locs).rois``, so
     it sees the filters and grouping the GUI would.
     """
@@ -504,7 +856,7 @@ class ROIProject:
     def __init__(self, session):
         self.session = session
         self.layer = 0
-        self.preview_nm = 0.0        # the ROI image's width; 0 = three ROI widths
+        self.preview_nm = 0.0        # the ROI image's width; 0 = two ROI widths
         self._states: Dict[str, ViewState] = {}
         self._built = None            # what the sources were built from
         # (id and length of a table, file number) -> that file's rows of it:
@@ -515,13 +867,26 @@ class ROIProject:
         # an ROI of an id's positions in frame order (`trace`), by what they
         # depend on: drawing a few hundred tracks per redraw finds each once
         self._traces: Dict[tuple, np.ndarray] = {}
+        # which logged runs could have made a row, by the row's step
+        # (`_makers`), with the state of the log it was built from
+        self._makers_cache = None
+        # a logged run's steps, resolved once (`run_steps`), by its id
+        self._run_steps: Dict[str, list] = {}
         self.sources: Dict[str, Source] = {}
         self.rois: Dict[str, ROI] = {}
         self.size_nm = 300.0  # circle diameter or square side length
         self.shape = "circle"
         self.tile_nm = 0.0    # a grid over each file for a systematic walk; 0 = none
+        # Whether the ROIs are shown and measured in their own frame, turned
+        # by each ROI's angle (`ROI.angle`, `SiteFrame`).  Chosen in the ROI
+        # manager like a view, but it decides what is measured -- a square
+        # turns with the structure, `SITE_X` / `SITE_Y` are turned -- so it
+        # is saved with the project, not in `navigation`, and enters each
+        # ROI's signature (`geometry`).  Off, every angle is ignored.
+        self.rotate = False
         # the layer's, which `sync` puts here
         self.filters: Dict[str, tuple] = {}
+        self.inverted: frozenset = frozenset()      # the layer's bounds turned around
         self.grouped = False
         # The results, one table per evaluation by its name, a row per ROI
         # (`RegionTable`): the newest result of each evaluation on each ROI,
@@ -542,7 +907,14 @@ class ROIProject:
         self.annotation_lists: Dict[str, List[str]] = {
             k: list(v) for k, v in DEFAULT_ANNOTATION_LISTS.items()}
         # the names a line is drawn under (`ROI.lines`)
-        self.line_names: List[str] = [DIRECTION]
+        self.line_names: List[str] = [LINE]
+        # the attributes the ROI manager offers ranges of (*ranges*), in
+        # order; an ROI keeps a range of one taken out of the list
+        self.range_columns: List[str] = list(DEFAULT_RANGES)
+        # the ROIs selected in the ROI manager's list, which an action on
+        # the ROIs takes (`chosen`): a way of looking, never saved, and
+        # empty -- all of them -- with no manager open, in a chain or batch
+        self.selected: List[str] = []
         # The per-region steps, a `chain.Block`: what the steps window edits
         # and runs, and what the ROI manager measures an ROI with.  It
         # travels with the project because the columns of a results table
@@ -569,6 +941,45 @@ class ROIProject:
         if shape not in ("circle", "square"):
             raise ValueError("Shape must be circle or square")
         self.size_nm, self.shape = size, shape
+
+    def set_rotate(self, on: bool) -> None:
+        """Show the ROIs turned to their angles, and turn the shared square
+        with each, or not.  Not an edit of the ROIs (nothing to undo): their
+        angles, and the frame they are measured in, stay either way."""
+        self.rotate = bool(on)
+
+    @property
+    def uses_angles(self) -> bool:
+        """Whether the ROIs' angles mean anything here: the project rotates
+        them, or one has been turned.  Then each ROI's row has its angle,
+        ``roi_angle_deg`` (`line_columns`)."""
+        return self.rotate or any(r.angle for r in self.rois.values())
+
+    def site_angle(self, roi) -> float:
+        """The angle an ROI is *shown* at, and the shared square turned by:
+        its own while the project rotates, else 0.  What is measured in it
+        is in its own frame either way (`frame`)."""
+        return float(roi.angle) if self.rotate else 0.0
+
+    def frame(self, roi) -> SiteFrame:
+        """The ROI's own frame (`SiteFrame`): its centre and its angle,
+        whether or not the project shows it turned.  A plugin that wants
+        the structure's axes reads them (`SITE_X`) and cannot be fed the
+        wrong ones by an unticked *rotate*; an ROI never turned has angle 0,
+        and its frame is the file's axes about its centre."""
+        return SiteFrame(roi.center, float(roi.angle))
+
+    def set_angle(self, roi_id, angle, by: str = "hand") -> None:
+        """Turn an ROI: its orientation, in degrees, and who set it
+        (`ROI.set_by`).  Undoable; its results go out of date, since it
+        is the frame they are measured in (`geometry`)."""
+        roi = self.rois[roi_id]
+        angle = normal_angle(angle)
+        if angle == roi.angle and by == roi.source("angle"):
+            return
+        with self.edit(f"Turn ROI {roi.number}"):
+            roi.angle = angle
+            roi.set_source("angle", by)
 
     def set_tiles(self, size_nm):
         """Cover each file with a grid of squares this wide; 0 turns it off."""
@@ -629,9 +1040,10 @@ class ROIProject:
         step = self.history.redo(self.rois)
         return step.label if step else None
 
-    def annotate(self, roi_id, name: str, keyword: Optional[str]) -> None:
+    def annotate(self, roi_id, name: str, keyword: Optional[str], by: str = "hand") -> None:
         """Give an ROI ``keyword`` from list ``name``; None or "" clears it.
-        Undoable, as any edit of the ROIs."""
+        Undoable, as any edit of the ROIs; ``by`` who did (`ROI.set_by`,
+        ``keyword:<list>``)."""
         roi = self.rois[roi_id]
         if keyword and keyword not in self.annotation_lists.get(name, ()):
             raise ValueError(f"{keyword!r} is not in the list {name!r}")
@@ -642,6 +1054,7 @@ class ROIProject:
             if keyword:
                 annotations[name] = keyword
             roi.annotations = annotations        # replaced: see `copy_rois`
+            roi.set_source(f"keyword:{name}", by)
 
     def set_annotation_lists(self, lists: Dict[str, List[str]]) -> None:
         """New keyword lists.  An ROI keeps its keywords even where a list no
@@ -649,21 +1062,57 @@ class ROIProject:
         annotation -- and they show until it is given another."""
         self.annotation_lists = {str(k): [str(w) for w in v] for k, v in lists.items()}
 
+    def chosen(self) -> List[str]:
+        """The ROIs an action on the ROIs takes: the selected ones
+        (`selected`) that still exist, or all of them when none is.  *use*
+        is for the analysis; what is changed is chosen by selecting."""
+        picked = [i for i in self.selected if i in self.rois]
+        return picked or list(self.rois)
+
+    def measured(self) -> List[str]:
+        """The ROIs a measurement over the ROIs takes (*Measure all*, a block
+        over the ROIs): the included ones, or, while two or more are selected
+        in the list, those of them that are included -- the selection, as
+        for an action on the ROIs (`chosen`), but not a selection of one,
+        which is the ROI being looked at, and stepping through the ROIs
+        selects each in turn.  In a chain or batch nothing is selected.  In
+        the order they were made."""
+        included = [i for i, roi in self.rois.items() if roi.use]
+        picked = {i for i in self.selected if i in self.rois}
+        if len(picked) < 2:
+            return included
+        return [i for i in included if i in picked]
+
+    def set_range_columns(self, names) -> None:
+        """The attributes the ROI manager offers ranges of, in order, each
+        once; none at all is the default two."""
+        out: List[str] = []
+        for name in names:
+            name = str(name).strip()
+            if name and name not in out:
+                out.append(name)
+        self.range_columns = out or list(DEFAULT_RANGES)
+
     def set_line_names(self, names: List[str]) -> None:
         """New line names.  An ROI keeps a line whose name went, as it keeps
         a keyword whose list went."""
         self.line_names = parse_line_names(",".join(str(n) for n in names))
 
-    def set_ranges(self, roi_ids, frames=..., z=...) -> None:
-        """Set the frame range and/or the z range of these ROIs, in one undo
-        step; ``...`` leaves one as it is, None clears it (all frames, all
-        z).  What is measured in an ROI is that part of it, so its results
-        go out of date."""
-        frames = frames if frames is ... else value_range(frames, "frame range")
-        z = z if z is ... else value_range(z, "z range")
+    def set_ranges(self, roi_ids, frames=..., z=..., ranges=None, by: str = "hand") -> None:
+        """Set ranges of these ROIs, in one undo step: ``ranges``,
+        ``{attribute: [low, high] or None}``, and ``frames`` / ``z`` as
+        shorthands for the ``frame`` and ``z_nm`` ones (``...`` leaves one as
+        it is).  None clears a range (all of it).  What is measured in an
+        ROI is that part of it, so its results go out of date.  ``by`` is
+        who did (`ROI.set_by`, ``range:<attribute>``)."""
+        wanted = dict(ranges or {})
+        if frames is not ...:
+            wanted[FRAME_RANGE] = frames
+        if z is not ...:
+            wanted[Z_RANGE] = z
+        wanted = {str(c): value_range(b, f"{c} range") for c, b in wanted.items()}
         roi_ids = [i for i in roi_ids if i in self.rois]
-        what = " and ".join(n for n, v in (("frames", frames), ("z range", z))
-                            if v is not ...)
+        what = " and ".join(range_name(c) for c in wanted)
         if not roi_ids or not what:
             return
         label = (f"Set {what} of ROI {self.rois[roi_ids[0]].number}" if len(roi_ids) == 1
@@ -671,13 +1120,13 @@ class ROIProject:
         with self.edit(label):
             for roi_id in roi_ids:
                 roi = self.rois[roi_id]
-                if frames is not ...:
-                    roi.frames = frames
-                if z is not ...:
-                    roi.z = z
+                for column, bounds in wanted.items():
+                    roi.set_range(column, bounds)
+                    roi.set_source(f"range:{column}", by)
 
-    def set_line(self, roi_id, name: str, line) -> None:
-        """Draw the line ``name`` of an ROI; None removes it.  Undoable."""
+    def set_line(self, roi_id, name: str, line, by: str = "hand") -> None:
+        """Draw the line ``name`` of an ROI; None removes it.  Undoable;
+        ``by`` who did (`ROI.set_by`, ``line:<name>``)."""
         roi = self.rois[roi_id]
         line = None if line is None else line_points(line)
         if roi.lines.get(name) == line:
@@ -688,6 +1137,7 @@ class ROIProject:
             if line is not None:
                 lines[name] = line
             roi.lines = lines                     # replaced: see `copy_rois`
+            roi.set_source(f"line:{name}", by if line is not None else "")
 
     def reverse_line(self, roi_id, name: str) -> bool:
         """Swap a line's start and end (its angle turns by 180 degrees);
@@ -698,25 +1148,102 @@ class ROIProject:
         roi = self.rois[roi_id]
         with self.edit(f"Reverse {name} of ROI {roi.number}"):
             roi.lines = {**roi.lines, name: [line[1], line[0]]}
+            roi.set_source(f"line:{name}", "hand")
         return True
 
     def add_roi(self, file_id, center, polygon=None, origin=None, ids=None,
-                spatial=True, frames=None, z=None):
+                spatial=True, frames=None, z=None, ellipse=None):
         """A new ROI, numbered.  ``ids``, ``spatial``, ``frames`` and ``z``
-        narrow what it holds beyond its shape (`ROI.ids`)."""
+        narrow what it holds beyond its shape (`ROI.ids`); ``polygon`` or
+        ``ellipse`` is its own shape."""
+        roi = self.draft_roi(file_id, center, polygon=polygon, origin=origin, ids=ids,
+                             spatial=spatial, frames=frames, z=z, ellipse=ellipse)
+        roi.number = self.next_number
+        self.next_number += 1
+        self.rois[roi.id] = roi
+        return roi
+
+    def draft_roi(self, file_id, center, polygon=None, origin=None, ids=None,
+                  spatial=True, frames=None, z=None, ellipse=None) -> "ROI":
+        """An ROI as `add_roi` makes it, but not added: unnumbered and in no
+        list -- a draft, which `measure_draft` measures before it is kept."""
         if file_id not in self.sources:
             raise KeyError(file_id)
+        if polygon is not None and ellipse is not None:
+            raise ValueError("an ROI has a polygon or an ellipse, not both")
         roi = ROI(file_id, point(center), polygon=(None if polygon is None else
-                  polygon_vertices(polygon)), ids=id_values(ids),
-                  spatial=bool(spatial), frames=value_range(frames, "frame range"),
-                  z=value_range(z, "z range"))
+                  polygon_vertices(polygon)),
+                  ellipse=None if ellipse is None else ellipse_shape(ellipse),
+                  ids=id_values(ids), spatial=bool(spatial))
+        roi.frames, roi.z = frames, z
         if not roi.spatial and not roi.ids:
             raise ValueError("an ROI that is not a shape needs an id")
         if origin is not None:
             roi.origin = json.loads(json_text(origin))
-        roi.number = self.next_number
-        self.next_number += 1
-        self.rois[roi.id] = roi
+        return roi
+
+    def drawn_file(self, region: Region) -> Optional[str]:
+        """The file a region drawn in the 2D view belongs to: the one most of the localizations
+        inside it come from -- the 2D view may show several files at once -- else the file the
+        ROI manager shows, or the only one."""
+        from ..plugins.roi import current_file
+        locs = getattr(self.session, "locs", None)
+        if locs is not None and len(locs) and "filenumber" in locs and len(self.sources) > 1:
+            from ..render import positions
+            x, y = positions(locs)
+            inside = np.asarray(region.mask(x, y), bool)
+            if inside.any():
+                numbers, counts = np.unique(np.asarray(locs["filenumber"])[inside],
+                                            return_counts=True)
+                source = self.source_of(int(numbers[np.argmax(counts)]))
+                if source is not None:
+                    return source.id
+        return current_file(self)
+
+    def add_drawn(self, region: Region, file_id: Optional[str] = None) -> "ROI":
+        """The region drawn in the 2D view as an ROI, its outline kept as it is, in one undo
+        step: the ROI manager's *Add drawn region* and the drawn ROI's right-click menu.
+        ``file_id``: the file it belongs to; None, the one `drawn_file` finds."""
+        file_id = file_id if file_id is not None else self.drawn_file(region)
+        if file_id is None:
+            raise ValueError("no file to add the ROI to: open localizations first")
+        shape = drawn_shape(region)
+        lines = shape.pop("lines", None)
+        with self.edit(f"Add the drawn {region.kind}"):
+            roi = self.add_roi(file_id, **shape)
+            if lines:
+                roi.lines = {name: line_points(points) for name, points in lines.items()}
+                roi.set_source(f"line:{LINE}", "hand")
+        return roi
+
+    def add_site(self, file_id, site: dict, by: str = "") -> "ROI":
+        """A segmenter's site as an ROI: ``center`` and whichever of
+        ``polygon``, ``ellipse``, ``ids``, ``spatial``, ``origin``, ``use``,
+        ``annotations`` (``{list: keyword}``, the list made or extended
+        where it lacks the keyword) and ``angle`` it has.  The angle is the segmenter's, measured as it
+        measures (``angle_by``, else ``by``, else the origin's method,
+        kept in `ROI.set_by`): a
+        method that orients what it finds hands it back this way, and none
+        is built in here."""
+        roi = self.add_roi(file_id, site["center"], polygon=site.get("polygon"),
+                           ellipse=site.get("ellipse"), origin=site.get("origin"),
+                           ids=site.get("ids"), spatial=site.get("spatial", True))
+        roi.use = bool(site.get("use", True))
+        for name, keyword in (site.get("annotations") or {}).items():
+            # a segmenter's keyword, as a hand's would be: its list made
+            # where it is missing, and who gave it kept
+            if keyword not in self.annotation_lists.get(name, ()):
+                self.annotation_lists = {**self.annotation_lists,
+                                         name: list(self.annotation_lists.get(name, []))
+                                         + [keyword]}
+            roi.annotations = {**roi.annotations, name: keyword}
+            method = str((roi.origin or {}).get("method", "")).rsplit("/", 1)[-1]
+            roi.set_source(f"keyword:{name}", by or method or "method")
+        angle = site.get("angle")
+        if angle is not None and np.isfinite(float(angle)):
+            roi.angle = normal_angle(angle)
+            method = str((roi.origin or {}).get("method", "")).rsplit("/", 1)[-1]
+            roi.set_source("angle", site.get("angle_by") or by or method or "method")
         return roi
 
     def numbers(self) -> Dict[str, int]:
@@ -745,10 +1272,11 @@ class ROIProject:
             seen.add(roi.number)
         self.next_number = start
 
-    def move_roi(self, roi_id, center):
+    def move_roi(self, roi_id, center, by: str = ""):
         """Translate the entire ROI, including its polygon and lines.  An ROI
         of an id alone (``spatial`` off) has no place to move: its rows are
-        its id's wherever they are."""
+        its id's wherever they are.  ``by``, when given, is noted as who set
+        its centre (`ROI.set_by`)."""
         roi = self.rois[roi_id]
         if not roi.spatial:
             raise ValueError(f"ROI {roi.number} is {self.describe(roi)}, not a shape: "
@@ -757,9 +1285,14 @@ class ROIProject:
         delta = np.asarray(center) - roi.center
         if roi.polygon is not None:
             roi.polygon = (np.asarray(roi.polygon) + delta).tolist()
+        if roi.ellipse is not None:
+            roi.ellipse = {**roi.ellipse,
+                           "center": (np.asarray(roi.ellipse["center"]) + delta).tolist()}
         roi.lines = {name: (np.asarray(line) + delta).tolist()
                      for name, line in roi.lines.items()}
         roi.center = center
+        if by:
+            roi.set_source("centre", by)
 
     def geometry(self, roi):
         """The ROI's shape and lines, as its measurements' signature takes
@@ -770,17 +1303,37 @@ class ROIProject:
             out = {"spatial": False}
         elif roi.polygon is not None:
             out = {"center": roi.center, "polygon": roi.polygon}
+        elif roi.ellipse is not None:
+            out = {"center": roi.center, "ellipse": roi.ellipse}
         else:
             out = {"center": roi.center, "shape": self.shape, "size_nm": self.size_nm}
+        # the frame what is measured is in (`SITE_X`): only when turned, so
+        # an ROI never given an angle keeps the signature it always had --
+        # and one that is, while the project rotates, the one it had then.
+        # Not rotating, a shared square stays upright, which is another
+        # region than the turned one
+        if roi.angle:
+            out["angle"] = float(roi.angle)
+            if not self.rotate and roi.spatial and roi.polygon is None \
+                    and roi.ellipse is None and self.shape == "square":
+                out["upright"] = True
         out["direction"] = roi.lines.get(DIRECTION)
         others = {k: v for k, v in roi.lines.items() if k != DIRECTION}
         if others:
             out["lines"] = others
         # only when set, so an ROI of a shape alone keeps the signature it
         # had before an ROI could be anything else
-        for name in ("ids", "frames", "z"):
-            if getattr(roi, name):
-                out[name] = getattr(roi, name)
+        # the frame and z ranges by the keys they had before any attribute
+        # could have one, so the signatures saved then still match
+        if roi.ids:
+            out["ids"] = roi.ids
+        if roi.frames:
+            out["frames"] = roi.frames
+        if roi.z:
+            out["z"] = roi.z
+        others = {k: v for k, v in roi.ranges.items() if k not in (FRAME_RANGE, Z_RANGE)}
+        if others:
+            out["ranges"] = others
         return out
 
     def region(self, roi) -> Optional[Region]:
@@ -789,16 +1342,20 @@ class ROIProject:
         column has none)."""
         if not roi.spatial:
             return None
-        return roi.region(self.shape, self.size_nm)
+        return roi.region(self.shape, self.size_nm, self.site_angle(roi))
 
     def describe(self, roi) -> str:
         """What the ROI is, in a few words: its shape, or its id."""
-        parts = [str(self.region(roi))] if roi.spatial else []
+        parts = []
+        if roi.spatial:
+            angle = self.site_angle(roi)
+            parts.append(f"{self.shape} ROI {self.size_nm:.0f} x {self.size_nm:.0f}"
+                         if angle and roi.polygon is None and roi.ellipse is None
+                         else str(self.region(roi)))
+            if angle:
+                parts[-1] += f" at {angle:.0f}\u00b0"
         parts += [f"{column} {value}" for column, value in roi.ids.items()]
-        if roi.frames is not None:
-            parts.append("frames " + range_text(roi.frames))
-        if roi.z is not None:
-            parts.append("z " + range_text(roi.z, " nm"))
+        parts += [range_description(c, b) for c, b in roi.ranges.items()]
         return ", ".join(parts)
 
     def members(self, roi, locs, index=None, keep=None) -> np.ndarray:
@@ -894,8 +1451,8 @@ class ROIProject:
         alone, as an ROI's outline does not change with the filters."""
         ungrouped = self.state(roi.file_id).tables.ungrouped
         locs = ungrouped.locs
-        key = (roi.id, id(locs), json_text([roi.ids, roi.frames, roi.z, roi.spatial,
-                                            roi.center, roi.polygon]))
+        key = (roi.id, id(locs), json_text([roi.ids, roi.ranges, roi.spatial,
+                                            roi.center, roi.polygon, roi.ellipse]))
         found = self._traces.get(key)
         if found is None:
             rows = self.members(roi, locs, ungrouped.index)
@@ -931,7 +1488,10 @@ class ROIProject:
 
         A line first because a line ROI is what the 3D window turns its box
         and its view with: an ROI drawn round a structure with a line along
-        it is looked at along that line, as a profile of it is taken.
+        it is looked at along that line, as a profile of it is taken.  While
+        the project rotates, an ROI with no ``line`` asked for is looked at
+        along its angle instead, through its centre, as the ROI manager
+        shows it.
         """
         if roi.spatial:
             region = self.region(roi)
@@ -942,6 +1502,13 @@ class ROIProject:
             region = Region.rect(float(np.min(xs)), float(np.min(ys)),
                                  float(np.max(xs)), float(np.max(ys)))
         lines = dict(roi.lines or {})
+        if self.rotate and line not in lines:
+            frame = self.frame(roi)
+            xs, ys = region.outline()
+            u, _ = frame.columns(xs, ys)
+            if len(u) and np.ptp(u) > 0:
+                return Region.line(*frame.to_data([[u.min(), 0.0], [u.max(), 0.0]]),
+                                   self._across(region, frame))
         if line not in lines:
             line = next((n for n in list(self.line_names) + list(lines)
                          if n in lines), "")
@@ -957,6 +1524,12 @@ class ROIProject:
             + (np.asarray(ys) - p0[1]) * d[0] / length
         width = float(np.ptp(across)) if len(across) else 0.0
         return Region.line(p0, p1, width if width > 0 else length)
+
+    @staticmethod
+    def _across(region, frame) -> float:
+        """How wide a region is across its frame's x axis."""
+        _, v = frame.columns(*region.outline())
+        return float(np.ptp(v)) if len(v) else 0.0
 
     def rim_distance(self, roi, x: float, y: float) -> float:
         """How far a point is from what the ROI is drawn as: its outline, or
@@ -1019,10 +1592,12 @@ class ROIProject:
         ``ctx.region`` is the ROI's shape.  Which rows belong is the ROI's shape alone -- a
         filter is applied inside it, never to decide membership -- and no
         drawn ROI or 3D slab narrows it further: the region replaces them.
+        Every table carries the ROI's own frame beside ``x_nm`` / ``y_nm``,
+        `SITE_X` / `SITE_Y`, and ``ctx.frame`` is that frame (`SiteFrame`).
         """
         region = self.region(roi)
         return self._context(region, self._region_tables(roi, region),
-                             region_id=roi.id, **extra)
+                             region_id=roi.id, frame=self.frame(roi), **extra)
 
     def _context(self, region, tables, **extra):
         """A context over what `_region_tables` cut: one per run, since a
@@ -1048,6 +1623,9 @@ class ROIProject:
                "group_settings": asdict(self.group_settings) if self.grouped else None}
         out["layers"] = [_layer_inputs(lay) for lay in self.session.layers
                          if not lay.is_image]
+        turned = sorted(f for f in state.filter.inverted if f not in skip)
+        if turned:          # only when there is one: older signatures stay current
+            out["inverted"] = turned
         return out
 
 
@@ -1096,10 +1674,7 @@ class ROIProject:
         region's table (`changes_table`): in a block what a step measures is
         what they left, so editing one of them is editing it.
         """
-        if not before:
-            return digest({"inputs": inputs, "step": step.identity()})
-        return digest({"inputs": inputs, "step": step.identity(),
-                       "after": list(before)})
+        return signed(inputs, step.identity(), before)
 
     def signatures(self, steps, inputs):
         """`step_signature` for each step, by label, in order."""
@@ -1158,8 +1733,17 @@ class ROIProject:
         not matter: a result belongs to the ROI, and says itself how it was
         made.
         """
-        stored = str(roi_id)
-        if not any(stored in table for table in self.tables.values()):
+        return {label: (entry, step) for label, (entry, step, current, _)
+                in self.stored(roi_id).items() if current}
+
+    def stored(self, roi_id):
+        """Every evaluation this ROI has, current or not: ``{label: (entry,
+        step, current, run)}``, newest first, where ``run`` is the logged run
+        that made it (`_row_state`; None when the log has none).  What
+        `evaluations` keeps the current ones of, and what shows a stale one
+        as stale rather than not at all (`latest`, `groups`)."""
+        key = str(roi_id)
+        if not any(key in table for table in self.tables.values()):
             return {}          # its data is not cut out for nothing: 60 us an ROI
         inputs = json.loads(json_text(self.inputs(self.rois[roi_id])))
         data = digest(inputs)
@@ -1169,15 +1753,266 @@ class ROIProject:
             if entry is None:
                 continue
             step = table.step(roi_id)
-            if entry.get("signature") and step:
-                identity = {k: v for k, v in step.items() if k != "label"}
-                current = entry["signature"] == digest({"inputs": inputs,
-                                                        "step": identity})
-            else:                         # stored without a step to check against
-                current = table.data_signature(roi_id) == data
-            if current:
-                found[label] = (entry, step)
+            current, run = self._row_state(label, entry, step, inputs,
+                                           table.data_signature(roi_id) == data)
+            found[label] = (entry, step, current, run)
         return found
+
+    def _makers(self):
+        """Which logged runs could have made a row, by the row's step:
+        ``{(label, identity digest): [(run, before digest, before), ...]}``,
+        newest run first, one per distinct ``before`` -- the identities of
+        the steps before it in that run that changed the region's table, which
+        its signature was made with (`step_signature`).  An older run with the
+        same step and the same ``before`` is left out: it could not have made
+        anything the newer one did not (`kept_runs`).  Built once per state
+        of the log."""
+        key = (id(self.runs), len(self.runs))
+        if self._makers_cache is not None and self._makers_cache[0] == key:
+            return self._makers_cache[1]
+        out: Dict[tuple, list] = {}
+        for run in reversed(self.runs):
+            changing = run_changes(run)
+            before = []
+            for record in run.get("pipeline") or []:
+                if not isinstance(record, dict):
+                    continue
+                identity = record_identity(record)
+                makers = out.setdefault((record.get("label"), digest(identity)), [])
+                tag = digest(before)
+                if all(tag != t for _, t, _ in makers):
+                    makers.append((run, tag, list(before)))
+                if record.get("label") in changing:
+                    before.append(identity)
+        self._makers_cache = (key, out)
+        return out
+
+    def kept_runs(self, roi_ids=None):
+        """The runs of the log worth saving: each that could have made a row
+        of these ROIs (all by default) that is stored (`_makers`), and the
+        newest run of steps that are not a chain's, which `resolved` falls
+        back to when the project has no block of its own.
+
+        The log grows with every run -- a *Measure all* that carried every
+        result forward, a click that measured one ROI again -- and a run
+        whose rows a later run of the same steps replaced says nothing a
+        file needs: the results say how they were made, and the runs left
+        are what checks them and names them (`groups`)."""
+        ids = None if roi_ids is None else {str(i) for i in roi_ids}
+        makers = self._makers()
+        keep = set()
+        for label, table in self.tables.items():
+            used = {k for rid, k in zip(table.ids, table.step_of)
+                    if k >= 0 and (ids is None or rid in ids)}
+            for k in used:
+                key = (label, digest(record_identity(table.steps[k])))
+                keep.update(id(run) for run, _, _ in makers.get(key, ()))
+        for run in reversed(self.runs):
+            if not run.get("chain") and run.get("pipeline"):
+                keep.add(id(run))
+                break
+        return [run for run in self.runs if id(run) in keep]
+
+    # ---------------------------------------------- what chains measured
+    def _owner(self, label, step):
+        """The logged run a row of ``label`` made by ``step`` belongs to: the
+        newest with that step (`_makers`), or None."""
+        if not step:
+            return None
+        makers = self._makers().get((label, digest(record_identity(step))))
+        return makers[0][0] if makers else None
+
+    def groups(self) -> List[RunGroup]:
+        """The results on the ROIs that the project's own steps did not
+        make, by who made them: a `RunGroup` per chain (or script), newest
+        first.
+
+        A table is the project's when its label is one of the project's
+        steps -- its rows are that step's, current or stale (`entries`).
+        Any other row belongs to the newest logged run with its step
+        (`_owner`), and the run's name (`run_name`) is its group: a chain run
+        again, or one ROI measured again under its name, stays one group.
+        Rows the log cannot place (a step no run has, the maths table) are
+        in no group; their numbers are still in *measured values*."""
+        own = {step.label for step in self.block_steps()}
+        found: Dict[str, dict] = {}
+        for label, table in self.tables.items():
+            if label in own:
+                continue
+            by_step: Dict[int, List[str]] = {}
+            for rid, k in zip(table.ids, table.step_of):
+                if k >= 0 and rid in self.rois:
+                    by_step.setdefault(k, []).append(rid)
+            for k, ids in by_step.items():
+                run = self._owner(label, table.steps[k])
+                if run is None:
+                    continue
+                group = found.setdefault(run_name(run), {"labels": {}, "rois": {},
+                                                         "runs": {}})
+                group["labels"].setdefault(label, set()).add(id(run))
+                group["rois"].update(dict.fromkeys(ids))
+                group["runs"][id(run)] = run
+        position = {id(run): n for n, run in enumerate(self.runs)}
+        out = []
+        for name, group in found.items():
+            runs = sorted(group["runs"].values(), key=lambda r: -position.get(id(r), -1))
+            order = {}
+            for run in reversed(runs):          # the newest run's order wins
+                for n, record in enumerate(run.get("pipeline") or []):
+                    order[record.get("label")] = n
+            labels = sorted(group["labels"], key=lambda l: (order.get(l, 1 << 30), l))
+            rois = [i for i in self.rois if i in group["rois"]]
+            out.append(RunGroup(name, labels, rois, runs))
+        out.sort(key=lambda g: -position.get(id(g.runs[0]), -1))
+        return out
+
+    def run_steps(self, run) -> list:
+        """A logged run's steps, ready to run (`pipeline.block_from_run`):
+        what its results are drawn and measured again with.  A step whose
+        plugin is not installed is left out (`pipeline.block_steps`)."""
+        from . import pipeline as pipeline_module
+        key = str(run.get("id") or id(run))
+        if key not in self._run_steps:
+            block = pipeline_module.block_from_run(run.get("pipeline") or [])
+            self._run_steps[key] = pipeline_module.block_steps(block)
+        return self._run_steps[key]
+
+    def group_run(self, roi_id, group: RunGroup):
+        """The run that made this ROI's results of ``group``: the newest of
+        those that own one of its rows here; None when it has none here."""
+        position = {id(run): n for n, run in enumerate(self.runs)}
+        best = None
+        for label in group.labels:
+            table = self.tables.get(label)
+            if table is None or roi_id not in table:
+                continue
+            run = self._owner(label, table.step(roi_id))
+            if run is not None and run_name(run) == group.name and (
+                    best is None or position.get(id(run), -1) > position.get(id(best), -1)):
+                best = run
+        return best
+
+    def drawn(self, group: RunGroup) -> List[str]:
+        """The steps of ``group`` whose figures the ROI results window shows:
+        those ticked in the Regions tab (*draw*), kept in ``navigation`` by
+        the group's name so a chain run again keeps them; every one until
+        some are unticked -- only the tab looked at is drawn, so a tab costs
+        nothing until it is opened."""
+        chosen = (self.navigation.get("draw") or {}).get(group.name)
+        return list(group.labels) if chosen is None else [
+            label for label in group.labels if label in chosen]
+
+    def set_drawn(self, name: str, labels) -> None:
+        draw = dict(self.navigation.get("draw") or {})
+        draw[name] = list(labels)
+        self.navigation["draw"] = draw
+
+    def group_states(self, roi_id, group: RunGroup) -> Dict[str, str]:
+        """``{label: state}`` of ``group``'s steps on this ROI: "current",
+        "stale", "failed" or "missing" -- as the project's own steps' titles
+        say it (`latest`)."""
+        stored = self.stored(roi_id)
+        out = {}
+        for label in group.labels:
+            entry, step, current, _ = stored.get(label, (None, None, False, None))
+            owner = self._owner(label, step) if entry is not None else None
+            if owner is None or run_name(owner) != group.name:
+                out[label] = "missing"          # not here, or another's row
+            elif "error" in entry:
+                out[label] = "failed"
+            else:
+                out[label] = "current" if current else "stale"
+        return out
+
+    def measure_group(self, group: RunGroup, roi_ids=None, **kw):
+        """*Measure all* of a group: its newest run's steps again over these
+        ROIs (every included one by default), what is current carried
+        forward, the group's own results stored and logged under its name --
+        the chain's block again, not the chain's other steps."""
+        if not group.runs:
+            raise ValueError(f"{group.name}: no run to measure with")
+        steps = self.run_steps(group.runs[0])
+        if not steps:
+            raise ValueError(f"{group.name}: none of its steps is installed here")
+        return self.evaluate(steps=steps, roi_ids=roi_ids, reuse=True,
+                             chain=group.mark, labels=list(group.labels), **kw)
+
+    def adopt_group(self, group: RunGroup):
+        """*Add to per-region steps*: the steps of the group's newest run,
+        with their recorded settings and labels, appended to the project's
+        block, so they are the user's to edit and run from now on.  A step
+        whose label the block already has is not added (the block's own is
+        kept); ``(added, skipped)`` labels.  Refused while the block repeats
+        over an id column: the group's results are on the ROIs."""
+        from ..chain import BLOCK_ROIS
+        from . import pipeline as pipeline_module
+        if self.block.regions != BLOCK_ROIS:
+            raise ValueError("the per-region steps repeat over "
+                             f"{self.block.regions}, not the ROIs: set *for each* "
+                             "to ROIs first")
+        if not group.runs:
+            raise ValueError(f"{group.name}: no run to take the steps from")
+        taken = pipeline_module.block_from_run(group.runs[0].get("pipeline") or [])
+        have = {step.title() for step in self.block.steps}
+        added, skipped = [], []
+        for step in taken.steps:
+            if step.title() in have:
+                skipped.append(step.title())
+                continue
+            self.block.steps.append(step)
+            have.add(step.title())
+            added.append(step.title())
+        return added, skipped
+
+    def browse_steps(self, roi_id, groups=None) -> List[Browse]:
+        """What the ROI being looked at is drawn and measured with: the
+        project's own steps, then each group with results on it and a step
+        ticked to draw, with the steps of the run that made them -- each run
+        as its own block, in its own scratch table, as it ran
+        (`evaluate_one`).  A measurement after a filter in a chain is drawn
+        again after the same filter."""
+        own = self.block_steps()
+        labels = [step.label for step in own]
+        out = [Browse("", own, labels, labels)]
+        for group in self.groups() if groups is None else groups:
+            run = self.group_run(roi_id, group)
+            if run is None:
+                continue
+            steps = self.run_steps(run)
+            here = {step.label for step in steps}
+            owned = [label for label in group.labels if label in here]
+            drawn = [label for label in self.drawn(group) if label in here]
+            if steps and owned:
+                out.append(Browse(group.name, steps, drawn, owned,
+                                  str(run.get("chain") or "")))
+        return out
+
+    def _row_state(self, label, entry, step, inputs, same_data):
+        """``(current, run)`` for one stored row: whether it was measured on
+        the ROI's data as it is now, by the run that made it, and that run
+        (None when no logged run has its step).
+
+        A row is signed with the step that made it and, in a block, the
+        steps before it there that changed the table (`step_signature`):
+        so it is checked against each logged run with its step, by the steps
+        before it in that run -- a measurement after a filter is current
+        while the ROI's data are, whatever the project's own steps are now.
+        The newest run whose signature matches made it; when none does, the
+        newest run with its step is the one it is out of date against."""
+        if not (entry.get("signature") and step):
+            return same_data, None        # stored without a step to check against
+        identity = record_identity(step)
+        makers = self._makers().get((label, digest(identity)), [])
+        signature = entry["signature"]
+        for run, _, before in makers:
+            if signature == signed(inputs, identity, before):
+                return True, run
+        # a run the log does not have (a file's absorbed results, a step
+        # renamed since): its step alone, as rows were signed before
+        if (not any(not before for _, _, before in makers)
+                and signature == digest({"inputs": inputs, "step": identity})):
+            return True, None
+        return False, makers[0][0] if makers else None
 
     def evaluation_steps(self, label, roi_ids=None):
         """The distinct steps that made the evaluation called ``label`` on these
@@ -1234,7 +2069,7 @@ class ROIProject:
             values.update(segment_columns(roi, values))
             place = {"roi_x_nm": float(roi.center[0]), "roi_y_nm": float(roi.center[1]),
                      "in_drawn_roi": None if inside is None else inside[roi_id]}
-            out[roi_id] = {**place, **values, **annotation_columns(roi, values)}
+            out[roi_id] = {**place, **values, **annotation_columns(roi, values, self.uses_angles)}
         return out
 
     def drawn_roi(self) -> Optional[Region]:
@@ -1311,6 +2146,19 @@ class ROIProject:
         self.order = sort_ids(self.sort_rows(), keys, self.annotation_lists, numbers)
         return list(self.order)
 
+    def sort_first(self, name: str, keyword: str) -> List[str]:
+        """Order the ROIs with ``keyword`` of list ``name`` first, then the
+        list's other keywords in its order, then those without one.  The
+        plain sort by a list puts its first keyword first, which -- 704
+        *single* of 746 -- moved nothing one could see."""
+        from .order import sort_ids
+        words = list(self.annotation_lists.get(name, []))
+        lists = {**self.annotation_lists,
+                 name: [keyword] + [w for w in words if w != keyword]}
+        numbers = {i: r.number for i, r in self.rois.items()}
+        self.order = sort_ids(self.sort_rows(), [(name, False)], lists, numbers)
+        return list(self.order)
+
     def unsort(self) -> None:
         self.order = []
 
@@ -1349,7 +2197,7 @@ class ROIProject:
     # -------------------------------------------------------------- running
     def evaluate(self, block=None, roi_ids=None, progress=None, steps=None,
                  reuse=False, chain="", report=None, stop=None, after=None,
-                 tag=False):
+                 tag=False, labels=None):
         """Run a block's steps over every included ROI.
 
         ``block`` is a `chain.Block`, or a list of `chain.Step`s, resolved
@@ -1366,7 +2214,9 @@ class ROIProject:
         gets the status line -- percentage, rate, time left
         (`region_runs.Progress`); ``stop`` (an Event, or a callable such as a
         dialog's ``wasCanceled``) ends the run between ROIs, keeping the ones
-        measured.  ``after`` and ``tag`` are a block's (`_evaluate_record`).
+        measured.  ``after`` and ``tag`` are a block's (`_evaluate_record`);
+        ``labels`` the steps whose results are stored, all by default
+        (`evaluate_one`).
         """
         steps = self.resolved(steps, block)
         ids = list(self.rois) if roi_ids is None else list(roi_ids)
@@ -1383,7 +2233,7 @@ class ROIProject:
             status(n + 1)
         run = self._log(steps, len(records), chain=chain,
                         stopped=len(records) < len(ids))
-        self._store(records, steps)
+        self._store(records, steps, labels)
         # the records go back to the caller, who counts what failed; what
         # is kept of them is in `tables`
         return {**run, "records": records}
@@ -1392,17 +2242,23 @@ class ROIProject:
         """A run in the log: its pipeline, when, how many ROIs, and the
         marks given (``chain``, ``scope``) when they say something."""
         run = {"id": uuid4().hex, "time": datetime.now(timezone.utc).isoformat(),
-               "pipeline": [step.as_record() for step in steps], "regions": regions}
+               "pipeline": [step.as_record() for step in steps], "regions": regions,
+               # what the steps after these measured, so that their rows'
+               # signatures can be checked without the plugins (`run_changes`)
+               "changes_table": [step.label for step in steps if changes_table(step)]}
         run.update({k: v for k, v in marks.items() if v})
         self.runs.append(run)
         return run
 
-    def _store(self, records, steps):
+    def _store(self, records, steps, labels=None):
         """Records into the tables: each step's entry the ROI's row of the
-        table named after the step, with the step's record beside it."""
+        table named after the step, with the step's record beside it; only
+        the steps in ``labels`` when given."""
         made = {step.label: step.as_record() for step in steps}
         for roi_id, record in records.items():
             for label, entry in (record.get("steps") or {}).items():
+                if labels is not None and label not in labels:
+                    continue
                 table = self.tables.pop(label, None) or RegionTable(label)
                 table.set(roi_id, entry, made.get(label), record.get("signature", ""))
                 self.tables[label] = table          # newest last
@@ -1471,7 +2327,7 @@ class ROIProject:
             if scratch is None:                     # only if something runs
                 region = self.region(roi)
                 scratch = RegionScratch(self._region_tables(roi, region), region,
-                                        roi_id, tag=tag)
+                                        roi_id, tag=tag, frame=self.frame(roi))
                 original = scratch.locs
             if state != "current":
                 # a step re-run only for its figure tells nobody anything
@@ -1505,7 +2361,7 @@ class ROIProject:
             return {"error": f"{type(error).__name__}: {error}"}, None
 
     def evaluate_one(self, roi_id, block=None, steps=None, reuse=False,
-                     force=(), store=False, run="stale"):
+                     force=(), store=False, run="stale", labels=None, mark=""):
         """The pipeline on a single ROI, figures and all.
 
         What `evaluate` does per site, for the one site being looked at, and
@@ -1523,14 +2379,60 @@ class ROIProject:
         re-run on every visit and the site table would never catch up.  A
         step re-run only for its figure has nothing new to say and is not
         stored again.
+
+        ``labels`` are the steps whose results are stored (all by default):
+        a chain's group measured again stores its own steps' results, not
+        those of a step before them that the project's own steps also have
+        (`browse_steps`); ``mark`` is what the run is logged under, the
+        group's, so its results stay the group's.
         """
         steps = self.resolved(steps, block)
         record, results, updated = self._evaluate_record(roi_id, steps, reuse=reuse,
                                                          force=force, run=run)
+        if labels is not None:
+            updated = [label for label in updated if label in labels]
         if store and updated:
-            self._log(steps, 1, scope="site")
-            self._store({roi_id: record}, steps)
+            self._log(steps, 1, scope="site", chain=mark)
+            self._store({roi_id: record}, steps, labels)
         return record, results, updated
+
+    def measure_draft(self, roi, steps=None):
+        """The steps on an ROI not yet added (`draft_roi`): ``(record,
+        results)`` as `evaluate_one` hands them back, nothing stored or
+        logged -- so a draft can be judged by its numbers before *Add*, and
+        clicking on leaves no trace.  The draft stands in the list only for
+        the run: everything that cuts out an ROI's data reads it from there.
+        `adopt_draft` keeps the record once the ROI is added."""
+        if roi.id in self.rois:
+            raise ValueError("this ROI is added already: measure it with evaluate_one")
+        steps = self.resolved(steps)
+        self.rois[roi.id] = roi
+        try:
+            record, results, _ = self._evaluate_record(roi.id, steps)
+        finally:
+            self.rois.pop(roi.id, None)
+        return record, results
+
+    def adopt_draft(self, roi_id, record, steps=None) -> List[str]:
+        """Store a draft's record (`measure_draft`) for the ROI added from it,
+        as a one-ROI run, so *Add* does not measure again what was just
+        measured.  Only the steps whose result still describes the ROI as
+        added are kept -- same data, filters and shape (the record's
+        signature) and the step's settings unchanged; the labels kept are
+        handed back, and what is left out the next measurement runs."""
+        roi = self.rois[roi_id]
+        steps = self.resolved(steps)
+        inputs = json.loads(json_text(self.inputs(roi)))
+        if not record or record.get("signature") != digest(inputs):
+            return []
+        wanted = self.signatures(steps, inputs)
+        entries = record.get("steps") or {}
+        labels = [s.label for s in steps if s.label in entries
+                  and entries[s.label].get("signature") == wanted[s.label]]
+        if labels:
+            self._log(steps, 1, scope="site")
+            self._store({roi_id: record}, steps, labels)
+        return labels
 
     def latest(self, roi_id, steps=None):
         """The newest result for this ROI, step by step, and what it is worth.
@@ -1562,9 +2464,11 @@ class ROIProject:
             return (record, states) if states else (None, {})
         found = self.entries(roi_id, steps)
         # and what else has measured this ROI: a chain's evaluators, or a
-        # renamed one that is no longer in the pipeline
-        for label, (entry, _) in self.evaluations(roi_id).items():
-            found.setdefault(label, (entry, "current"))
+        # renamed one that is no longer in the pipeline -- out of date ones
+        # too, marked: a corner count that left the panel without a word
+        # when the ROI moved read as never measured
+        for label, (entry, _, current, _) in self.stored(roi_id).items():
+            found.setdefault(label, (entry, "current" if current else "stale"))
         if all(entry is None for entry, _ in found.values()):
             return None, {label: state for label, (_, state) in found.items()}
         record = {"file_id": self.rois[roi_id].file_id,
@@ -1614,7 +2518,7 @@ class ROIProject:
             if values or own:
                 values = {**values, **own}
                 rows.append({"roi_id": roi.number, "file_id": roi.file_id, **values,
-                             **annotation_columns(roi, values)})
+                             **annotation_columns(roi, values, self.uses_angles)})
         return rows
 
     def _pipeline_results(self, steps):
@@ -1633,7 +2537,7 @@ class ROIProject:
             values = pipeline_module.merged_values(record)
             if values:
                 rows.append({"roi_id": roi.number, "file_id": roi.file_id, **values,
-                             **annotation_columns(roi, values)})
+                             **annotation_columns(roi, values, self.uses_angles)})
         return rows
 
     def find(self, file_id, plugin=None, settings=None, parameters=None):
@@ -1674,11 +2578,7 @@ class ROIProject:
             for roi_id in replaced:
                 self.rois.pop(roi_id, None)
             for site in preview["sites"]:
-                roi = self.add_roi(file_id, site["center"], polygon=site.get("polygon"),
-                                   origin=site.get("origin"), ids=site.get("ids"),
-                                   spatial=site.get("spatial", True))
-                roi.use = bool(site.get("use", True))
-                made.append(roi)
+                made.append(self.add_site(file_id, site, by=name))
             step.label = f"{name}: {len(made)} ROIs" + (
                 f" for {len(replaced)}" if replaced else "")
         self.segment_preview = None
@@ -1755,10 +2655,9 @@ class ROIProject:
         if self._built != signature:
             self._rebuild(names)
             self._built = signature
-        layer = self.session.layers[min(self.layer, len(self.session.layers) - 1)]
-        if layer.is_image:
-            layer = self.session.layers[self.session.first_locs_layer()]
+        layer = self.session.layers[self.layer_index()]
         self.filters = layer.ranges
+        self.inverted = layer.inverted
         self.grouped = layer.grouped
         # so the manager's images look like the main view -- except for the
         # axes, which stay the positions: a site is a place, and a versatile
@@ -1768,6 +2667,25 @@ class ROIProject:
         for source in self.sources.values():         # the states follow the layer
             if source.state is not None:
                 self._apply(source)
+            for i, state in source.layer_states.items():
+                if i < len(self.session.layers) and not self.session.layers[i].is_image:
+                    self._follow(state, self.session.layers[i])
+
+    def layer_index(self) -> int:
+        """The layer the ROIs follow, as `layer` names it: the first
+        localization layer in place of an image layer or one not there."""
+        layers = self.session.layers
+        index = min(self.layer, len(layers) - 1)
+        return self.session.first_locs_layer() if layers[index].is_image else index
+
+    @staticmethod
+    def _follow(state: ViewState, layer) -> None:
+        """Put a session layer's bounds, grouping and look on a file's view
+        of it: the axes stay the positions, as `sync` keeps them."""
+        state.settings = replace(layer.state.settings, axes=RenderAxes())
+        state.display = layer.state.display
+        state.use_grouped = layer.grouped
+        state.set_ranges(layer.ranges, layer.inverted)
 
     def _rebuild(self, names: List[str]) -> None:
         """Sources for the session's files, keeping the ids ROIs refer to."""
@@ -1832,7 +2750,7 @@ class ROIProject:
             state.settings, state.display = settings, display
         state.tables.settings = self.session.group_settings
         state.use_grouped = self.grouped
-        state.set_ranges(self.filters)
+        state.set_ranges(self.filters, getattr(self, "inverted", ()))
 
     def _tables(self, source: Source) -> Tables:
         """The tables an ROI of this file looks at.  One file: the session's
@@ -1860,6 +2778,48 @@ class ROIProject:
             source.state = ViewState(tables=self._tables(source))
             self._apply(source)
         return source.state
+
+    def view(self, file_id) -> tuple:
+        """The session's layers as the panes draw file ``file_id``: what the
+        main view shows of that file, so the two look alike.
+
+        A `LayerSnapshot` per layer, in order, for `render_panels` to add up.
+        Each visible localization layer that shows this file is its own view
+        of the file's rows, under that layer's bounds, grouping and look --
+        the layer the ROIs follow being `state`; image layers are drawn as
+        they are, and hidden layers are left out, as there.  A layer showing
+        other files only is left out too: drawn with its own files it put
+        another file's molecules over this file's ROIs, and with this file's
+        it showed what the main view does not.  When that leaves no
+        localization layer, the one the ROIs follow is drawn regardless, as
+        before: a pane with nothing in it is no use for placing ROIs.  The
+        axes are the positions whatever the layers' (`sync`).
+        """
+        from ..layer_state import LayerSnapshot, snapshot_layer
+        source = self.sources[file_id]
+        primary = self.layer_index()
+        out, drawn = [], False
+        for i, layer in enumerate(self.session.layers):
+            if not layer.visible or layer.is_image:
+                out.append(snapshot_layer(layer))
+                continue
+            if layer.files is not None and source.number not in layer.files:
+                out.append(LayerSnapshot(name=layer.name, visible=False))
+                continue
+            if i == primary:
+                state = self.state(file_id)
+            else:
+                state = source.layer_states.get(i)
+                if state is None:
+                    state = ViewState(tables=self.state(file_id).tables)
+                    self._follow(state, layer)
+                    source.layer_states[i] = state
+            out.append(state.snapshot(name=layer.name))
+            drawn = True
+        if not drawn:
+            out[primary] = self.state(file_id).snapshot(
+                name=self.session.layers[primary].name)
+        return tuple(out)
 
     # ------------------------------------------------ measuring in an ROI
     def _file_mask(self, locs: Localizations, number: int) -> Optional[np.ndarray]:
@@ -1906,7 +2866,8 @@ class ROIProject:
                        session.tables.peek_grouped() if session.tables.covers(here)
                        else None)
                    for i, lay in enumerate(session.layers) if not lay.is_image}
-        locs = session.locs[rows]
+        frame = self.frame(roi)
+        locs = with_frame(session.locs[rows], frame)
         tables = {}
         where = self.describe(roi)
         # not the region filter, nor bounds on values written from regions:
@@ -1923,7 +2884,7 @@ class ROIProject:
             if locset is not None:
                 keep = self._file_mask(locset.locs, source.number)
                 g = self._blinks(roi, region, locset, keep, rows)
-                entry["grouped"] = (locset.locs[g], Selection(
+                entry["grouped"] = (with_frame(locset.locs[g], frame), Selection(
                     np.asarray(lay.state.filter_for(locset).mask_without(*skip),
                                dtype=bool)[g],
                     layer=i, roi=region, name=f"{lay.name}, blinks merged, {where}"))
@@ -1959,15 +2920,17 @@ class ROIProject:
         return {"format_version": FORMAT_VERSION if narrowed else 1,
                 "size_nm": self.size_nm, "shape": self.shape,
                 "preview_nm": self.preview_nm, "tile_nm": self.tile_nm,
+                "rotate": self.rotate,
                 "navigation": self.navigation,
                 "annotation_lists": self.annotation_lists,
                 "line_names": self.line_names,
+                "range_columns": self.range_columns,
                 "order": [i for i in self.order if i in self.rois],
                 "sources": [{"id": s.id, "number": s.number, "name": s.name}
                             for s in self.sources.values()],
                 "rois": [asdict(r) for r in self.rois.values()],
                 "next_number": self.next_number,
-                "runs": self.runs,
+                "runs": self.kept_runs(self.rois),
                 # the results, a columnar table per evaluation (`RegionTable`)
                 "tables": self.tables_dict(self.rois),
                 # the block is provenance for the columns in `runs`, so it
@@ -1979,10 +2942,16 @@ class ROIProject:
         self.rois = {}
         self.next_number = 1
         self.runs = []
+        # another log: what was built from the last one goes with it (a list
+        # made now may be given the freed one's id)
+        self._makers_cache = None
+        self._run_steps = {}
         self.tables = {}
         self.navigation = {}
+        self.rotate = False
         self.set_annotation_lists(DEFAULT_ANNOTATION_LISTS)
-        self.line_names = [DIRECTION]
+        self.line_names = [LINE]
+        self.range_columns = list(DEFAULT_RANGES)
         self.order = []
         from ..chain import Block
         self.block = Block()
@@ -1997,8 +2966,10 @@ class ROIProject:
         self.preview_nm = float(doc.get("preview_nm", 0.0) or 0.0)
         self.set_tiles(doc.get("tile_nm", 0.0) or 0.0)
         self.navigation = dict(doc.get("navigation", {}))
+        self.rotate = bool(doc.get("rotate", False))
         self.set_annotation_lists(doc.get("annotation_lists", DEFAULT_ANNOTATION_LISTS))
         self.set_line_names(doc.get("line_names", [DIRECTION]))
+        self.set_range_columns(doc.get("range_columns", DEFAULT_RANGES))
         self.order = [str(i) for i in doc.get("order", [])]
         # ids the file used, mapped onto the files this session has
         by_number = {s.number: s for s in self.sources.values()}
@@ -2025,12 +2996,16 @@ class ROIProject:
             if len(table):
                 self.tables[table.label] = table
         self.block = block_from(doc)
+        self.runs = self.kept_runs()      # a file from before runs were pruned
+        self._makers_cache = None
 
     # ---------------------------------------------------------------- misc
     @property
     def preview_width(self) -> float:
         """What the ROI image covers, in nm."""
-        return self.preview_nm or 3.0 * self.size_nm
+        # twice the ROI: its surroundings, with the structure still filling
+        # the picture (three times left it small)
+        return self.preview_nm or 2.0 * self.size_nm
 
     def rois_of(self, file_id) -> List[ROI]:
         return [r for r in self.rois.values() if r.file_id == file_id]
@@ -2041,6 +3016,16 @@ class ROIProject:
 
     def source_of(self, number: int) -> Optional[Source]:
         return next((s for s in self.sources.values() if s.number == number), None)
+
+
+def with_frame(locs: Localizations, frame: SiteFrame) -> Localizations:
+    """A region's table with its frame's columns, `SITE_X` and `SITE_Y`,
+    beside the absolute ones: a new table over the same arrays, so the
+    session's own never carries them."""
+    if "x_nm" not in locs or "y_nm" not in locs:
+        return locs
+    u, v = frame.columns(locs["x_nm"], locs["y_nm"])
+    return Localizations({**locs.columns, SITE_X: u, SITE_Y: v}, dict(locs.metadata))
 
 
 def block_from(doc: dict):

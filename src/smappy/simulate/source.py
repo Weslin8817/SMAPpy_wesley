@@ -95,11 +95,11 @@ def write_transform(settings, path) -> Path:
     exactly, so its fit need not measure it from the movie."""
     from ..calibrate.dual import ChannelTransform
     from ..calibrate.transform import save_channel_transform
-    from .camera import dual_transformation
+    from .camera import dual_geometry, dual_transformation
     size = settings.camera.size_px
-    geometry = {"layout": "up-down", "main_channel": "upper", "split_position": size,
-                "image_shape": [2 * size, size], "coordinate_system": "camera-chip"}
-    transform = ChannelTransform(dual_transformation(size), geometry,
+    arrangement = getattr(settings.camera, "split_arrangement", "up-down")
+    transform = ChannelTransform(dual_transformation(size, arrangement),
+                                 dual_geometry(size, arrangement),
                                  {"source": "smappy simulation"})
     save_channel_transform(path, transform, overwrite=True)
     return Path(path)
@@ -141,6 +141,22 @@ def recipe_calibration(path) -> Optional[Tuple[str, str]]:
     if not settings.optics.calibration:
         return None
     return ("dual" if dual_of(settings) else "single"), settings.optics.calibration
+
+
+def recipe_sample(path):
+    """The focus in the sample a recipe's single-camera spline was drawn for (`calibrate.depth.SampleSettings`,
+    typed), if it was: what *Fit this* hands Spline 3D beside the calibration, so it fits the PSF the frames
+    were made with.  None otherwise."""
+    try:
+        if not is_simulation(path):
+            return None
+        settings = read_recipe(path)
+    except (OSError, ValueError):
+        return None
+    sample = getattr(settings.optics, "sample", None)
+    if not settings.optics.calibration or dual_of(settings) or sample is None or sample.focus != "typed":
+        return None
+    return sample
 
 
 def dual_of(settings) -> Optional[dict]:

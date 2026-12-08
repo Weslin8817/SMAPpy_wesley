@@ -76,6 +76,52 @@ def test_the_line_width_is_on_the_toolbar_and_moves_the_line(app):
     assert bar.line_width.value() == 77.0
 
 
+def test_the_status_line_shows_the_roi_size_and_follows_a_drag(app):
+    """A line ROI is how SMAP's users measure a distance: its length is
+    shown beside the count, and it changes while the line is dragged, not
+    only when the drag ends."""
+    from smappy.gui.render_view import RenderToolBar, RenderView
+
+    session = Session(table())
+    view = RenderView(session)
+    bar = RenderToolBar(view)
+    session.set_roi(Region.line((0, 0), (300, 400), 50.0))
+    assert "in ROI" in bar.counts.text()
+    assert "line ROI: length 500 nm, width 50 nm" in bar.counts.text()
+
+    # mid-drag: the item stretched, the session not told yet
+    view.roi_item.setSize((1000, 50), finish=False)
+    assert "length 1000 nm" in bar.counts.text()
+    assert session.roi.ends()[1][0] == pytest.approx(300)
+
+    session.set_roi(Region.circle((0, 0), 150))
+    assert "circle ROI: diameter 300 nm" in bar.counts.text()
+    session.set_roi(None)
+    assert "ROI" not in bar.counts.text()
+
+
+def test_every_region_says_its_size_in_nm_or_um():
+    assert Region.line((0, 0), (300, 400), 50).size_text() == "length 500 nm, width 50 nm"
+    assert Region.rect(0, 0, 12_000, 800).size_text() == "12.0 x 0.80 µm"
+    assert Region.ellipse((0, 0), 100, 50, 30).size_text() == "200 x 100 nm"
+    square = Region.polygon([(0, 0), (1000, 0), (1000, 1000), (0, 1000)])
+    assert square.size_text() == "area 1.00 µm²"
+
+
+@pytest.mark.parametrize("length, shown", [
+    (523.7, "524 nm"), (17.4, "17 nm"), (12.34, "12.3 nm"), (5.34, "5.3 nm"),
+    (1.2, "1.20 nm"), (0.534, "0.53 nm"), (12_345, "12.3 µm"), (123_456, "123 µm"),
+])
+def test_a_length_has_the_fewest_decimals_that_keep_it_within_3_percent(length, shown):
+    assert Region.line((0, 0), (length, 0), 50).size_text().startswith(f"length {shown},")
+
+
+def test_the_rounding_never_hides_more_than_3_percent():
+    from smappy.regions import readable
+    for v in np.geomspace(0.01, 1e6, 2001):
+        assert abs(float(readable(v)) - v) <= 0.03 * v
+
+
 def test_the_pixel_size_shows_the_zoom_and_typing_one_zooms_to_it(app):
     """SMAP's pixrec: the zoom is a pixel size one can read and type."""
     from smappy.gui.render_view import DEFAULT_PIXEL, RenderToolBar, RenderView
@@ -85,7 +131,8 @@ def test_the_pixel_size_shows_the_zoom_and_typing_one_zooms_to_it(app):
     view.resize(400, 300)
     bar = RenderToolBar(view)
     view.reset()
-    assert bar.pixel.value() == pytest.approx(view.pixel_size(), abs=0.05)  # shown to 0.1 nm
+    assert bar.pixel.value() == pytest.approx(view.pixel_size(), rel=0.03)
+    assert float(bar.pixel.text().split()[0]) == bar.pixel.value()   # as written
 
     centre = view.view.viewRect().center()
     bar.pixel.setValue(4.0)
@@ -94,6 +141,10 @@ def test_the_pixel_size_shows_the_zoom_and_typing_one_zooms_to_it(app):
 
     view.view.scaleBy((2, 2))                  # a zoom moves the number
     assert bar.pixel.value() == pytest.approx(8.0, rel=0.02)
+
+    view.view.scaleBy((0.01, 0.01))            # far in: two digits, not 0.1 nm
+    assert "." in bar.pixel.text() and bar.pixel.value() < 1
+    assert bar.pixel.value() == pytest.approx(0.08, rel=0.05)
 
     bar.zoom_to_default()                      # its right-click menu
     assert view.pixel_size() == pytest.approx(DEFAULT_PIXEL, rel=0.01)

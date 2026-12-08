@@ -53,6 +53,21 @@ def test_tilted_slab_matches_the_cpu_engine():
             assert np.abs(cpu - gpu_).max() < tolerance, (settings, extra)
 
 
+def test_the_ids_table_draws_on_the_gpu_what_it_draws_on_the_cpu():
+    from smappy import lut as luts
+    locs = _table()
+    locs.columns["cluster_id"] = (np.arange(len(locs)) // 50 - 1).astype(np.int64)
+    s = Session(locs)
+    s.set_slab(Slab.from_bounds(100, 900, 100, 700, -150, 150))
+    s.layers[0].state.settings = RenderSettings(color_field="cluster_id")
+    s.layers[0].set_display(DisplaySettings(lut=luts.IDS_LUT, ids_offset=0.4, invert=True))
+    proj = Projection(azimuth=35, elevation=50, pivot=s.slab.center, zoom=5.0)
+    fov = proj.fov(200, 160)
+    cpu = render_3d(s.layers, proj, s.slab, fov)
+    proj.engine = "gpu"
+    assert np.abs(cpu - render_3d(s.layers, proj, s.slab, fov, engine=ENGINE)).max() < 0.02
+
+
 def test_points_mode_draws_something():
     locs = _table(2000)
     s = Session(locs)
@@ -74,14 +89,14 @@ def test_spheres_are_shaded_and_occlude_by_depth():
     assert iy < 100 and ix < 100                          # lit from the upper left
     assert 7000 < (g > 0.05).sum() < 8200                  # a disc of radius 50 px
     # the nearer sphere (larger depth) hides the farther one, whatever the draw order
-    t = luts.get("turbo")
+    t = luts.get("rainbow")
     for zs in ([200.0, -200.0], [-200.0, 200.0]):
         two = Localizations({"x_nm": np.array([500.0, 520.0], np.float32),
                              "y_nm": np.array([500.0, 500.0], np.float32),
                              "z_nm": np.array(zs, np.float32)}, {})
         s2 = Session(two)
         s2.layers[0].state.settings = RenderSettings(color_field="z_nm", color_range=(-200, 200))
-        s2.layers[0].state.display = DisplaySettings(lut="turbo")
+        s2.layers[0].state.display = DisplaySettings(lut="rainbow")
         p2 = Projection(pivot=[510, 500, 0], zoom=2.0, engine="spheres", point_size=100, ssao_strength=0.0)
         mid = render_3d(s2.layers, p2, None, p2.fov(200, 200), engine=ENGINE)[100, 100]
         assert np.abs(mid - t[-1]).sum() < np.abs(mid - t[0]).sum()

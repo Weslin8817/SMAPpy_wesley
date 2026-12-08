@@ -76,8 +76,12 @@ from .plugins.blinking import Blinks, blinks_of, bursts, dark_frames
 LINK_GAP = 3
 #: the trace's windows over the acquisition
 WINDOWS = 50
-#: Picasso's frame analysis: twentieths, and the bounds it rejects at
+#: Picasso's frame analysis: twentieths, and the bounds it rejects at --
+#: a mean frame outside these fractions of the acquisition, or more than
+#: `FRAME_PEAK_MAX` of the localizations in one twentieth
 FRAME_BINS = 20
+FRAME_MEAN_BOUNDS = (0.2, 0.8)
+FRAME_PEAK_MAX = 0.8
 ESTIMATORS = (("ml", "maximum likelihood"), ("cdf", "cumulative fit (Picasso)"))
 
 
@@ -292,7 +296,7 @@ def region_kinetics(frame, blink=None, file=None, link_gap: int = LINK_GAP,
     first = int(frame.min()) if len(frame) else 0
     last = int(frame.max()) if len(frame) else -1
     values = {
-        "n_localizations": int(len(frame)),
+        "n_locs": int(len(frame)),
         "n_events": int(len(events)),
         "locs_per_event": float(events.n.mean()) if len(events) else nan,
         "first_frame": first if len(frame) else nan,

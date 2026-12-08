@@ -8,12 +8,14 @@ the status "stopped".  A plugin that never checks runs to the end.
 """
 from __future__ import annotations
 
+import contextlib
+
 import dataclasses
 import threading
 import traceback
-from typing import Optional, Type
+from typing import List, Optional, Type
 
-from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QElapsedTimer, QObject, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (QCheckBox, QHBoxLayout, QLabel, QMainWindow,
                                QMessageBox, QPlainTextEdit, QPushButton,
@@ -61,7 +63,11 @@ class _Worker(QObject):
             work = getattr(plugin, "run" if self.job == "follow" else self.job)
             # into the diagnostic log: what ran, with what, and the traceback
             # if it failed -- the first thing a bug report is asked for
-            with running(plugin, self.job, settings, n):
+            # a Run is a job, limited by *limit resources* (`resources.job`); a
+            # Preview and a follow-ROI step are answers someone waits for
+            from .. import resources
+            limit = resources.job() if self.job == "run" else contextlib.nullcontext()
+            with running(plugin, self.job, settings, n), limit:
                 result = work(context, settings, **self.kwargs)
             if self.job == "run":
                 from ..plugins import refuse_grouped_table
@@ -72,6 +78,27 @@ class _Worker(QObject):
         except Exception as error:
             self.failed.emit(message_of(error), traceback.format_exc())
 
+
+
+def reveal(widget: QWidget) -> None:
+    """``widget`` brought forward wherever it is: the control window's tab
+    that holds it (`ControlWindow.reveal`), else its own window raised."""
+    from PySide6.QtWidgets import QApplication
+    for top in QApplication.topLevelWidgets():
+        found = getattr(top, "reveal", None)
+        if callable(found) and found(widget):
+            return
+    window = widget.window()
+    window.show()
+    window.raise_()
+    window.activateWindow()
+
+
+def _pop(menu, at) -> None:
+    """A right-click menu shown, and deleted once closed: one is made per
+    click, and kept they piled up as the panel's children."""
+    menu.setAttribute(Qt.WA_DeleteOnClose)
+    menu.popup(at)
 
 class PluginPanel(QWidget):
     # The context is built before the worker exists, so progress cannot go
@@ -106,6 +133,8 @@ class PluginPanel(QWidget):
         self._job = "run"
         # the running run's `Context.stop`, while Run is Stop; None otherwise
         self._stop: Optional[threading.Event] = None
+        # a launcher's buttons, when the section's title bar may hold them
+        self.title_buttons: List[QPushButton] = []
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -130,6 +159,42 @@ class PluginPanel(QWidget):
             button.clicked.connect(lambda _=False, p=part, r=path: self.run_part(p, r))
             target.layout().addWidget(button, 0, Qt.AlignLeft)
             self.part_buttons[part] = button
+        # buttons at the foot of a part opening a window (`Plugin.part_windows`),
+        # three to a row, as many as the control column holds
+        # A chain's are its steps', under the step's key (``fit.model``): at the foot of the key parameters
+        # when the chain asks a field of that part there -- the step itself is folded away under *steps* --
+        # else in the step's part
+        self.part_window_buttons = {}
+        rows = {}
+        keys = plugin_cls.interface() if hasattr(plugin_cls, "interface") else {}
+        for part, label, window in plugin_cls.part_windows:
+            target = self._part_form(part)
+            if not isinstance(target, SettingsForm):
+                continue
+            if any(k.startswith(part + ".") for k in keys):
+                target = self.form.keys_foot
+            column = rows.setdefault(part, [])
+            if not column or column[-1].count() >= 3:
+                column.append(QHBoxLayout())
+                target.layout().addLayout(column[-1])
+            button = QPushButton(label)
+            button.clicked.connect(lambda _=False, w=window, p=part: self.open_window(w, part=p))
+            column[-1].addWidget(button)
+            self.part_window_buttons[label] = button
+        for column in rows.values():
+            for row in column:
+                row.addStretch(1)
+        # the computer shared with an acquisition (`resources`), under a part's *more*:
+        # the switch alone, the profiles are Preferences'
+        self.share_switches = []
+        for part in plugin_cls.share_switch:
+            target = self._part_form(part)
+            if target is None or target.more_section is None:
+                continue
+            from .share_switch import ShareSwitch
+            switch = ShareSwitch()
+            target.more_section.content.layout().addRow(switch)
+            self.share_switches.append(switch)
         # a field that reads the session -- the layers editor offers its
         # columns and copies its layers -- is told which one
         for leaf in self.form.leaves():
@@ -153,6 +218,12 @@ class PluginPanel(QWidget):
         self._notice_window: Optional[str] = None
 
         buttons = QHBoxLayout()
+        # what Run says, and comes back to after a run: a panel that runs
+        # something more particular names it (the per-region steps' *Measure all*)
+        self.run_text, self.run_tip = "Run", ""
+        # the text Run had before a plugin's `FormState.run_label` replaced
+        # it, to go back to when it no longer does
+        self._own_run_text: Optional[str] = None
         self.run_button = QPushButton("Run")
         buttons.addWidget(self.run_button)
         # a preview sits next to Run because it answers the question Run asks:
@@ -192,8 +263,9 @@ class PluginPanel(QWidget):
             self.follow_roi.setToolTip("redraw while the ROI is moved, without "
                                        "touching the session")
             self.follow_roi.toggled.connect(self._on_follow)
-        # the status is where a failure is said, in red (`_on_failed`): it
-        # wraps rather than widening the row, since a message may be long
+        # the status is where a failure is said, in red (`_on_failed`): a row
+        # of its own under the buttons, wrapping -- beside them it had what a
+        # fitter's five controls leave, and a progress line was cut to a word
         self.status = QLabel("")
         self.status.setWordWrap(True)
         self.status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -208,8 +280,7 @@ class PluginPanel(QWidget):
         buttons.addWidget(self.result_button)
         if self.follow_roi is not None:
             buttons.addWidget(self.follow_roi)
-        buttons.addWidget(self.status, 1)
-        buttons.addWidget(self.details_button)
+        buttons.addStretch(1)
         # Five controls at the style's minimum button width (80 px in Fusion)
         # are wider than the control column, and a fitter has all five: the
         # section then scrolled sideways and took its title bar -- the ? and
@@ -221,9 +292,24 @@ class PluginPanel(QWidget):
         if self.preview_frame is not None:
             self.preview_frame.setMinimumWidth(72)
         layout.addLayout(buttons)
+        status_row = QHBoxLayout()
+        status_row.addWidget(self.status, 1)
+        status_row.addWidget(self.details_button, 0, Qt.AlignTop)
+        layout.addLayout(status_row)
         self.output = QPlainTextEdit(readOnly=True, maximumBlockCount=500)
         self.output.setFixedHeight(90)
         layout.addWidget(self.output)
+        # Copy settings / Paste settings on a right-click, wherever the panel
+        # sits -- a tab, a detached section, a window of its own: on the
+        # panel (its labels and empty space pass the click on to it) and in
+        # the output box's own menu, under its Copy and Select All
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.customContextMenuRequested.connect(
+            lambda point: _pop(self.settings_menu(), self.mapToGlobal(point)))
+        self.output.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.output.customContextMenuRequested.connect(
+            lambda point: _pop(self.settings_menu(self.output.createStandardContextMenu()),
+                               self.output.mapToGlobal(point)))
         # F1 anywhere in the panel opens the plugin's page, wherever the panel
         # sits -- a tab, a detached section or a window of its own
         shortcut = QShortcut(QKeySequence.HelpContents, self, self.show_help)
@@ -237,16 +323,25 @@ class PluginPanel(QWidget):
             self.result_button.hide()
             self.output.hide()
             self.run_button.clicked.connect(self.open_window)
-            self.window_buttons = []
-            for label, window in self.plugin.window_buttons:
-                extra = QPushButton(label)
-                extra.setMinimumWidth(
-                    extra.fontMetrics().horizontalAdvance(label) + 20)
-                extra.clicked.connect(lambda _=False, w=window: self.open_window(w))
-                buttons.insertWidget(buttons.indexOf(self.run_button) + 1
-                                     + len(self.window_buttons), extra)
-                self.window_buttons.append(extra)
-            if not dataclasses.fields(plugin_cls.Settings):
+            self.window_buttons = self._window_buttons(buttons)
+            # nothing to set: the buttons can stand in the section's title
+            # bar (`title_buttons`, `CollapsibleSection.put_in_title`)
+            # (a launcher whose settings are its window's, `form_in_window`, as one)
+            nothing = (not dataclasses.fields(plugin_cls.Settings)
+                       or self.plugin.form_in_window)
+            # `Plugin.buttons_in_title`: there too, with the settings still
+            # in the section, which unfolds to them
+            self.title_unfolds = bool(self.plugin.buttons_in_title and not nothing)
+            self.title_buttons = ([self.run_button] + self.window_buttons
+                                  if nothing or self.title_unfolds else [])
+            for button in self.title_buttons if self.title_unfolds else ():
+                button.setToolTip(self.plugin.description)
+            if self.title_unfolds and self.about is not None:
+                # the summary is the title buttons' tooltip: what unfolds is
+                # the settings alone (*Load*'s *columns*), not a grey line
+                # about the buttons above it
+                self.about.hide()
+            if nothing:
                 # nothing to set: the buttons are the panel, one row, and the
                 # summary is their tooltip rather than lines above them
                 self.form.hide()
@@ -256,6 +351,9 @@ class PluginPanel(QWidget):
                         button.setToolTip(self.plugin.description)
         else:
             self.run_button.clicked.connect(self._run_or_stop)
+            # a plugin that runs can open a window with its settings too:
+            # *Save stack*'s *Play*, the player as its preview
+            self.window_buttons = self._window_buttons(buttons)
         self.result_button.clicked.connect(self.show_result)
         self._following = False
         # this panel's run started the session's live table (the "start" it
@@ -265,8 +363,18 @@ class PluginPanel(QWidget):
         self._show_figures = True
         self._live_figures = False
         self._warnings = 0
+        # what the last run's ctx.warn said, for a guide's checks (`gui.guide_panel`)
+        self.run_warnings: List[str] = []
         self._follow_timer = QTimer(self, singleShot=True, interval=120)
         self._follow_timer.timeout.connect(self._follow_step)
+        # A clock beside "running...", every second: a fit's progress line
+        # moves once per block of frames, which on a slow machine or during a
+        # two-colour fit's registration pass is many seconds, and a status
+        # that never changes reads as a hung window (`app._tick` for loading).
+        self._run_clock = QElapsedTimer()
+        self._run_ticker = QTimer(self, interval=1000)
+        self._run_ticker.timeout.connect(self._tick_status)
+        self._status_text = ""
         # the token of a run waiting for the blinks to be merged (`gui.merging`)
         self._merge_wait = None
         self.form.field_changed.connect(self._react)
@@ -276,6 +384,12 @@ class PluginPanel(QWidget):
         self._describe()
         self._enable_parts()
         session.on_change(self._on_session)
+        # a panel destroyed with its tab or window -- not only a chain's,
+        # which `release`s -- stops listening: a deleted panel told of a new
+        # table rebuilt its key parameters in a form Qt had freed, and the
+        # run that made the table reported it as failed (2026-11)
+        listening = self._on_session
+        self.destroyed.connect(lambda *_: session.off_change(listening))
         self._take_saved()
         self.result_widget = self.plugin.create_result_widget(self)
         if self.result_widget is not None:
@@ -287,6 +401,10 @@ class PluginPanel(QWidget):
         self.session.off_change(self._on_session)
 
     def _on_session(self, what: str) -> None:
+        from shiboken6 import isValid
+        if not isValid(self) or not isValid(self.form):
+            self.release()                  # gone without a destroyed signal heard
+            return
         if what in ("locs", "rois", "transformations") \
                 or (what == "roi" and self.plugin.follow_roi):
             # the lists of evaluations; a save says what it would leave out;
@@ -356,6 +474,10 @@ class PluginPanel(QWidget):
 
     def _react(self, path: str) -> None:
         """Let the plugin answer an edit, e.g. fill the camera from the file."""
+        if path == "source.path":
+            # a fitter's movie: what goes with it is looked for beside it (`folders.use_data`)
+            from . import folders
+            folders.use_data(getattr(getattr(self.form.value(), "source", None), "path", ""))
         try:
             updates = self.plugin.react(path, self.form.value())
         except (ValueError, TypeError):
@@ -363,6 +485,46 @@ class PluginPanel(QWidget):
         if updates:
             self.form.set_values(updates)
         self._describe()
+
+    def _settings_owner(self):
+        """The control window this panel belongs to, which knows where the
+        panel is and keeps the clipboard's format (`ControlWindow.copy_panel_settings`)."""
+        widget = self.parentWidget()
+        while widget is not None:
+            if hasattr(widget, "copy_panel_settings"):
+                return widget
+            widget = widget.parentWidget()
+        return None
+
+    def settings_menu(self, menu=None):
+        """``menu`` (a new one if None) with *Copy settings* and *Paste
+        settings* for this panel at its end.  Paste fills this panel only,
+        and is greyed, with the reason as its tooltip, when the clipboard
+        holds no settings of this plugin."""
+        from PySide6.QtWidgets import QMenu
+        if menu is None:
+            menu = QMenu(self)
+        elif menu.actions():
+            menu.addSeparator()
+        menu.setToolTipsVisible(True)
+        copy = menu.addAction("Copy settings")
+        paste = menu.addAction("Paste settings")
+        owner = self._settings_owner()
+        if owner is None:                      # a panel outside the GUI's windows
+            copy.setEnabled(False)
+            paste.setEnabled(False)
+            return menu
+        copy.triggered.connect(lambda: owner.copy_panel_settings(self))
+        why = owner.cannot_paste_into(self)
+        paste.setEnabled(why is None)
+        paste.setToolTip(why or "")
+        paste.triggered.connect(lambda: owner.paste_into_panel(self))
+        if hasattr(owner, "add_panel_to_batch"):
+            batch = menu.addAction("Add to batch")
+            batch.setToolTip("this plugin with these settings, as a step at the end of the batch "
+                             "window's chain (a chain: its steps)")
+            batch.triggered.connect(lambda: owner.add_panel_to_batch(self))
+        return menu
 
     def refresh_derived(self) -> None:
         """Read again what the plugin works out from outside the form -- the
@@ -380,12 +542,22 @@ class PluginPanel(QWidget):
         worth an error in a field the user has not finished typing.  A part
         that is empty leaves what the form shows as it is.
         """
-        from ..plugins import FormState
+        from ..plugins import FormState, layer_field_state
         try:
-            state = self.plugin.describe(
-                self.session.context(grouping=self.plugin.grouping), self.form.value())
+            ctx = self.session.context(grouping=self.plugin.grouping)
+            state = self.plugin.describe(ctx, self.form.value())
         except Exception:
-            state = FormState()
+            ctx, state = None, FormState()
+        try:
+            # a *layer* field: shown only while several layers could be meant
+            # (`layer_param`), the plugin's own word on it winning
+            own = layer_field_state(ctx, self.plugin.specs())
+            for name, shown in own.shown.items():
+                state.shown.setdefault(name, shown)
+            for name, choices in own.choices.items():
+                state.choices.setdefault(name, choices)
+        except Exception:
+            pass
         # the key parameters first: their copies take the hints too
         self.form.set_keys(state.keys)
         if state.hints:
@@ -398,7 +570,21 @@ class PluginPanel(QWidget):
             self.form.set_titles(state.titles)
         if state.shown:
             self.form.set_shown(state.shown)
+        self._label_run(state.run_label)
         self._show_notice(state.notice)
+
+    def _label_run(self, label: str) -> None:
+        """Run says what the plugin says a click will do (`FormState.run_label`),
+        or its own text again; never while a run holds the button as Stop."""
+        if label and self._own_run_text is None:
+            self._own_run_text = self.run_text
+        elif not label and self._own_run_text is not None:
+            label, self._own_run_text = self._own_run_text, None
+        if not label or label == self.run_text:
+            return
+        self.run_text = label
+        if self._stop is None and not self.plugin.window:
+            self.run_button.setText(label)
 
     def _shapes_drawn(self, field: str, shapes) -> None:
         """Shapes drawn on a preview's figure (`ShapeEdit`), into the form:
@@ -463,10 +649,12 @@ class PluginPanel(QWidget):
             # a line of its own that progress does not overwrite: the next
             # progress line goes below it
             self._warnings += 1
+            self.run_warnings.append(str(payload))
             self.output.appendPlainText(f"warning: {payload}")
             self._progress_lines = 0
-            self.status.setText(f"running... ({self._warnings} warning"
-                                f"{'s' if self._warnings > 1 else ''})")
+            self._status_text = (f"running... ({self._warnings} warning"
+                                 f"{'s' if self._warnings > 1 else ''})")
+            self._tick_status()
             self.status.setStyleSheet(WARNING_STYLE)
         elif event == "start":
             # owned first: a window listening to the session can raise inside
@@ -477,7 +665,7 @@ class PluginPanel(QWidget):
         elif event == "block":
             self.session.append(payload)
         elif event == "tags":
-            # the image tags so far, where *Plot image tags* and a saved
+            # the image tags so far, where *Time Course* and a saved
             # table look for them (`Session.set_live_metadata`)
             from ..frametags import KEY
             if self._owns_live:
@@ -489,21 +677,20 @@ class PluginPanel(QWidget):
         """Figures a run draws while it goes (``("plots", {name: draw})``,
         the fit's image tags), in the window its result will be shown in.
 
-        Opened without the focus, and redrawn in place: the fit hands them
-        on every few seconds, and the final result's figures of the same
-        names replace them there (`_on_done`).
+        Redrawn in place, and only in a window already open: the fit hands
+        them on every few seconds, and a window opened (or reopened after
+        being closed) on each of those came to the front over whatever one
+        was looking at, the picture of the fit included (2026-11).  So they
+        are drawn when the fit ends (`_on_done`), and live only where the
+        window from an earlier run is still open, left where it is.
         """
         from ..plugins import _as_plot
-        from .figures import ResultWindow
         figures = [_as_plot(draw, name) for name, draw in plots.items()]
         if not figures:
             return
-        if self._window is None:
-            self._window = ResultWindow(self.plugin.name, self)
-        if not self._window.isVisible():
-            self._window.show()
-        self._window.show_plots(figures, "running")
-        self._live_figures = True
+        self._live_figures = True          # the final ones shown, unasked too
+        if self._window is not None and self._window.isVisible():
+            self._window.show_plots(figures, "running")
 
     def preview(self) -> None:
         """The work, shown and thrown away."""
@@ -512,7 +699,13 @@ class PluginPanel(QWidget):
         self._start("preview", "previewing...", **extra)
 
     def run(self) -> None:
-        self._start("run", "running...")
+        if self._start("run", "running...") and self.plugin.path:
+            # what a step list's *add...* offers on a right click
+            from .. import config
+            try:
+                config.remember_plugin(self.plugin.path)
+            except OSError:
+                pass                         # an unwritable config costs the list only
 
     def run_asked(self) -> bool:
         """Run, its questions already put to the user by whoever starts it --
@@ -564,23 +757,64 @@ class PluginPanel(QWidget):
         self._stop.set()
         self.run_button.setText("stopping…")
         self.run_button.setEnabled(False)
-        self.status.setText("stopping...")
+        self._status_text = "stopping..."
+        self._tick_status()
 
-    def open_window(self, window: Optional[str] = None) -> None:
+    def _window_buttons(self, row) -> list:
+        """A button per `Plugin.window_buttons`, after *Run* or *Open* in ``row``."""
+        made = []
+        for label, window in self.plugin.window_buttons:
+            extra = QPushButton(label)
+            extra.setMinimumWidth(extra.fontMetrics().horizontalAdvance(label) + 20)
+            extra.clicked.connect(lambda _=False, w=window: self.open_window(w))
+            row.insertWidget(row.indexOf(self.run_button) + 1 + len(made), extra)
+            made.append(extra)
+        return made
+
+    def _part_form(self, part: str):
+        """The form of a part by its dotted name (``model``, a chain step's ``fit.model``); None if none."""
+        target = self.form
+        for name in part.split("."):
+            target = getattr(target, "fields", {}).get(name)
+            if not isinstance(target, SettingsForm):
+                return None
+        return target
+
+    def open_window(self, window: Optional[str] = None, part: str = "") -> None:
         """Hand the settings to the window the plugin names (`Plugin.window`,
-        or one of its `window_buttons`)."""
+        or one of its `window_buttons`, `part_windows`).  A chain step's part
+        (``fit.model``) hands that step's settings, and a window that sets
+        fields (``sets_values``) sets them in that step."""
         window = window or self.plugin.window
         try:
             settings = self.form.value()
         except ValueError as e:
             self.status.setText(str(e))
             return
+        step = part.rsplit(".", 1)[0] + "." if part.count(".") else ""
+        for name in step.split(".")[:-1]:
+            settings = getattr(settings, name)
         opener = self.session.window_openers.get(window)
         if opener is None:
             self.status.setText(f"no {window} window in this program")
+            if not self.isVisible():
+                # the buttons are in the title bar and the status with the
+                # panel, which is never shown: said where it is seen
+                QMessageBox.warning(self, self.plugin.name, self.status.text())
             return
         self.status.setText("")
-        opener(settings, **self._reply_to(opener))
+        extra = self._reply_to(opener, foreign=bool(step))
+        if getattr(opener, "sets_values", False):
+            extra["set_values"] = lambda values, at=step: self.set_values_from_window(
+                {at + k: v for k, v in values.items()})
+        opener(settings, **extra)
+
+    def set_values_from_window(self, values: dict) -> None:
+        """Fields set by a window this panel opened (``sets_values``: the trained model *Use this model*
+        chose), as an edit would set them: a run, the workspace and a chain then take them."""
+        self.form.set_values(values)
+        self.form.changed.emit()
+        self._describe()
 
     def start_run(self, ask: bool = True, **context) -> bool:
         """Run with the form's settings; whether the run started.
@@ -618,6 +852,10 @@ class PluginPanel(QWidget):
             return False
         if job == "run" and ask:
             go, chosen = self._preflight(settings)
+            if go and part is None:
+                # a file already there is asked about at Run, not only when picked in the
+                # dialog: a typed path, a fit's own <movie>_locs.hdf5 (`overwrite`)
+                go, chosen = self._ask_overwrite(chosen)
             if not go:
                 return False
             if chosen is not settings:
@@ -737,11 +975,16 @@ class PluginPanel(QWidget):
                                        "done so far (a plugin that does not "
                                        "check runs to the end)")
             self.run_button.setEnabled(True)
-        self.status.setText(message)
+        self._status_text = message
+        if stop is not None:                # a run: previews are over in a moment
+            self._run_clock.start()
+            self._run_ticker.start()
+        self._tick_status()
         self.status.setStyleSheet("")
         self.status.setToolTip("")
         self.details_button.hide()
         self._warnings = 0
+        self.run_warnings = []
         self._progress_lines = 0
         self._thread = QThread()
         # Qt's default thread stack (512 kB on macOS) is too small for HDF5 and
@@ -755,8 +998,41 @@ class PluginPanel(QWidget):
         self._worker.stopped.connect(self._on_stopped)
         for sig in (self._worker.done, self._worker.failed, self._worker.stopped):
             sig.connect(self._thread.quit)
+        if job != "follow":
+            # said in the control window's status bar too (`gui.activity`):
+            # this panel may be folded or on another tab.  Ended when the
+            # thread is, whichever way the run ended.  A Preview too (a
+            # fitter's takes seconds), but not a follow-ROI step, many a second
+            from .activity import while_running
+            while_running(self._thread, self._runner.name
+                          + (": preview" if job == "preview" else ""))
         self._thread.start()
         return True
+
+    def _ask_overwrite(self, settings):
+        """Overwrite a file the run would replace, keep it under a new name, or cancel:
+        ``(go, settings)``.  What the run then writes is this session's, and is not asked about
+        again (`overwrite.remember_run`)."""
+        from .. import overwrite
+        try:
+            context = self.session.context(grouping=self._runner.grouping)
+            question = overwrite.question(self._runner, context, settings, self.session)
+        except Exception as e:                  # never what stops the run
+            self.output.appendPlainText(f"(could not check the files it writes: {e})")
+            return True, settings
+        if question is not None:
+            chosen = self.ask_choice(f"{self._runner.name}: the file exists", question)
+            if chosen is None:
+                return self._not_run()
+            if chosen.settings is not None:
+                self.output.appendPlainText(f"chose: {chosen.label}")
+                settings = chosen.settings
+            else:
+                self.output.appendPlainText("overwriting: " + ", ".join(
+                    p.name for _, p in overwrite.existing(self._runner, context, settings,
+                                                          self.session)))
+        overwrite.remember_run(self._runner, context, settings, self.session)
+        return True, settings
 
     def _preflight(self, settings):
         """Ask the plugin whether this run wants agreeing to first.
@@ -938,13 +1214,22 @@ class PluginPanel(QWidget):
         return [b for b in (self.run_button, self.preview_button) if b is not None] \
             + list(self.part_buttons.values())
 
+    def _tick_status(self) -> None:
+        """The status of a run in progress, with how long it has run."""
+        if not self._run_ticker.isActive():
+            self.status.setText(self._status_text)
+            return
+        seconds = self._run_clock.elapsed() // 1000
+        self.status.setText(f"{self._status_text} {seconds // 60}:{seconds % 60:02d}")
+
     def _release_buttons(self) -> bool:
         """Run is Run again and the buttons take clicks; whether Stop had
         been pressed."""
+        self._run_ticker.stop()
         stop, self._stop = self._stop, None
         if stop is not None:                 # a run, not a preview
-            self.run_button.setText("Run")
-            self.run_button.setToolTip("")
+            self.run_button.setText(self.run_text)
+            self.run_button.setToolTip(self.run_tip)
         for button in self._buttons():
             button.setEnabled(True)
         self._enable_parts()
@@ -1003,6 +1288,12 @@ class PluginPanel(QWidget):
         else:
             self.status.setText("following ROI" if following
                                 else "stopped" if stopped else "done")
+        if refused is not None:
+            self._report("warnings", refused, count=1)
+        elif self._warnings:
+            self._report("warnings", "\n".join(self.run_warnings), count=self._warnings)
+        else:
+            self._report("stopped" if stopped else "done", result.text or "")
         if not following and self.plugin.text_window and result.text:
             self.show_text()          # a log: not something to scroll through
                                       # a four-line slot (`Plugin.text_window`)
@@ -1048,6 +1339,7 @@ class PluginPanel(QWidget):
         self.status.setStyleSheet(ERROR_STYLE)
         self._failure = (message, text)
         self.details_button.show()
+        self._report("failed", message, traceback_text=text)
         self.ended.emit("failed", text)
 
     def show_details(self) -> None:
@@ -1072,7 +1364,37 @@ class PluginPanel(QWidget):
         self.output.appendPlainText(text or "stopped")
         self.status.setText("stopped")
         self.status.setStyleSheet("")
+        self._report("stopped", text or "")
         self.ended.emit("stopped", text)
+
+    def _report(self, state: str, detail: str = "", count: int = 0,
+                traceback_text: str = "") -> None:
+        """How a Run ended, into the control window's mark (`activity.finish`):
+        a Run is a proper action, a Preview and a follow-ROI step are not, so
+        they never replace the last outcome.  Opening it brings this panel
+        forward -- and a failure's details -- or, the panel gone (its tab
+        rebuilt), the details on their own."""
+        if self._job != "run":
+            return
+        import weakref
+
+        from .activity import activity
+        me = weakref.ref(self)
+        name = self._runner.name or self.plugin.name or self.plugin.path
+
+        def open_it():
+            from shiboken6 import isValid
+            panel = me()
+            if panel is not None and isValid(panel):
+                reveal(panel)
+                if state == "failed":
+                    panel.show_details()
+            elif traceback_text:
+                from .errors import details_window
+                return details_window(None, f"{name}: failed", detail, traceback_text)
+            return None
+        seconds = self._run_clock.elapsed() // 1000 if self._run_clock.isValid() else 0
+        activity().finish(name, state, seconds, detail, open_it, count)
 
     def show_result(self) -> None:
         """The figures if the run drew any, else what it reported."""

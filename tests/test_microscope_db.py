@@ -20,7 +20,7 @@ from smappy.microscope_db import (FROM_NAME, Channel, Device, Follows, Microscop
 # M2 with the iXon, 2026-08-29: the bead stacks, and the TIRF movie of the same
 # afternoon, which differs from them in one device -- the cylindrical lens
 M2_BEADS = {
-    "Focus-lock-Serial ID": "iBEAM-SMART-785-S-A3-13644",
+    "Focus-lock-Serial ID": "iBEAM-SMART-785-S-A3-13644", "Luxx638-Serial Number": "1311-08",
     "Core-Camera": "Andor", "Andor-Camera": "| iXon Ultra | DU897_BV | 8172 |",
     "Andor-Output_Amplifier": "Electron Multiplying", "Andor-Pre-Amp-Gain": "Gain 1",
     "Andor-ReadoutMode": "10.000 MHz", "Andor-Gain": "25",
@@ -397,7 +397,7 @@ def test_the_users_pixel_still_wins_over_the_microscope():
 
 def test_a_file_no_microscope_recognises_keeps_the_files_pixel():
     from smappy.io.tiff import resolve_camera
-    tags = {k: v for k, v in M2_BEADS.items() if k != "Focus-lock-Serial ID"}
+    tags = {k: v for k, v in M2_BEADS.items() if k != "Luxx638-Serial Number"}
     found = resolve_camera(a_file(tags))
     assert found.microscope is None
     assert found.values["pixelsize_um"] == 0.127
@@ -464,15 +464,17 @@ def test_dual_colour_puts_the_arm_on_the_main_half_first():
     from smappy.calibrate.pupil import OpticsSettings
     tags = dict(M2_BEADS, **{"Servos-Position0": "20000", "Thorlabs ELL9-Label": "Position 3"})
     camera = camera_of(tags)                     # transmitted 676/37 on the right, reflected 600/60 left
-    auto = OpticsSettings().resolved(camera, 2)  # auto: the left half is the main channel
-    assert auto["wavelengths"] == [600.0, 676.0]
-    assert OpticsSettings().resolved(camera, 2, main="right")["wavelengths"] == [676.0, 600.0]
-    assert OpticsSettings().hints(camera, 2)["wavelength2_nm"] == 676.0
+    # auto: the microscope's main channel, its first arm, the transmitted one -- as the dual
+    # calibration takes it (`dual.resolve_arrangement`); it was the left half's, the reflected
+    auto = OpticsSettings().resolved(camera, 2)
+    assert auto["wavelengths"] == [676.0, 600.0]
+    assert OpticsSettings().resolved(camera, 2, main="left")["wavelengths"] == [600.0, 676.0]
+    assert OpticsSettings().hints(camera, 2)["wavelength2_nm"] == 600.0
 
 
 def test_without_a_microscope_the_na_and_emission_must_be_typed():
     from smappy.calibrate.pupil import OpticsSettings
-    tags = {k: v for k, v in M2_BEADS.items() if k != "Focus-lock-Serial ID"}
+    tags = {k: v for k, v in M2_BEADS.items() if k != "Luxx638-Serial Number"}
     camera = camera_of(tags)
     assert OpticsSettings().missing(camera) == ["NA", "emission"]
     assert OpticsSettings(NA=1.43, wavelength_nm=670.0).missing(camera) == []
@@ -519,10 +521,180 @@ def test_an_arm_without_a_wavelength_is_missing_not_the_others():
     # dichroic's, which nothing records
     tags = dict(M2_BEADS, **{"Servos-Position3": "57000", "Thorlabs ELL9-Label": "Position 1"})
     camera = camera_of(tags)
-    assert OpticsSettings().resolved(camera, 2)["wavelengths"] == [676.0, None]
-    assert OpticsSettings().missing(camera, 2) == ["emission, 2nd"]
-    assert OpticsSettings(wavelength2_nm=700.0).missing(camera, 2) == []
+    # the main channel the transmitted arm, whose slider is the empty one
+    assert OpticsSettings().resolved(camera, 2)["wavelengths"] == [None, 676.0]
+    assert OpticsSettings().missing(camera, 2) == ["emission"]
+    assert OpticsSettings(wavelength_nm=700.0).missing(camera, 2) == []
+    # with the reflected arm chosen as the main channel, the 2nd is the missing one
+    assert OpticsSettings().missing(camera, 2, main="left") == ["emission, 2nd"]
     # a microscope with no second arm: the same light on both halves
     one_arm = camera_of(M5_BEADS)
     one_arm.microscope["channels"] = one_arm.microscope["channels"][:1]
     assert OpticsSettings().resolved(one_arm, 2)["wavelengths"] == [685.0, 685.0]
+
+
+# ------------------------------------------- the objective, the filters, the arrangement (2026-11)
+
+def test_the_objective_section_gives_the_na_and_wins_over_an_older_entrys_parameters():
+    entry = Microscope(name="scope", parameters={"NA": 1.3, "n_immersion": 1.33},
+                       objective={"name": "Olympus 100x NA1.50", "NA": 1.5, "immersion": "oil",
+                                  "n_immersion": 1.518})
+    found = entry.resolve({})
+    assert found.values["NA"] == 1.5 and found.values["n_immersion"] == 1.518
+    assert found.values["objective"] == "Olympus 100x NA1.50" and found.values["immersion"] == "oil"
+    assert found.sources["NA"].kind == "fixed"
+    # an entry from before the section still reads its parameters
+    assert Microscope(name="old", parameters={"NA": 1.3}).resolve({}).values["NA"] == 1.3
+    assert Microscope.from_dict(entry.to_dict()).objective == entry.objective
+
+
+def test_a_filter_whose_name_is_not_its_band_takes_the_band_typed_for_it():
+    wheel = Device(name="wheel", tags=["Wheel-State"], states={"676/37": "0", "665LP": "1", "Empty": "2"})
+    entry = Microscope(name="scope", devices={"wheel": wheel},
+                       parameters={"wavelength_nm": {"device": "wheel", "values": FROM_NAME}},
+                       filters={"665LP": {"band_nm": [665, 715]}})
+    assert entry.resolve({"Wheel-State": "0"}).values["wavelength_nm"] == 676       # the name
+    assert entry.resolve({"Wheel-State": "1"}).values["wavelength_nm"] == 690       # the band's centre
+    empty = entry.resolve({"Wheel-State": "2"})
+    assert empty.values["wavelength_nm"] is None and "no band typed" in empty.sources["wavelength_nm"].detail
+
+
+def test_a_kept_pupil_is_told_apart_by_the_colour_not_the_filter():
+    assert [microscope_db.colour_of(w) for w in (452, 525, 600, 676, 700, None)] == \
+        ["blue", "green", "red", "far red", "far red", ""]
+    entry = Microscope(name="scope", devices={"3D lens": lens()},
+                       parameters={"modality": {"device": "3D lens",
+                                                "values": {"in": "astigmatic", "out": "2D"}}})
+    assert entry.pupil_key({"3D lens": "in"}, 676) == "3D lens: in · far red"
+    entry.pupils = {"3D lens: in · red": {"kind": "minimal", "gamma": 0.2},
+                    "3D lens: in": {"kind": "minimal", "gamma": 0.3}}
+    assert entry.pupil_for({"3D lens": "in"}, 600)["gamma"] == 0.2
+    assert entry.pupil_for({"3D lens": "in"}, 700)["gamma"] == 0.3      # kept before colours were
+    assert entry.pupil_for({"3D lens": "out"}, 600) is None
+
+
+def test_m2s_split_is_its_arms_the_transmitted_one_main_on_the_right_the_reflected_mirrored():
+    m2 = microscope_db.database(reload=True).get("M2")
+    assert m2.arrangement() == {"layout": "right-left mirrored", "mirrored": True,
+                                "main_channel": "right", "mirrors": {"right": "", "left": "x"}}
+    layout = m2.split_layout((0, 0, 512, 512))
+    assert layout.regions == [(256, 0, 256, 512), (0, 0, 256, 512)]
+    assert layout.flips == [(False, False), (True, False)]
+    # a camera ROI: the frame's middle, on the chip
+    assert m2.split_layout((100, 50, 300, 200)).regions == [(250, 50, 150, 200), (100, 50, 150, 200)]
+    found = microscope_db.database().resolve(M2_BEADS, channels=2)
+    assert [(c.name, c.side, c.mirror) for c in found.channels] == [
+        ("transmitted", "right", ""), ("reflected", "left", "x")]
+    assert found.values["objective"] == "Leica 160x NA1.43"
+
+
+def test_the_arms_regions_are_where_the_split_lies_whatever_the_frame_and_say_their_sides():
+    m2 = microscope_db.database(reload=True).get("M2")
+    transmitted, reflected = m2.channels
+    transmitted.region, reflected.region = {"iXon 1": [240, 0, 272, 512]}, [0, 0, 236, 512]
+    for roi in ((0, 0, 512, 512), (100, 0, 300, 512)):         # the frame does not move them
+        assert m2.split_layout(roi).regions == [(240, 0, 272, 512), (0, 0, 236, 512)]
+    # without sides, the regions say them
+    transmitted.side = reflected.side = ""
+    assert m2.arrangement()["main_channel"] == "right"
+    assert m2.arrangement()["regions"] == {"right": [240, 0, 272, 512], "left": [0, 0, 236, 512]}
+    # a side that contradicts its region is refused, not resolved one way or the other
+    transmitted.side = "left"
+    with pytest.raises(ValueError, match="by its region"):
+        m2.arrangement()
+    # a version holds them: the arrangement as it stood
+    transmitted.side = ""
+    m2.versions = [{"until": "2026-10-01", "main_channel": "reflected", "channels": {
+        "transmitted": {"filter": "Channel 1 (transmitted)", "region": [256, 0, 256, 512]},
+        "reflected": {"filter": "Channel 2 (reflected)", "region": [0, 0, 256, 512],
+                      "mirror": "x"}}}]
+    before = m2.as_of(datetime.date(2026, 9, 1))
+    assert before.arrangement()["main_channel"] == "left"
+    assert before.split_layout((0, 0, 512, 512)).regions == [(0, 0, 256, 512), (256, 0, 256, 512)]
+
+
+def test_the_fitters_cut_the_channels_at_the_arms_regions_and_read_a_typed_split_only_without():
+    from smappy.calibrate.dual import ArrangementSettings, chip_channels
+    from smappy.plugins.fit import ChannelsSettings
+    m2 = microscope_db.database(reload=True).get("M2")
+    m2.channels[0].region, m2.channels[1].region = [240, 0, 272, 512], [0, 0, 236, 512]
+    for typed in (None, 300):                                 # the entry's regions win
+        told, chip = chip_channels(ArrangementSettings(split_position=typed), (0, 0, 512, 512), m2)
+        assert chip.regions == [(240, 0, 272, 512), (0, 0, 236, 512)]
+        assert chip.flips == [(False, False), (True, False)] and told.main_channel == "right"
+    # a layout chosen by hand is not the entry's: its split is the typed one, else the middle
+    chosen = ChannelsSettings(split="two channels", layout="right-left", main_channel="left",
+                              split_position=300)
+    _, chip = chip_channels(chosen, (0, 0, 512, 512), m2)
+    assert chip.regions == [(0, 0, 300, 512), (300, 0, 212, 512)]
+
+
+def test_the_main_channel_is_swapped_on_the_microscopes_layout_keeping_its_regions():
+    """The dye registered onto is chosen per experiment: the other half as main, at the entry's
+    regions and mirror, without choosing the layout by hand (2026-11)."""
+    from smappy.calibrate.dual import ArrangementSettings, chip_channels, resolve_arrangement
+    m2 = microscope_db.database(reload=True).get("M2")
+    m2.channels[0].region, m2.channels[1].region = [240, 0, 272, 512], [0, 0, 236, 512]
+    told, chip = chip_channels(ArrangementSettings(main_channel="left"), (0, 0, 512, 512), m2)
+    assert told.layout == "right-left mirrored" and told.main_channel == "left"
+    assert chip.regions == [(0, 0, 236, 512), (240, 0, 272, 512)]
+    assert chip.flips == [(False, False), (True, False)]       # still mirrored against each other
+    # the microscope's is its transmitted arm; a half off the layout's axis is refused by name
+    assert resolve_arrangement(ArrangementSettings(), m2).main_channel == "right"
+    with pytest.raises(ValueError, match="microscope's entry splits the chip right-left"):
+        resolve_arrangement(ArrangementSettings(main_channel="upper"), m2)
+
+
+def test_an_entry_from_before_the_arms_said_the_split_reads_its_mirror_and_warns_of_its_split():
+    raw = microscope_db.database(reload=True).get("M5").to_dict()
+    raw["layout"] = "right-left mirrored"
+    raw["channels"]["reflected"].pop("mirror")
+    raw["split_position"] = 256
+    with pytest.warns(UserWarning, match="give the arms their regions"):
+        entry = Microscope.from_dict(raw)
+    assert entry.layout == "right-left" and entry.channels[1].mirror == "x"
+    assert "split_position" not in entry.to_dict()
+
+
+def test_m5_and_m6_know_their_layout_before_their_arms_sides():
+    db = microscope_db.database(reload=True)
+    assert db.get("M5").objective == {"name": "Olympus 100x NA1.50", "NA": 1.5, "immersion": "oil",
+                                      "n_immersion": 1.518}
+    assert db.get("M6").objective["name"] == "Olympus 100x NA1.49" and db.get("M6").objective["NA"] == 1.49
+    for name in ("M5", "M6"):
+        entry = db.get(name)
+        assert entry.layout == "right-left"                        # the axis; the mirror the arm's
+        assert entry.arrangement()["layout"] == "right-left mirrored"
+        assert entry.arrangement()["main_channel"] == "left"      # as a dual calibration's auto
+        assert entry.split_layout((0, 0, 1000, 300)).flips == [(False, False), (True, False)]
+
+
+M6_MOVIE = {
+    "Core-Camera": "HamamatsuHam_DCAM", "iChrome-MLE-Laser 1: 1. Enable": "1",
+    "Thorlabs ELL20-Position (um)": "44317", "Thorlabs ELL17-Position (um)": "19040",
+    "Thorlabs ELL6-State": "1", "transmitted_ Filter Wheel-2-State": "2",
+    "reflected_ Filter Wheel-State": "3", "StartTime": "2026-11-04 10:00:00.000 +0100",
+}
+
+
+def test_m6_is_chosen_by_hand_and_reads_its_own_devices():
+    db = microscope_db.database(reload=True)
+    assert db.resolve(M6_MOVIE).microscope is None                  # nothing identifies it yet
+    found = db.resolve(M6_MOVIE, microscope="M6", camera="Fusion BT 2", channels=2)
+    states = found.state_names()
+    assert states["3D"] == "on" and states["TIRF"] == "on" and states["laser 640"] == "on"
+    assert [(c.name, c.wavelength_nm) for c in found.channels] == [("transmitted", 676.0),
+                                                                    ("reflected", 700.0)]
+    camera = camera_db.database(reload=True).get("Fusion BT 2")
+    assert camera is not None and camera.parameters["pixelsize_um"].fixed == [0.102, 0.108]
+
+
+def test_the_shipped_m2_is_recognised_before_and_after_its_focus_lock_laser_was_exchanged():
+    """M2 is recognised by its Luxx 638's serial, which every file of 2026 records; the focus-lock
+    laser it was recognised by was exchanged in November 2026 and the files stopped matching."""
+    from smappy.microscope_db import database
+    before = dict(M2_BEADS)
+    after = dict(M2_BEADS, **{"Focus-lock-Serial ID": "iBEAM-SMART-785-S-A3-13738",
+                              "StartTime": "2026-11-06 17:28:02.385 +0100"})
+    for tags in (before, after, M2_EVOLVE):
+        assert database().identify(tags).name == "M2"

@@ -44,6 +44,69 @@ BSD 3-Clause licensed as smappy is, Copyright (c) 2026 uiPSF contributors.
 `src/uipsf/LICENSE` carries its notice and ships with it.  It needs PyTorch,
 the extra `smappy-smlm[uipsf]`.
 
+## Included: decode_smlm (DECODE, GPL-3.0)
+
+`src/decode_smlm/` and `tests/decode_tests/` are a port of
+[DECODE](https://github.com/TuragaLab/DECODE) v0.10.2 (Speiser, Müller et al., *Nat. Methods*
+2021, [doi:10.1038/s41592-021-01236-x](https://doi.org/10.1038/s41592-021-01236-x)) to current
+PyTorch, begun as verbatim copies of its modules and tests.  DECODE is licensed under the **GNU
+General Public License, version 3**: `src/decode_smlm/LICENSE.txt` is its licence and
+`src/decode_smlm/NOTICE.md` says which version, commit and authors.  Unlike the rest of
+smappy, these files are GPL-3.0 until relicensed.  It needs PyTorch, the extra
+`smappy-smlm[decode]`.
+
+## Ported: Picasso (MIT)
+
+Parts of SMAPpy's DNA-PAINT analysis are ports of algorithms of
+[Picasso](https://github.com/jungmannlab/picasso) (Schnitzbauer et al.,
+*Nat. Protoc.* 2017, [doi:10.1038/nprot.2017.024](https://doi.org/10.1038/nprot.2017.024)),
+Copyright (c) 2016-2026 Jungmann Lab, MPI of Biochemistry, MIT licensed.  Nothing
+of Picasso is imported or vendored: each algorithm is written again in SMAPpy's
+modules, keeping Picasso's constants and decisions, and each module's docstring
+names the Picasso functions it follows and says where it departs from them.
+Picasso's licence is `src/smappy/data/licenses/picasso.txt`, which **ships
+inside every wheel and source distribution**.  The ports, as of this writing:
+
+* `smappy/binding_kinetics.py` -- pick kinetics, dark times, qPAINT and the
+  clusterer's frame analysis (`postprocess.pick_kinetics`, `pick_properties`,
+  `lib.fit_cum_exp`, `clusterer._frame_analysis`);
+* `smappy/segmentation.py` -- *pick similar* (`postprocess.pick_similar`), as
+  *Segment regions*' *like examples*;
+* `smappy/plugins/clusters.py` -- the SMLM clusterer's local maxima
+  (`clusterer._cluster`) and its frame analysis as a cluster filter;
+* `smappy/molecules.py` -- RESI's cluster centres
+  (`clusterer.find_cluster_centers`) and G5M (`g5m.py`: the constrained
+  Gaussian mixture, its Sparrow test, BIC search, p-value and post-filter;
+  itself derived from scikit-learn's GaussianMixture, BSD-3-Clause), as
+  *Molecular mapping*;
+* `smappy/spinna.py` -- SPINNA (`spinna.generate_N_structures`,
+  `StructureSimulator`, `get_NN_dist`, `NND_score`, `SPINNA.fit_stoichiometry`,
+  `fit_coarse_to_fine`, `_run_bootstrap`, `fit_le`, `get_le_from_props`), as
+  *SPINNA*;
+* `smappy/fiducials.py` -- drift from picked DNA origami
+  (`postprocess.undrift_from_fiducials`, `_undrift_from_picked_coordinate`),
+  as *Fiducials*' *markers* = structures, fitted with one spline and an
+  offset per marker rather than averaged frame by frame;
+* `smappy/group.py` -- binding-event cores (`postprocess.select_binding_event_cores`,
+  Steen et al. 2024), as *Remove Localizations*' region *binding-event edges*;
+* `smappy/io/picasso.py` -- Picasso's HDF5 localization files, read and
+  written, a linked table's `len` and `n` and the metadata list kept (a
+  file format, not code).
+
+The plan is `docs/dna-paint.md`; each method's own paper is cited on its
+plugin's page.
+
+## Ported: BNP-Step (MIT)
+
+`smappy/bnp_steps.py` is a port of the Gibbs sampler of
+[BNP-Step](https://github.com/LabPresse/bnp-step) (Rojewski et al.,
+*Biophys. J.* 2024, [doi:10.1016/j.bpj.2024.01.008](https://doi.org/10.1016/j.bpj.2024.01.008)),
+Copyright (c) 2026 Pressé Lab, MIT licensed (LICENSE at 67c20ae): the same
+model and conditional draws, written again over prefix sums and batched
+over traces from the code at c8c6621 (the module's docstring says where it
+departs).  Its licence is `src/smappy/data/licenses/bnp-step.txt`, which
+**ships inside every wheel and source distribution**.
+
 ## Dependencies
 
 Dependencies are separate works and remain subject to their own licenses. They

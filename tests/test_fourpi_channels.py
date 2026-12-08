@@ -239,6 +239,40 @@ def test_v1s_in_situ_model_has_its_phase_rising_with_z():
     assert np.mean(1 - found.probability) < 0.05
 
 
+def test_two_candidates_on_one_molecule_found_on_the_sum_are_fitted_once(cal):
+    """Every molecule found twice, a second candidate 2 px beside the first -- what a long astigmatic
+    spot's two ends or a side lobe give the sum: both boxes hold the spot and both fits end on it, and
+    the engine keeps one of them, as the single-channel one does (`pipeline.one_per_molecule`)."""
+    from smappy.detect import Candidates
+    from smappy.metadata import CameraMetadata
+    from smappy.multichannel import MultiChannelEngine
+    from smappy.pipeline import FitSettings
+    from smappy.plugins.fit import DetectionSettings
+    from smappy.psf import Global4PiPSF
+    layout = _shifted_layout()
+    rng = np.random.default_rng(5)
+    n_frames = 60
+    frame = np.arange(n_frames)
+    x, y = rng.uniform(12, 52, (2, n_frames))
+    frames = fourpi.render_frames(cal, layout, frame, x, y, rng.uniform(-300, 300, n_frames), 3000,
+                                  phase0=0.7, n_frames=n_frames, background=10)
+    engine = MultiChannelEngine(CameraMetadata(conversion=1.0, offset=0.0, pixelsize_um=0.1),
+                                DetectionSettings().finder(), Global4PiPSF(cal), layout, FitSettings(roisize=13))
+    find = engine.find
+
+    def twice(channels, first_frame=0):
+        c = find(channels, first_frame)
+        return Candidates(np.r_[c.frame, c.frame], np.r_[c.x, c.x + 2].astype(c.x.dtype), np.r_[c.y, c.y],
+                          np.r_[c.value, c.value])
+
+    engine.find = twice
+    engine.push(layout.cut(frames), 0)
+    locs = engine.flush()
+    assert engine.stats["duplicates"] >= 0.9 * n_frames
+    assert np.bincount(np.asarray(locs["frame"]), minlength=n_frames).max() == 1
+    assert len(locs) >= 0.95 * n_frames
+
+
 # ---------------------------------------------------------------- registration
 
 def _bead_projection(cal, layout, xy, seed=0):
@@ -272,6 +306,26 @@ def test_beads_register_every_channel_onto_the_first(cal):
     found = side_by_side(4, 96, 96).with_maps(reg.maps)
     for c in (1, 2, 3):
         assert np.abs(found.to_channel(c, grid) - layout.to_channel(c, grid)).max() < 0.05
+
+
+def test_beads_all_in_one_place_register_as_a_shift_not_a_turn(cal):
+    """Three one-bead scans of one bead, within a pixel of each other -- the 2017 tubulin data's Cell03 --
+    05: they fix where each channel lies there and nothing of a turn or a scale.  The registration is the
+    shift between the channels, right at the beads, where an exact affine map from three nearly equal points
+    would turn the channels by any amount."""
+    from smappy.channels import register_channels
+    truth = np.eye(3)
+    truth[:2, :2] = [[1.003, 0.004], [-0.004, 0.998]]
+    truth[:2, 2] = [1.3, -0.7]
+    layout = side_by_side(4, 96, 96).with_maps([np.eye(3), truth, np.eye(3), truth])
+    at = np.array([[48.0, 47.0]])
+    projections = [_bead_projection(cal, layout, at + [[0.3 * s, -0.2 * s]], seed=s) for s in range(3)]
+    reg = register_channels(projections)
+    assert reg.kind[1:] == ["translation"] * 3
+    found = side_by_side(4, 96, 96).with_maps(reg.maps)
+    for c in (1, 2, 3):
+        assert np.abs(found.to_channel(c, at) - layout.to_channel(c, at)).max() < 0.05
+        assert np.allclose(reg.maps[c][:2, :2], np.eye(2))
 
 
 @pytest.mark.slow
@@ -346,8 +400,13 @@ def test_a_drift_of_one_channel_is_measured_and_followed(cal):
 
     free = fit(Global4PiPSF(cal, shared=(False, False, True, False, True, True)))
     drift = measure_channel_drift(free, 4, 100.0, lambda f: f // per_block)
-    assert np.allclose(drift.offsets[:, 2, 0], 0.8 * np.arange(blocks) / (blocks - 1), atol=0.06)
-    assert np.allclose(drift.offsets[:, [1, 3], :], 0, atol=0.06)
+    # a smooth curve through the blocks' steps: at each block's middle, its offset
+    middles = (np.arange(blocks) + 0.5) * per_block
+    assert np.allclose(drift.at(middles)[:, 2, 0], 0.8 * np.arange(blocks) / (blocks - 1), atol=0.08)
+    assert np.allclose(drift.at(middles)[:, [1, 3], :], 0, atol=0.06)
+    # constant: one offset, the acquisition's mean
+    flat = measure_channel_drift(free, 4, 100.0, lambda f: f // per_block, over_time=False)
+    assert len(flat.frames) == 1 and flat.offsets[0, 2, 0] == pytest.approx(0.4, abs=0.08)
 
     followed = fit(Global4PiPSF(cal), drift)
     assert followed.metadata["channel_drift"]["offsets_px"]
@@ -435,12 +494,38 @@ def test_the_microscope_database_places_the_channels_on_the_chip():
     resolution = SimpleNamespace(microscope=SimpleNamespace(microscope=scope, metadata={},
                                                             camera="orca"))
     settings = FourPiFitSettings()
-    settings.model.channels.layout = "microscope"
-    settings.model.channels.registration = "none"
+    settings.channels.layout = "microscope"
+    settings.model.registration.source = "none"
     camera = SimpleNamespace(roi_offset=(100, 0))
     layout = layout_of(settings, None, None, camera, resolution)
     assert layout.regions[0] == (51, 0, 168, 168)
     assert Microscope.from_dict(scope.to_dict()).channel_layout("orca").regions == chip.regions
+
+
+def test_on_auto_without_a_microscope_entry_the_channels_are_where_the_model_was_made(cal):
+    """The PSF window keeps its bead scans' layout with the model: a movie from the same chip whose
+    microscope has no entry (the 2017 tubulin data's) is cut by it on *auto*, with its maps, unmoved by a
+    camera ROI; a model without one, or whose rectangles do not fit the frames, still asks for the layout,
+    and the microscope's entry or a choice by hand wins over it."""
+    from types import SimpleNamespace
+    from smappy.channels import YALE_4PI
+    from smappy.plugins.fit_4pi import FourPiFitSettings, layout_of, model_geometry
+    turn = np.eye(3)
+    turn[:2, 2] = [0.5, -0.2]
+    made_on = YALE_4PI.with_maps([np.eye(3), turn, turn, turn])
+    model = SimpleNamespace(layout=made_on.to_dict(), maps=lambda: made_on.maps)
+    strip = SimpleNamespace(shape=(168, 2048))
+    settings = FourPiFitSettings()
+    layout = layout_of(settings, strip, model, SimpleNamespace(roi_offset=(100, 0)), None)
+    assert layout.regions == YALE_4PI.regions and layout.flips == YALE_4PI.flips
+    assert np.allclose(layout.maps[1], turn)
+    assert model_geometry(model, SimpleNamespace(shape=(168, 1024))) is None
+    assert model_geometry(SimpleNamespace(layout=None), strip) is None
+    with pytest.raises(ValueError, match="no channel rectangles"):
+        layout_of(settings, strip, SimpleNamespace(layout=None, maps=lambda: None), None, None)
+    settings.channels.layout = "typed"
+    settings.model.registration.source = "none"
+    assert layout_of(settings, strip, model, None, None).regions != YALE_4PI.regions
 
 
 def test_a_bead_registration_is_measured_once_and_kept_beside_the_beads(cal, tmp_path,
@@ -504,8 +589,8 @@ def test_a_fit_region_is_drawn_in_channel_0s_pixels(cal, tmp_path):
 
 def test_spline_4pi_reads_a_dcimg_chip_by_typed_mirrored_corners(cal, tmp_path):
     """Four channels typed on a DCIMG chip, the last two mirrored: the layer
-    takes them apart, and the molecules come back where they were drawn in
-    channel 0's pixels."""
+    takes them apart, and the molecules come back where they were drawn --
+    on the chip, channel 0's pixels from its corner there (4, 2)."""
     from tests.test_fourpi import _write_new_dcimg
     from smappy.plugins import Context
     from smappy.plugins.fit import CameraSettings, OutputSettings, SourceSettings
@@ -526,17 +611,17 @@ def test_spline_4pi_reads_a_dcimg_chip_by_typed_mirrored_corners(cal, tmp_path):
         camera=CameraSettings(conversion=0.5, offset=100.0, pixelsize_um=0.1),
         model=FourPiModelSettings(calibration=str(model_path)),
         output=OutputSettings(path=str(tmp_path / "out_locs.hdf5")))
-    part = settings.model.channels
-    part.layout, part.registration = "typed", "none"
+    part = settings.channels
+    part.layout, settings.model.registration.source = "typed", "none"
     part.x_corners, part.y_corners, part.width, part.height = "4, 54, 104, 154", "2,2,2,2", 44, 44
     part.mirrored = "3, 4"
     settings.finish.fourpi_z = False
     locs = FourPiFit().run(Context(), settings).locs
     from scipy.spatial import cKDTree
-    d, i = cKDTree(np.c_[x, y]).query(np.c_[locs["x_nm"], locs["y_nm"]] / 100)
+    d, i = cKDTree(np.c_[x + 4, y + 2]).query(np.c_[locs["x_nm"], locs["y_nm"]] / 100)
     same = (d < 1) & (np.asarray(locs["frame"]) == i)
     assert same.sum() > 0.8 * n
-    assert abs(np.median(np.asarray(locs["x_nm"])[same] / 100 - x[i[same]])) < 0.02
+    assert abs(np.median(np.asarray(locs["x_nm"])[same] / 100 - 4 - x[i[same]])) < 0.02
 
 
 def _growing_dcimg(path, frames, first: int, step: int, pause: float):
@@ -657,8 +742,8 @@ def test_spline_4pi_fits_a_dcimg_live_as_it_would_the_finished_file(cal, tmp_pat
             camera=CameraSettings(conversion=0.5, offset=100.0, pixelsize_um=0.1),
             model=FourPiModelSettings(calibration=str(model_path)),
             output=OutputSettings(path="", save=False))
-        part = s.model.channels
-        part.layout, part.registration = "typed", "none"
+        part = s.channels
+        part.layout, s.model.registration.source = "typed", "none"
         part.x_corners, part.y_corners, part.width, part.height = "0, 40, 80, 120", "0,0,0,0", 40, 40
         s.finish.fourpi_z = False
         return s
@@ -701,9 +786,9 @@ def test_a_simulated_4pi_camera_draws_four_channels_and_its_recipe_fills_spline_
                                  output=OutputSettings(path="", save=False))
     updates = fit.react("source.path", settings)
     assert updates["model.calibration"] == str(fourpi_path(path))
-    assert updates["model.channels.registration"] == "model"
+    assert updates["model.registration.source"] == "model"
     settings.model.calibration = updates["model.calibration"]
-    settings.model.channels.registration = "model"
+    settings.model.registration.source = "model"
     channels = fit.open_source(settings)
     assert channels.camera["conversion"] == s.camera.conversion
     assert channels.frame(0).shape == (4, 64, 64)
@@ -778,3 +863,98 @@ def test_nearest_pixel_detection_finds_what_bilinear_does(cal):
         engine.push(layout.cut(frames), 0)
         found[mode] = len(engine.flush())
     assert abs(found["nearest"] - found["bilinear"]) <= 0.02 * found["bilinear"]
+
+
+@pytest.mark.slow
+def test_the_channel_drift_is_measured_once_and_kept_beside_the_movie(cal, tmp_path, monkeypatch):
+    """A run with *channel drift* keeps the curve beside the movie; the next run of the same movie and
+    settings reads it rather than fitting the drift blocks again, and gives the same table.  A
+    setting the prefit reads, or the movie written again, measures it again."""
+    import os
+    from smappy import multichannel
+    from smappy.plugins import Context
+    from smappy.plugins.fit import CameraSettings, OutputSettings, SourceSettings
+    from smappy.plugins.fit_4pi import FourPiFit, FourPiFitSettings, FourPiModelSettings
+    model_path = tmp_path / "model_4pi.h5"
+    fourpi.save_fourpi_calibration(model_path, cal)
+    layout = side_by_side(4, 48, 48)
+    rng = np.random.default_rng(12)
+    n = 160
+    frame = np.repeat(np.arange(n), 2)
+    x, y = rng.uniform(10, 38, (2, len(frame)))
+    frames = fourpi.render_frames(cal, layout, frame, x, y, rng.uniform(-300, 300, len(frame)),
+                                  4000, phase0=0.4, n_frames=n, background=8)
+    adu = (frames / 0.5 + 100).astype(np.uint16)
+    paths = _write_quadrant_series(tmp_path, [layout.cut(adu)[:, c] for c in range(4)], 1)
+
+    def settings(blocks=2):
+        s = FourPiFitSettings(
+            source=SourceSettings(path=str(paths[0])),
+            camera=CameraSettings(conversion=0.5, offset=100.0, pixelsize_um=0.1),
+            model=FourPiModelSettings(calibration=str(model_path), channel_drift=True,
+                                      drift_blocks=blocks, drift_frames=60),
+            output=OutputSettings(path=str(tmp_path / "out_locs.hdf5")))
+        s.finish.fourpi_z = False
+        return s
+
+    measured = []
+    original = FourPiFit._measure_channel_drift
+
+    def counting(self, *args):
+        measured.append(1)
+        return original(self, *args)
+    monkeypatch.setattr(FourPiFit, "_measure_channel_drift", counting)
+
+    first = FourPiFit().run(Context(), settings())
+    kept = multichannel.drift_cache_path(paths[0])
+    assert len(measured) == 1 and kept.exists()
+    again = FourPiFit().run(Context(), settings())
+    assert len(measured) == 1 and "as measured before" in again.text
+    assert np.array_equal(first.locs["x_nm"], again.locs["x_nm"])
+    assert first.locs.metadata["channel_drift"] == again.locs.metadata["channel_drift"]
+
+    FourPiFit().run(Context(), settings(blocks=3))          # another setting: measured again
+    assert len(measured) == 2
+    stat = os.stat(paths[0])                                # the movie written again
+    os.utime(paths[0], ns=(stat.st_atime_ns, stat.st_mtime_ns + 10**9))
+    FourPiFit().run(Context(), settings())
+    assert len(measured) == 3
+
+
+def test_a_channel_drift_survives_its_cache_file():
+    from smappy.multichannel import ChannelDrift
+    drift = ChannelDrift(np.array([0.0, 50.0]), np.arange(16.0).reshape(2, 4, 2) / 10)
+    back = ChannelDrift.from_dict(drift.to_dict())
+    assert np.array_equal(back.frames, drift.frames) and np.array_equal(back.offsets, drift.offsets)
+    assert np.allclose(back.at([25.0]), drift.at([25.0]))
+
+
+def test_fitting_while_the_next_block_is_found_changes_nothing(cal):
+    """`MultiChannelEngine.overlap`: each block fitted in a worker while the next is detected, its
+    localizations handed back a block later and the last by `end` -- the same table, in the same order."""
+    from smappy.metadata import CameraMetadata
+    from smappy.multichannel import MultiChannelEngine
+    from smappy.pipeline import FitSettings, drive
+    from smappy.plugins.fit import DetectionSettings
+    from smappy.psf import Global4PiPSF
+    layout = side_by_side(4, 48, 48)
+    rng = np.random.default_rng(13)
+    n = 60
+    frame = np.repeat(np.arange(n), 2)
+    x, y = rng.uniform(10, 38, (2, len(frame)))
+    frames = fourpi.render_frames(cal, layout, frame, x, y, rng.uniform(-300, 300, len(frame)), 4000,
+                                  phase0=0.4, n_frames=n, background=8)
+    blocks = [(i, layout.cut(frames[i:i + 10])) for i in range(0, n, 10)]
+    camera = CameraMetadata(conversion=1.0, offset=0.0, pixelsize_um=0.1)
+    tables = []
+    for overlap in (False, True):
+        settings = FitSettings(roisize=13, max_block_rois=40)     # a fit every few blocks
+        engine = MultiChannelEngine(camera, DetectionSettings().finder(), Global4PiPSF(cal), layout,
+                                    settings, overlap=overlap)
+        parts = []
+        drive(engine, iter(blocks), sink=parts.append, read_ahead=0)
+        tables.append(parts)
+    plain, overlapped = tables
+    assert len(plain) > 2 and len(overlapped) == len(plain)
+    for a, b in zip(plain, overlapped):
+        assert np.array_equal(a["frame"], b["frame"]) and np.array_equal(a["x_nm"], b["x_nm"])

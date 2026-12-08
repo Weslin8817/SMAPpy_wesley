@@ -27,7 +27,7 @@ axis, and the *pull*, the error over the precision the table claims for that
 localization.  A pull of spread 1 says the reported precision is honest; the
 precision plugins test the same claim without a truth.  With z, fitted
 against true z is fitted by a line, whose slope is the scale of the axial
-calibration (1 is right; crowded spots pull it below, NOTES.md "Crowding
+calibration (1 is right; crowded spots pull it below, docs/NOTES.md "Crowding
 compresses z").
 
 The table's layer filter and ROI apply to the localizations, and the ROI to
@@ -44,7 +44,7 @@ from typing import Dict, Optional, Tuple
 import numpy as np
 
 from ..locs import Localizations
-from . import Context, Plot, Plugin, Result, param, register
+from . import layer_param, Context, Plot, Plugin, Result, param, register
 
 SIM_FILTER = "Simulations (*.sim.yaml);;All files (*)"
 
@@ -328,6 +328,7 @@ def _draw_z(ax, c: Comparison) -> None:
 # ------------------------------------------------------------------ plugin
 @dataclass
 class GroundTruthSettings:
+    use_layer: str = layer_param("")
     truth: str = param("", label="simulation", kind="open_file", file_filter=SIM_FILTER,
                        help="auto: the simulation the table was fitted from, or the "
                             "one that made it")

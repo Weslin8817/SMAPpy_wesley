@@ -48,12 +48,17 @@ def test_the_default_workspace_is_the_shipped_gui_file():
     analysis = next(t for t in ws.tabs if t.name == "Analysis")
     # drift, colours and z are each fitter's *after the fit*, not pins here
     assert [i.plugin for i in analysis.instances] == [
-        "Analysis/Measure/Line Profile", STATS]
+        STATS, "Analysis/Measure/Localization Precision", "Analysis/Measure/Histogram",
+        "Analysis/Measure/Time Course", "Analysis/Measure/Line Profile",
+        "Analysis/Process/Remove Localizations", "Analysis/Process/Math Parser",
+        "Analysis/Process/Neighbourhood", "Analysis/Measure/Spatial statistics"]
     assert next(t for t in ws.tabs if t.name == "Render").kind == "render"
     regions = next(t for t in ws.tabs if t.name == "Regions")
     assert regions.header == "roi"
     pinned = [i.plugin for i in regions.instances]
-    assert pinned == [SEGMENT, "Analysis/Regions/Summarize/Export table"]
+    assert pinned == [SEGMENT, "Analysis/Regions/Find clusters",
+                      "Analysis/Regions/Filter ROIs", "Analysis/Regions/Sort ROIs",
+                      "Analysis/Measure/Region statistics"]
     # every instance has an id of its own, given as it is read
     ids = [i.id for t in ws.tabs for i in t.instances]
     assert all(ids) and len(set(ids)) == len(ids)
@@ -107,6 +112,19 @@ def test_a_round_trip_keeps_order_labels_and_values(tmp_path):
     assert [i.title() for i in tab.instances] == titles
     assert tab.instances[0].values == {"bootstrap": 12}
     assert back.layout["active_tab"] == "Analysis"
+
+
+def test_a_line_above_a_section_is_kept_and_said_only_where_drawn(tmp_path):
+    ws = Workspace.default()
+    localize = next(t for t in ws.tabs if t.name == "Localize")
+    lined = [i.plugin for i in localize.instances if i.line_above]
+    assert lined == ["Analysis/After fit/Assign colours"]
+    drawn = sum(i.line_above for t in ws.tabs for i in t.instances)
+    path = ws.save(tmp_path / "w.yaml")
+    assert path.read_text().count("line_above") == drawn
+    back = next(t for t in load(path).tabs if t.name == "Localize")
+    assert [i.line_above for i in back.instances] == \
+        [i.line_above for i in localize.instances]
 
 
 def shape(ws):
@@ -189,7 +207,7 @@ def test_the_window_opens_the_shipped_tabs(window):
     localize = tab_named(window, "Localize")
     titles = {s.title for s in localize.sections}
     assert {"PSF calibration", "Gaussian 2D", "Spline 3D"} <= titles
-    # the old Bead calibration is a plugin still, no longer pinned: the PSF calibration does what it did
+    # the old Bead calibration was retired (2026-11): the PSF calibration does what it did
     assert "Bead calibration" not in titles
 
 
@@ -200,7 +218,8 @@ def test_the_psf_calibration_section_opens_the_window_as_it_was_left(window):
     localize.open_section(instance.id)
     panel = localize.slots[instance.id].panel
     assert panel.run_button.text() == "Open"
-    assert not panel.form.fields          # everything is the window's to ask
+    # everything is the window's to ask: its settings are for a run without it (`form_in_window`)
+    assert panel.form.isHidden() and panel.title_buttons
     panel.run_button.click()
     window.psf_calibration_window.mode_box.setCurrentText("Dual colour")
     window.psf_calibration_window.hide()
@@ -210,7 +229,7 @@ def test_the_psf_calibration_section_opens_the_window_as_it_was_left(window):
 
 
 def test_the_menus_have_no_second_way_into_what_a_tab_opens(window):
-    """The bead calibration is the Localize tab's, the per-region steps the
+    """The PSF calibration is the Localize tab's, the per-region steps the
     Regions tab's.  The ROI manager is a window to look at, as the 3D view
     is, and is in View, once, with Ctrl+R.  The Plugins menu is the whole
     plugin tree, every plugin in it, and not counted."""
@@ -408,13 +427,13 @@ def test_loading_a_gui_replaces_the_values_and_is_remembered(window, tmp_path):
     assert make_window().workspace.path == path.resolve()
 
 
-def test_the_workspace_is_a_submenu_of_file_and_reset_gives_the_default(window, tmp_path):
-    file_menu = next(a.menu() for a in window.menuBar().actions() if a.text() == "File")
+def test_the_workspace_is_a_submenu_of_view_and_reset_gives_the_default(window, tmp_path):
+    file_menu = next(a.menu() for a in window.menuBar().actions() if a.text() == "View")
     entries = [a.text() for a in file_menu.actions()]
     assert "Workspace" in entries and not any("GUI" in e for e in entries)
     actions = {a.text(): a for a in window.workspace_menu.actions() if a.text()}
     assert list(actions) == ["Save", "Save as...", "Open...", "Recent", "Reset",
-                             "From data file..."]
+                             "Tabs", "From data file..."]
     set_profile_value(window, 31)
     window.save_gui_to(tmp_path / "mine.gui.yaml")
     actions["Reset"].trigger()
@@ -467,10 +486,11 @@ def test_removing_and_reordering_from_the_tab_edits_the_workspace(window):
     first, second = tab.tab.instances[:2]
     tab.tab.move(first.id, 1)
     tab.rebuild()
-    assert [s.title for s in tab.sections][:2] == ["Localization Statistics", "Line Profile"]
+    name = {p: r.name for p, r in plugins.refs().items()}
+    assert [s.title for s in tab.sections][:2] == [name[second.plugin], name[first.plugin]]
     tab.tab.instances.remove(second)
     tab.rebuild()
-    assert "Localization Statistics" not in [s.title for s in tab.sections]
+    assert name[second.plugin] not in [s.title for s in tab.sections]
     assert second.id not in tab.slots            # its panel went with it
 
 
@@ -576,7 +596,8 @@ def test_the_plugins_menu_is_the_whole_tree_and_opens_a_window(window, monkeypat
     # The leaf is the plugin's *name*, as the chooser shows it, not the last
     # part of its path
     for path, ref in plugins.refs().items():
-        assert f"{ref.group}/{ref.name}" in found, path
+        # a chain's step only (`Plugin.chain_only`) is done by hand elsewhere
+        assert (f"{ref.group}/{ref.name}" in found) != ref.chain_only, path
     assert "Find a plugin..." in found
 
     stats = f"{plugins.refs()[STATS].group}/{plugins.refs()[STATS].name}"
@@ -633,3 +654,225 @@ def test_a_plugin_that_cannot_be_opened_says_so_rather_than_raising(window, monk
                         lambda *a, **k: said.append(a[-1]), raising=False)
     assert window.open_plugin_window("No/Such/Plugin") is None
     assert said and "No/Such/Plugin" in said[0]
+
+
+def test_a_chain_only_plugin_is_offered_where_chain_steps_are_picked_and_nowhere_else(app):
+    from smappy.gui.chooser import PluginTree
+    hidden = [p for p, r in plugins.refs().items() if r.chain_only]
+    assert "Analysis/Regions/Filter regions" in hidden
+    assert "File/Save/smappy HDF5" in hidden
+    assert not set(hidden) & set(PluginTree().refs)
+    assert set(hidden) <= set(PluginTree(chain_steps=True).refs)
+
+
+def test_every_shipped_tab_set_names_installed_plugins_and_settings_they_take():
+    """A renamed plugin or setting fails here, not in a user's Add tabs menu."""
+    from smappy import workspace
+    sets = workspace.shipped_tab_sets()
+    assert set(sets) >= {"MINFLUX", "DNA-PAINT", "Tracking", "4Pi"}
+    refs = plugins.refs()
+    for name, path in sets.items():
+        ws = workspace.load(path)
+        assert ws.tabs, name
+        for tab in ws.tabs:
+            for instance in tab.instances:
+                assert instance.plugin in refs, (name, instance.plugin)
+                if not instance.values:
+                    continue
+                from dataclasses import fields, is_dataclass
+                settings = plugins.get(instance.plugin).Settings()
+                for dotted, value in instance.values.items():
+                    target = settings
+                    *parts, leaf = dotted.split(".")
+                    for part in parts:
+                        target = getattr(target, part)
+                    assert is_dataclass(target) and leaf in {f.name for f in fields(target)}, \
+                        (name, instance.plugin, dotted)
+
+
+def test_adding_a_tab_set_keeps_the_tabs_there_are_and_adds_it_once():
+    from smappy import workspace
+    ws = Workspace.default()
+    before = [t.name for t in ws.tabs]
+    extra = workspace.load(workspace.tab_sets()["MINFLUX"])
+    assert ws.add_tabs(extra) == ["MINFLUX"]
+    assert [t.name for t in ws.tabs] == before + ["MINFLUX"]
+    assert ws.add_tabs(workspace.load(workspace.tab_sets()["MINFLUX"])) == []
+    # copies with their own identities: the set's file is not touched by edits
+    assert ws.tabs[-1].instances[0].id != extra.tabs[0].instances[0].id
+
+
+def test_add_tabs_in_the_window_adds_the_tab_and_shows_it(window):
+    added = window.add_tab_set("Tracking")
+    assert added == ["Tracking"]
+    assert window.tabs.tabText(window.tabs.currentIndex()) == "Tracking"
+    assert window.add_tab_set("Tracking") == []
+    assert [t.name for t in window.workspace.tabs].count("Tracking") == 1
+
+
+def test_a_tab_is_renamed_moved_removed_and_added_from_its_right_click(window):
+    names = lambda: [window.tabs.tabText(i) for i in range(window.tabs.count())]
+    assert names() == [t.name for t in window.workspace.tabs]
+    menu = [a.text() for a in window.tab_menu(1).actions() if a.text()]
+    assert menu[:3] == ["Rename...", "Move left", "Move right"]
+    assert menu[3] == "Detach" and menu[4].startswith("Remove ")
+    assert "New tab..." in menu and "Tabs" in menu
+    # the first tab cannot move left, the last not right
+    assert not window.tab_menu(0).actions()[1].isEnabled()
+    last = len(names()) - 1
+    assert not window.tab_menu(last).actions()[2].isEnabled()
+
+    first, second = names()[:2]
+    assert window.move_tab(0, 1)
+    assert names()[:2] == [second, first]
+    assert [t.name for t in window.workspace.tabs][:2] == [second, first]
+
+    assert window.rename_tab(1, "Mine")
+    assert names()[1] == "Mine" and window.workspace.tabs[1].name == "Mine"
+    assert not window.rename_tab(1, second)          # another tab's name: refused
+
+    assert window.new_tab(2, "Empty")
+    assert names()[2] == "Empty" and not window.workspace.tabs[2].instances
+    assert window.tabs.tabText(window.tabs.currentIndex()) == "Empty"
+
+    pinned = len(window.workspace.tabs[1].instances)
+    assert window.remove_tab(1, ask=False)
+    assert "Mine" not in names() and len(names()) == last + 1
+    assert pinned >= 0                               # its pins went with it
+    # what is left is what a saved GUI writes
+    assert [t.name for t in window.collect_workspace().tabs] == names()
+
+
+def _tabs_menu(window):
+    menu = next(a.menu() for a in window.tab_menu(0).actions() if a.text() == "Tabs")
+    return {a.text(): a for a in menu.actions() if a.text()}
+
+
+def test_unticking_a_tab_under_tabs_hides_it_and_ticking_brings_it_back_as_left(window):
+    names = [t.name for t in window.workspace.tabs]
+    ticks = _tabs_menu(window)
+    # every tab ticked, then the tab sets not added, unticked
+    assert [n for n, a in ticks.items() if a.isChecked()] == names
+    assert "Tracking" in ticks and not ticks["Tracking"].isChecked()
+
+    ticks["Tracking"].setChecked(True)               # ticking a set adds it
+    assert window.workspace.tabs[-1].name == "Tracking"
+    index = len(window.workspace.tabs) - 1
+    window.tab_page(index).tab.instances.pop()        # the user changes it
+    left = [i.plugin for i in window.workspace.tabs[-1].instances]
+
+    _tabs_menu(window)["Tracking"].setChecked(False)
+    assert window.workspace.tabs[index].hidden
+    assert not window.tabs.isTabVisible(index)
+    assert window.collect_workspace().to_dict()["tabs"][index]["hidden"] is True
+    # a hidden tab is passed over by a move and by the menu's neighbours
+    assert window._neighbour(index - 1, 1) is None
+
+    _tabs_menu(window)["Tracking"].setChecked(True)
+    assert window.tabs.isTabVisible(index)
+    assert [i.plugin for i in window.workspace.tabs[index].instances] == left
+    assert window.tabs.currentIndex() == index
+
+    # Analysis, a shipped tab, hides as any other; the last shown cannot
+    assert window.show_tab_named("Analysis", False)
+    for name in [t.name for t in window.workspace.tabs][1:]:
+        window.show_tab_named(name, False)
+    assert window._in_strip() == [0]
+    assert not _tabs_menu(window)[window.workspace.tabs[0].name].isEnabled()
+    assert not window.show_tab_named(window.workspace.tabs[0].name, False)
+
+
+def test_a_saved_tab_is_written_to_the_users_folder_and_listed_as_a_tab_set(tmp_path, monkeypatch):
+    monkeypatch.setenv("SMAPPY_CONFIG_DIR", str(tmp_path))
+    from smappy import workspace
+    from smappy.workspace import Instance, Tab
+    tab = Tab(name="My/drift", header="analysis", hidden=True, detached=True, instances=[
+        Instance(plugin="Analysis/Drift/RCC", label="RCC (fast)", values={"x": 1}),
+        Instance(plugin="Analysis/Drift/COMET", line_above=True)])
+    path = workspace.save_tab_set(tab)
+    assert path.parent == tmp_path / "tabs" and path.name == "My_drift.gui.yaml"
+    # listed by the tab's own name, which the file name could not hold
+    assert workspace.user_tab_sets() == {"My/drift": path}
+    assert workspace.tab_sets()["My/drift"] == path
+    back = workspace.load(path).tabs
+    assert [t.name for t in back] == ["My/drift"]
+    assert not back[0].hidden and not back[0].detached and back[0].header == "analysis"
+    assert [(i.plugin, i.label, i.values, i.line_above) for i in back[0].instances] == [
+        ("Analysis/Drift/RCC", "RCC (fast)", {"x": 1}, False),
+        ("Analysis/Drift/COMET", "", {}, True)]
+    # saved again: the same file, replaced
+    tab.instances.pop()
+    assert workspace.save_tab_set(tab) == path and len(workspace.load(path).tabs[0].instances) == 1
+    # a saved tab of a shipped set's name is the one offered
+    mine = workspace.save_tab_set(Tab(name="Tracking"))
+    assert workspace.tab_sets()["Tracking"] == mine
+    assert workspace.shipped_tab_sets()["Tracking"] != mine
+
+    workspace.delete_tab_set("My/drift")
+    assert not path.exists() and "My/drift" not in workspace.tab_sets()
+    workspace.delete_tab_set("Tracking")
+    assert workspace.tab_sets()["Tracking"] == workspace.shipped_tab_sets()["Tracking"]
+    with pytest.raises(ValueError, match="no saved tab"):
+        workspace.delete_tab_set("Tracking")          # the shipped one stays
+    with pytest.raises(ValueError, match="window of the program"):
+        workspace.save_tab_set(Tab(name="Render", kind="render"))
+
+
+def test_a_tab_saved_from_its_right_click_comes_back_from_tabs_in_another_workspace(window):
+    from smappy import workspace
+    names = [t.name for t in window.workspace.tabs]
+    index = names.index("Analysis")
+    assert "Save tab to Tabs list..." in [a.text() for a in window.tab_menu(index).actions()]
+    window.tab_page(index).tab.instances[0].label = "renamed"     # what is there now is saved
+    kept = [(i.plugin, i.label) for i in window.collect_workspace().tabs[index].instances]
+    assert window.rename_tab(index, "Mine")
+    window.save_tab_to_list(index, ask=False)
+    assert "Mine" in workspace.user_tab_sets()
+    # offered only where no tab has its name: here "Mine" is the tab's own tick
+    ticks = [a.text() for a in next(a.menu() for a in window.tab_menu(0).actions()
+                                    if a.text() == "Tabs").actions()]
+    assert ticks.count("Mine") == 1 and "Delete saved tab" in ticks
+    assert window.remove_tab(index, ask=False)
+    ticks = _tabs_menu(window)
+    assert "Mine" in ticks and not ticks["Mine"].isChecked()
+    delete = ticks["Delete saved tab"].menu()
+    assert [a.text() for a in delete.actions()] == ["Mine..."]
+
+    ticks["Mine"].setChecked(True)                   # ticking it adds it
+    assert window.workspace.tabs[-1].name == "Mine"
+    assert [(i.plugin, i.label) for i in window.workspace.tabs[-1].instances] == kept
+    assert window.tabs.tabText(window.tabs.currentIndex()) == "Mine"
+
+    assert window.delete_saved_tab("Mine", ask=False)
+    assert "Mine" not in workspace.user_tab_sets()
+    assert window.workspace.tabs[-1].name == "Mine"   # the tab in the workspace stays
+    assert "Delete saved tab" not in _tabs_menu(window)
+
+
+def test_the_render_tab_cannot_be_saved_to_the_tabs_list(window):
+    index = next(i for i, t in enumerate(window.workspace.tabs) if t.kind != "plugins")
+    save = next(a for a in window.tab_menu(index).actions()
+                if a.text() == "Save tab to Tabs list...")
+    assert not save.isEnabled()
+
+
+def test_a_detached_tab_is_in_a_window_of_its_own_and_closing_it_puts_it_back(window):
+    from smappy.gui.app import TabWindow
+    index = [t.name for t in window.workspace.tabs].index("Analysis")
+    page = window.tab_page(index)
+    assert window.detach_tab(index)
+    tab_window = window._tab_windows["Analysis"]
+    assert isinstance(tab_window, TabWindow) and tab_window.isVisible()
+    page = window.tab_page(index)
+    assert page.window() is tab_window
+    assert not window.tabs.isTabVisible(index)
+    assert window.collect_workspace().to_dict()["tabs"][index]["detached"] is True
+    assert "tab:Analysis" in window.window_geometries()
+    # brought forward where it is: its window, not the strip
+    assert window.show_tab(index) is page and window._tab_windows["Analysis"] is tab_window
+
+    tab_window.close()
+    window.attach_tab("Analysis")                    # what the queued close does
+    assert window.tabs.isTabVisible(index) and window.tabs.currentIndex() == index
+    assert window.tab_page(index).window() is window
+    assert not window.workspace.tabs[index].detached
