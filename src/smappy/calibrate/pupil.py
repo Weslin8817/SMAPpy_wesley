@@ -266,10 +266,10 @@ def camera_for(path, camera_settings=None):
     """The camera of the acquisition at ``path`` as a fit of it would resolve it (camera database, the
     file's metadata, then ``camera_settings``' fields): complete, or a ValueError naming what is
     missing."""
-    from ..io.tiff import open_stack
+    from .input import camera_source
     from ..plugins.fit import CameraSettings
     settings = camera_settings if camera_settings is not None else CameraSettings()
-    return settings.resolve(open_stack(path))
+    return settings.resolve(camera_source(path))
 
 
 def _microscope_choices():

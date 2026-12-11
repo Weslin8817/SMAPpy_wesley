@@ -135,9 +135,10 @@ def pixel_size_nm(result) -> float | None:
     database, which knows the microscope where the file names it), or None: the calibration itself
     is in pixels."""
     try:
-        from ..io.tiff import camera_metadata, open_stack
+        from ..io.tiff import camera_metadata
+        from .input import camera_source
         path = result.beads.sources[0]["path"]
-        size = camera_metadata(open_stack(path), require=False).pixelsize_um
+        size = camera_metadata(camera_source(path), require=False).pixelsize_um
     except Exception:  # noqa: BLE001 -- a stack given as arrays, a file moved since: the size assumed
         return None
     if size is None:

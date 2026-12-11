@@ -641,8 +641,9 @@ def _em_on(path):
     """Whether a bead acquisition was taken with EM gain, as the fitter would
     read it (the file's metadata and the camera database); None if unknown."""
     try:
-        from ..io.tiff import camera_metadata, open_stack
-        return camera_metadata(open_stack(path), require=False).em_on
+        from ..io.tiff import camera_metadata
+        from .input import camera_source
+        return camera_metadata(camera_source(path), require=False).em_on
     except Exception:
         return None
 

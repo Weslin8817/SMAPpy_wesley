@@ -6,6 +6,7 @@ with its own form inside, so a fitter assembled from parts reads as one.
 from __future__ import annotations
 
 import dataclasses
+import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -70,7 +71,7 @@ class _Field(QWidget):
             self.widget.editingFinished.connect(self.changed)
             row.addWidget(self.widget, 1)
             self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        elif info.kind in ("open_file", "save_file", "dir"):
+        elif info.kind in ("open_file", "open_files", "save_file", "dir"):
             self.widget = QLineEdit()
             self.widget.editingFinished.connect(self.changed)
             browse = QToolButton(text="...")
@@ -95,7 +96,7 @@ class _Field(QWidget):
         if isinstance(self.widget, QComboBox):
             # first call on the room, up to its cap: see _fit_combo
             row.addWidget(self.widget, 100)
-        elif info.kind not in ("open_file", "save_file", "dir", "text"):
+        elif info.kind not in ("open_file", "open_files", "save_file", "dir", "text"):
             row.addWidget(self.widget)
         if spec.optional and choices is None and spec.type is not bool:
             self.auto = QCheckBox("auto")
@@ -103,7 +104,7 @@ class _Field(QWidget):
             row.addWidget(self.auto)
         if info.unit:
             row.addWidget(QLabel(info.unit))
-        if info.kind not in ("open_file", "save_file", "dir", "text"):
+        if info.kind not in ("open_file", "open_files", "save_file", "dir", "text"):
             row.addStretch(1)
         if info.help:
             self.setToolTip(info.help)
@@ -299,6 +300,12 @@ class _Field(QWidget):
         # empty: what the plugin suggests (`set_hint`), the localization
         # file's folder and name for a file to write
         current = self.widget.text() or self.widget.placeholderText()
+        if kind == "open_files":
+            paths, _ = QFileDialog.getOpenFileNames(self, self.spec.name, folders.data_start(), name_filter)
+            if paths:
+                folders.remember(paths[0], stack=True)
+                self._take_path(json.dumps(paths, ensure_ascii=False))
+            return
         if not current:
             current = folders.data_start()      # beside the data being fitted
         elif Path(current).parent == Path("."):

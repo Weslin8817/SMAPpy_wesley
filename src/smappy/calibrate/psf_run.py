@@ -44,17 +44,16 @@ def method_for(sample: Optional[str], method: str, mode: str):
 def stacks_camera(paths, optics, require: bool = False):
     """The first stack's camera, resolved with the microscope and the camera ``optics`` chooses and
     the camera numbers typed in it -- what every run uses (`PSFCalibrationWindow._stacks_camera`)."""
-    from ..io.tiff import open_stack
     from ..plugins.fit import CameraSettings
     from . import pupil
-    from .input import discover_acquisitions
+    from .input import camera_source, discover_acquisitions
     # a fitter's camera settings: the same resolution, the last microscope used included
     settings = CameraSettings(microscope=optics.microscope, camera=optics.camera, **optics.camera_overrides())
     # a path nothing is found in is opened as it is, and says what is wrong with it
     path = (discover_acquisitions(list(paths)[:1]) or [list(paths)[0]])[0]
     if require:
         return pupil.camera_for(path, settings)
-    return settings.resolve(open_stack(path), require=False)
+    return settings.resolve(camera_source(path), require=False)
 
 
 def main_half(method, dual: bool, part: Callable[[str], Any]):
@@ -168,13 +167,14 @@ def list_calibration(path, method, dual: bool, paths, camera=None) -> None:
     by the stacks' microscope -- a bead average does not record it in its file -- and the day they were
     taken.  Never a failure of the save: the list is a convenience."""
     from .. import calibration_list
-    from ..io.tiff import camera_tags, open_stack
+    from ..io.tiff import camera_tags
+    from .input import camera_source
     from ..microscope_db import acquisition_date
     if not getattr(method, "listed", True):
         return                                 # not a PSF: the elliptical Gaussian's curves, a 4Pi model
     made = None
     try:
-        day = acquisition_date(camera_tags(open_stack(paths[0]))) if paths else None
+        day = acquisition_date(camera_tags(camera_source(paths[0]))) if paths else None
         made = day.isoformat() if day else None
     except Exception:
         pass

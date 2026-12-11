@@ -68,6 +68,36 @@ def test_a_calibration_with_nowhere_to_go_says_so(control):
     assert "no Spline 3D 2C fitter is pinned" in control.statusBar().currentMessage()
 
 
+def test_sequential_window_launcher_and_fitter_handoff(control, tmp_path):
+    from smappy.calibrate.sequential import NAMES
+    from smappy.plugins.sequential_calibration import SequentialCalibration
+    from smappy.plugins.sequential_fit import SequentialFit
+
+    tab = next(t for t in control.plugin_tabs if t.tab.name == "Localize")
+    def panel(cls):
+        inst = next(i for i in tab.tab.instances if i.plugin == cls.path)
+        return tab.slots[inst.id].ensure()
+
+    launcher = panel(SequentialCalibration)
+    assert launcher.run_button.text() == "Open"
+    launcher.run_button.click()
+    window = control.sequential_calibration_window
+    assert window.isVisible()
+    window.close()
+    launcher.run_button.click()
+    assert control.sequential_calibration_window is window
+    fitter = panel(SequentialFit)
+    fitter.form.set_values({"model.reference.stop": 123, "model.apply_transformation": False})
+    paths = [tmp_path / name for name in NAMES]
+    window.use_files.emit(paths)
+    model = fitter.form.value().model
+    assert model.reference.stop == 123
+    assert model.reference.calibration == str(paths[0])
+    assert model.moving.calibration == str(paths[1])
+    assert model.transformation_path == str(paths[2])
+    window.close()
+
+
 def test_an_elliptical_gaussian_calibration_goes_to_the_elliptical_fit_after_the_fit(control, tmp_path):
     """Its curves turn the widths Gaussian 2D measures into z: the fitter gets
     *elliptical* ticked and its *after the fit* astigmatic z on, with the file."""

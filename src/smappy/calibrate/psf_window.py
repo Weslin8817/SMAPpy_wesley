@@ -46,7 +46,7 @@ from ..gui.widgets import CollapsibleSection
 from .core import CalibrationSettings
 from .dual import DualColorSettings, bead_specs
 from .elliptical import EllipticalCalibrationSettings
-from .input import acquisition_kind, discover_acquisitions, is_fourpi_scan
+from .input import acquisition_kind, bead_file_filter, discover_acquisitions, is_fourpi_scan
 from .psf_methods import (AVERAGE_ONLY, METHODS, SAMPLES, LearningProgress, duration, for_mode, methods_of, modes_of,
                           sample_of)
 from .insitu import InSituSettings
@@ -283,8 +283,7 @@ class PSFCalibrationWindow(QMainWindow):
         flayout.addWidget(self.file_list)
         brow = QHBoxLayout()
         from ..gui.add_button import AddButton
-        self.add_button = AddButton("Bead stacks", "Image stacks (*.tif *.tiff *.ome.tif *.dcimg *.mat);;"
-                                                   "All files (*)")
+        self.add_button = AddButton("Bead stacks", bead_file_filter("*.nd2"))
         self.add_button.chosen.connect(self.add_dropped)
         brow.addWidget(self.add_button)
         for label, slot in (("Remove", self.remove_paths), ("Clear", self.clear_paths)):

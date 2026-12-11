@@ -10,6 +10,13 @@ import tifffile
 
 from ..io.tiff import _series_files
 from ..io.ndtiff import open_ndtiff
+from ..io.nd2 import is_nd2
+from ..io import nd2_beads
+
+
+def bead_file_filter(extra=""):
+    patterns = "*.tif *.tiff *.ome.tif *.ome.tiff *.dcimg *.mat"
+    return f"Image stacks ({(patterns + ' ' + extra).strip()});;All files (*)"
 
 
 class Planes:
@@ -96,7 +103,7 @@ def discover_acquisitions(paths, recursive=True):
     """Return canonical acquisition paths, deduplicating TIFF series and NDTiff.
 
     A directory may be an acquisition or a parent containing many acquisitions.
-    Only TIFF images, NDTiff indexes and 4Pi data -- Hamamatsu DCIMG and
+    Only TIFF images, Nikon ND2, NDTiff indexes and 4Pi data -- Hamamatsu DCIMG and
     MATLAB quadrant files, each numbered series one acquisition
     (`io.quadrants.numbered_series`) -- are candidates; outputs are not inputs.
     The search is `datasets.find`'s, which the batch shares.
@@ -142,11 +149,18 @@ def _stack(planes):
     return Planes([p[:2] for p in planes], next(iter(shapes)), next(iter(dtypes)))
 
 
-def _assemble(records, summary, source, dz_nm):
+def _assemble(records, summary, source, dz_nm, *, with_geometry=False):
     if not records:
         raise ValueError(f'{source}: no image planes found')
     groups = {}
+    pixel_sizes = set()
+    if with_geometry:
+        from ..images import _micromanager_pixelsize
     for image, axes, md in records:
+        if with_geometry:
+            size = _micromanager_pixelsize(md) or _micromanager_pixelsize(summary)
+            if size is not None:
+                pixel_sizes.add(size)
         group = {k: v for k, v in axes.items() if k != 'z'}
         key = json.dumps(group, sort_keys=True)
         groups.setdefault(key, []).append((image, axes.get('z'), md.get('ZPositionUm'), md.get('ROI', summary.get('ROI'))))
@@ -175,17 +189,27 @@ def _assemble(records, summary, source, dz_nm):
             z = np.asarray(zp, float)[order] * 1000
             d = np.diff(z)
             physical = np.isfinite(z).all() and (np.all(d > 0) or np.all(d < 0))
-        if dz_nm is not None:
+        if with_geometry and len(pixel_sizes) > 1:
+            raise ValueError(f'{source}: inconsistent XY pixel sizes')
+        if with_geometry and any(v is not None for v in zp) and not physical and len(set(zp)) > 1:
+            raise ValueError(f'{source}: incomplete or nonmonotonic objective Z positions')
+        step = summary.get('z-step_um', summary.get('z_step_um'))
+        use_recorded = with_geometry and (physical or (indexed and step is not None))
+        if dz_nm is not None and not use_recorded:
             if not np.isfinite(dz_nm) or dz_nm <= 0:
                 raise ValueError('dz_nm must be positive and finite')
             # Preserve scan direction if objective positions say it was descending.
             direction = -1 if physical and z[-1] < z[0] else 1
             z = np.arange(len(planes)) * float(dz_nm) * direction
         elif not physical:
-            step = summary.get('z-step_um', summary.get('z_step_um'))
             if not indexed or step is None or not np.isfinite(float(step)) or float(step) == 0:
                 raise ValueError(f'{source}: no usable z spacing; supply dz_nm explicitly')
             z = np.arange(len(planes)) * float(step) * 1000
+        if with_geometry:
+            axes.update(absolute_z=bool(physical), descending=bool(z[-1] < z[0]),
+                        z_source="ZPositionUm" if physical else "relative step")
+            if pixel_sizes:
+                axes["pixel_nm_xy"] = [next(iter(pixel_sizes))] * 2
         if z[-1] < z[0]:
             order = order[::-1]
             z = z[::-1]
@@ -222,6 +246,12 @@ def _assemble(records, summary, source, dz_nm):
 MOVIE_FRAMES = 2000
 
 
+def camera_source(path):
+    """Open calibration camera metadata independently of the ND2 movie axis contract."""
+    from ..io.tiff import open_stack
+    return nd2_beads.camera_source(path) if is_nd2(path) else open_stack(path)
+
+
 def acquisition_kind(path):
     """``("movie" | "stack" | None, frames)``: a blinking movie or a bead z-stack, judged without reading a
     frame.  By Micro-Manager's summary where there is one -- a z-stack has *Slices* above 1, a movie only
@@ -231,6 +261,8 @@ def acquisition_kind(path):
     memory and the stack assembly failed."""
     from ..io.tiff import open_stack
     try:
+        if is_nd2(path):
+            return nd2_beads.acquisition_kind(path)
         source = open_stack(path)
     except Exception:
         return None, 0
@@ -247,13 +279,15 @@ def acquisition_kind(path):
     return ("movie" if n > MOVIE_FRAMES else None), n
 
 
-def read_bead_stacks(path, dz_nm=None):
+def read_bead_stacks(path, dz_nm=None, *, with_geometry=False, series_files=None):
     """Read all distinct channel/position/repeat z-stacks in one acquisition.
 
     Positive z follows increasing objective position; the fitter reports emitter
     z with the opposite sign. A supplied dz overrides spacing, not grouping.
     """
     path = Path(path)
+    if is_nd2(path):
+        return [nd2_beads.read_stack(path, min_planes=4, require_xy=False, dz_nm=dz_nm)]
     if is_fourpi_scan(path):
         # read as a TIFF it failed with "not a TIFF file: header=b'MATL'"
         raise ValueError(f"{path.name} is a 4Pi scan, four phase images per frame: choose the 4Pi mode "
@@ -270,7 +304,7 @@ def read_bead_stacks(path, dz_nm=None):
         summary = source.summary
     else:
         summary = {}
-        for f in _series_files(path):
+        for f in series_files or _series_files(path):
             with tifffile.TiffFile(f) as tf:
                 summary.update((tf.micromanager_metadata or {}).get('Summary', {}))
                 for page in tf.pages:
@@ -279,4 +313,4 @@ def read_bead_stacks(path, dz_nm=None):
                     if isinstance(md, str):
                         md = json.loads(md)
                     records.append(((f, page.index, page.shape, page.dtype), _plane_axes(md), md))
-    return _assemble(records, summary, path, dz_nm)
+    return _assemble(records, summary, path, dz_nm, with_geometry=with_geometry)

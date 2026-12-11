@@ -18,10 +18,12 @@ tabs:
   header: localize
   instances:
   - plugin: Localize/PSF calibration
+  - plugin: Localize/Sequential 3D-2C PSF Calibration
   - plugin: Localize/Gaussian 2D
   - plugin: Localize/Gaussian 2D 2C
   - plugin: Localize/Spline 3D
   - plugin: Localize/Spline 3D 2C
+  - plugin: Localize/Sequential Spline 3D 2C
   - plugin: Localize/DECODE
   - plugin: Analysis/After fit/Assign colours
     line_above: true

@@ -459,6 +459,7 @@ class ControlWindow(QMainWindow):
         view = _add_menu(self.menuBar(), "View", self)
         self.view3d_window = None
         self.psf_calibration_window = None
+        self.sequential_calibration_window = None
         self.decode_training_window = None
         # who opened it last, settings and how to set its fields: *Use this model*'s model goes there
         self._training_asker = None
@@ -497,6 +498,7 @@ class ControlWindow(QMainWindow):
         # *PSF calibration*: uipsf's pupil model, a window of its own (`calibrate.psf_window`)
         session.window_openers["psf calibration"] = \
             lambda settings=None: self.open_psf_calibration()
+        session.window_openers["sequential psf calibration"] = self.open_sequential_calibration
         # *Train DECODE* and the DECODE fitter's *Train a model...* (`gui/train_window.py`): handed the
         # fitter's settings, its movie, camera and calibration the start of a job
         # The fitter or workflow that asked is told which model *Use this model* chose (``sets_values``)
@@ -2465,6 +2467,20 @@ class ControlWindow(QMainWindow):
         self.psf_calibration_window.show()
         self.psf_calibration_window.raise_()
 
+    def open_sequential_calibration(self, settings=None) -> None:
+        from ..calibrate.sequential_window import SequentialCalibrationWindow
+        if self.sequential_calibration_window is None:
+            self.sequential_calibration_window = SequentialCalibrationWindow(settings, self)
+            self.sequential_calibration_window.use_files.connect(self.use_sequential_calibration)
+        self.sequential_calibration_window.show()
+        self.sequential_calibration_window.raise_()
+
+    def use_sequential_calibration(self, paths):
+        self._put_calibration_in("Localize/Sequential Spline 3D 2C", {
+            "model.reference.calibration": str(paths[0]), "model.moving.calibration": str(paths[1]),
+            "model.transformation": str(paths[2]), "model.apply_transformation": True},
+            "Sequential Spline 3D 2C fitter", paths[2])
+
     def open_decode_training(self, settings=None, set_values=None) -> None:
         """The DECODE training window, made once and opened as it was left; a model it is asked to use
         goes to the fitter or workflow that last opened it (``set_values``), else to a pinned fitter of its
@@ -2583,6 +2599,9 @@ class ControlWindow(QMainWindow):
             wanted = "Localize/Spline 3D 2C" if dual else "Localize/Spline 3D"
             values = {"model.calibration": str(path)}
             name = f"{wanted.split('/')[-1]} fitter"
+        self._put_calibration_in(wanted, values, name, path)
+
+    def _put_calibration_in(self, wanted, values, name, path):
         for index in range(self.tabs.count()):
             tab = self.tab_page(index)
             slots = getattr(tab, "slots", None)
@@ -2596,7 +2615,7 @@ class ControlWindow(QMainWindow):
                     break
                 self.show_tab(index)
                 tab.open_section(instance.id)
-                panel.form.set_values(values)
+                panel.set_values_from_window(values)
                 self.statusBar().showMessage(f"the {name} now uses {Path(path).name}", 8000)
                 return
         self.statusBar().showMessage(

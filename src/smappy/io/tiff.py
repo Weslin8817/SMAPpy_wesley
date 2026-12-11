@@ -248,17 +248,18 @@ def _first_of_series(paths: List[Path]) -> Path:
     return (base or paths)[0]
 
 
-def _series_files(first: Path) -> List[Path]:
-    """All files of a Micro-Manager series, in acquisition order."""
+def _series_files(first: Path, *, stem=None) -> List[Path]:
+    """All files of a Micro-Manager series, optionally using its known base stem."""
+    from glob import escape
     name = first.name
-    m = re.match(r"(?P<stem>.+?)(?:_(?P<n>\d+))?\.ome\.tiff?$", name)
+    m = re.match(r"(?P<stem>.+?)(?:_(?P<n>\d+))?\.ome\.tiff?$", name, re.I)
     if not m:
         return [first]
 
-    stem = m.group("stem")
+    stem = m.group("stem") if stem is None else stem
     found = {}
-    for candidate in first.parent.glob(f"{stem}*.ome.tif*"):
-        mm = re.match(rf"{re.escape(stem)}(?:_(\d+))?\.ome\.tiff?$", candidate.name)
+    for candidate in first.parent.glob(f"{escape(stem)}*.ome.tif*", case_sensitive=False):
+        mm = re.fullmatch(rf"{re.escape(stem)}(?:_(\d+))?\.ome\.tiff?", candidate.name, re.I)
         if mm:
             found[int(mm.group(1) or 0)] = candidate
     return [found[k] for k in sorted(found)] or [first]

@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from operator import index as integer
 from pathlib import Path
+import re
 import warnings
 
 import numpy as np
@@ -75,6 +76,72 @@ class ND2Source(ImageSource):
         raise ValueError("Live ND2 reading is not supported; use a completed ND2 file")
 
 
+def sensor_geometry(reader):
+    """Read explicit camera geometry; Nikon analysis ROIs are unrelated to the sensor window."""
+    geometry = {}
+    capture = (getattr(reader, "text_info", None) or {}).get("capturing", "")
+    bins = re.findall(r"^\s*Binning\s*:\s*(\d+)\s*[x×]\s*(\d+)\s*$", capture, re.I | re.M)
+    if len(set(bins)) == 1 and all(int(n) > 0 for n in bins[0]):
+        geometry["binning_xy"] = list(map(int, bins[0]))
+    chunk = "ImageMetadataSeqLV|0"
+    if hasattr(reader, "unstructured_metadata") and not getattr(reader, "is_legacy", False):
+        raw = reader.unstructured_metadata(include={chunk}, strip_prefix=False)
+        metadata = raw.get(chunk)
+        settings = (metadata.get("SLxPictureMetadata", {}).get("sPicturePlanes", {})
+                    if isinstance(metadata, dict) else {})
+        camera = settings.get("sSampleSetting", {}).get("a0", {}).get("pCameraSetting", {})
+        if camera.get("CameraUniqueName"):
+            geometry["camera_id"] = camera["CameraUniqueName"]
+        rect = camera.get("ROI", {})
+        if "binning_xy" in geometry and all(isinstance(rect.get(k), int) for k in ("Left", "Top", "Right", "Bottom")):
+            bx, by = geometry["binning_xy"]
+            x, y = rect["Left"], rect["Top"]
+            w, h = reader.attributes.widthPx, reader.attributes.heightPx
+            if (min(x, y) >= 0 and x % bx == y % by == 0 and
+                    (rect["Right"] - x, rect["Bottom"] - y) == (w * bx, h * by)):
+                geometry["roi_xywh"] = [x // bx, y // by, w, h]
+    channels = getattr(getattr(reader, "metadata", None), "channels", None)
+    if channels:
+        matrix = getattr(getattr(channels[0], "volume", None), "cameraTransformationMatrix", None)
+        if matrix is not None and np.shape(matrix) == (4,) and np.isfinite(matrix).all() and np.any(matrix):
+            geometry["camera_matrix"] = list(map(float, matrix))
+    return geometry
+
+
+def camera_header(reader):
+    """Nikon camera tags and calibrated XY, shared by movie and bead-stack readers."""
+    summary = {"Format": "Nikon ND2", "ND2-Sizes": dict(reader.sizes),
+               "ND2-BitsPerComponentSignificant": reader.attributes.bitsPerComponentSignificant}
+    values = {}
+    geometry = sensor_geometry(reader)
+    if geometry:
+        summary["ND2-SensorGeometry"] = geometry
+        if "roi_xywh" in geometry:
+            values["roi"] = geometry["roi_xywh"]
+    try:
+        channels = reader.metadata.channels
+        if channels:
+            channel = channels[0]
+            for key, value in (
+                ("ND2-Channel", getattr(getattr(channel, "channel", None), "name", None)),
+                ("ND2-Objective", getattr(getattr(channel, "microscope", None), "objectiveName", None)),
+            ):
+                if value is not None:
+                    summary[key] = value
+            # voxel_size() may return 1 for uncalibrated axes. Only use
+            # values explicitly marked calibrated, never that fallback.
+            calibrated = channel.volume.axesCalibrated[:2]
+            if len(calibrated) == 2 and all(calibrated):
+                voxel = reader.voxel_size()
+                xy = (float(voxel.x), float(voxel.y))
+                if all(np.isfinite(v) and v > 0 for v in xy):
+                    values["pixelsize_um"] = xy[0] if xy[0] == xy[1] else xy
+                    summary["ND2-PixelSizeUmXY"] = xy
+    except (AttributeError, TypeError, ValueError, IndexError) as exc:
+        warnings.warn(f"ND2 optional metadata unavailable: {exc}", RuntimeWarning)
+    return summary, values
+
+
 def open_nd2(path):
     path = Path(path)
     with _reader(path) as reader:
@@ -88,30 +155,7 @@ def open_nd2(path):
         if min(shape) < 1 or count < 1 or count != sizes.get("T", 1):
             raise ValueError(f"ND2 has empty or inconsistent time dimensions: {sizes}")
         dtype = np.dtype(reader.dtype)
-        summary = {"Format": "Nikon ND2", "ND2-Sizes": sizes,
-                   "ND2-BitsPerComponentSignificant": attrs.bitsPerComponentSignificant}
-        values = {}
-        try:
-            channels = reader.metadata.channels
-            if channels:
-                channel = channels[0]
-                for key, value in (
-                    ("ND2-Channel", getattr(getattr(channel, "channel", None), "name", None)),
-                    ("ND2-Objective", getattr(getattr(channel, "microscope", None), "objectiveName", None)),
-                ):
-                    if value is not None:
-                        summary[key] = value
-                # voxel_size() may return 1 for uncalibrated axes. Only use
-                # values explicitly marked calibrated, never that fallback.
-                calibrated = channel.volume.axesCalibrated[:2]
-                if len(calibrated) == 2 and all(calibrated):
-                    voxel = reader.voxel_size()
-                    xy = (float(voxel.x), float(voxel.y))
-                    if all(np.isfinite(v) and v > 0 for v in xy):
-                        values["pixelsize_um"] = xy[0] if xy[0] == xy[1] else xy
-                        summary["ND2-PixelSizeUmXY"] = xy
-        except (AttributeError, TypeError, ValueError, IndexError) as exc:
-            warnings.warn(f"ND2 optional metadata unavailable: {exc}", RuntimeWarning)
+        summary, values = camera_header(reader)
     return ND2Source(files=[path], shape=shape, dtype=dtype, n_frames=count,
                      n_frames_declared=count, mm_metadata={}, summary=summary,
                      camera_values=values)

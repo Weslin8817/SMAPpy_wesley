@@ -100,7 +100,7 @@ def parts(path) -> List[Path]:
 
 def find(paths, kind: str, recursive: bool = True,
          keep: Optional[Callable[[str], bool]] = None,
-         skip: Iterable[Path] = ()) -> List[Path]:
+         skip: Iterable[Path] = (), *, canonicalize=canonical) -> List[Path]:
     """The data sets of ``kind`` in ``paths`` (files and folders), each once,
     sorted by path.
 
@@ -108,7 +108,8 @@ def find(paths, kind: str, recursive: bool = True,
     that is itself a data set (NDTiff) is that one.  A file is its data set
     if it is of ``kind``.  ``keep`` is a filter (`parse_filter`) on a found
     data set's path relative to the folder it was found in; ``skip`` are
-    folders never searched (the batch's own output)."""
+    folders never searched (the batch's own output). A reader with field IDs
+    in its filenames can supply its own series naming rule via `canonicalize`."""
     if kind not in KINDS:
         raise ValueError(f"{kind!r} is not a kind of data; there are {', '.join(KINDS)}")
     skip = [Path(s).resolve() for s in skip]
@@ -119,12 +120,12 @@ def find(paths, kind: str, recursive: bool = True,
             raise FileNotFoundError(root)
         if root.is_file() or is_ndtiff(root):
             if kind_of(root) == kind:
-                found.setdefault(canonical(root).resolve(), None)
+                found.setdefault(canonicalize(root).resolve(), None)
             continue
         for candidate in _walk(root, recursive, skip):
             if kind_of(candidate) != kind:
                 continue
-            data = canonical(candidate)
+            data = canonicalize(candidate)
             if keep is not None and not keep(relative(data, root)):
                 continue
             found.setdefault(data.resolve(), None)
