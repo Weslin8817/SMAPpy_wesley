@@ -246,7 +246,7 @@ def _grid(values, pixelsize: float, max_pixels: int):
 
 
 def _pair_shifts(a, b, window, occupied, pixelsize, settings: RCCSettings,
-                 display: bool, label: str, stop=None):
+                 display: bool, label: str, stop=None, check_peak=None):
     """Shift of every window against every other, in nm, as two (T, T) arrays."""
     a, grid_a = _grid(a, pixelsize, settings.max_pixels)
     b, grid_b = _grid(b, pixelsize, settings.max_pixels)
@@ -269,6 +269,8 @@ def _pair_shifts(a, b, window, occupied, pixelsize, settings: RCCSettings,
             correlation = np.fft.fftshift(
                 np.fft.irfft2(spectra[k] * np.conj(spectra[l]), s=shape))
             row, col = _peak(correlation, reach, settings.fit_window)
+            if check_peak is not None:
+                check_peak(correlation, (row, col), reach, k, l)
             shifts[0, k, l], shifts[0, l, k] = col * pixelsize, -col * pixelsize
             shifts[1, k, l], shifts[1, l, k] = row * pixelsize, -row * pixelsize
     if display:
@@ -278,7 +280,7 @@ def _pair_shifts(a, b, window, occupied, pixelsize, settings: RCCSettings,
 
 
 def _axial_shifts(x, y, z, window, occupied, settings: RCCSettings, display: bool,
-                  stop=None):
+                  stop=None, check_peak=None):
     """Shift in z of every time window against every other, in nm.
 
     One z histogram per (time window, slice of the field of view); the
@@ -323,6 +325,8 @@ def _axial_shifts(x, y, z, window, occupied, settings: RCCSettings, display: boo
                 np.fft.irfft((spectra[k] * np.conj(spectra[l])).sum(axis=0), n=size))
             lag = _peak_1d(correlation, reach, settings.fit_window,
                            settings.exclude_zero_lag)
+            if check_peak is not None:
+                check_peak(correlation, (lag,), reach, k, l)
             shifts[k, l], shifts[l, k] = lag * z_pixel, -lag * z_pixel
     return shifts
 
