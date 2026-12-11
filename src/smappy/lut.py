@@ -198,6 +198,8 @@ _GROUPS = {
         "blue cold": from_anchors([0, 0, 0], [0, .2, 1], [0, .5, 1], [0, 1, 1],
                                   [.5, 1, 1], [1, 1, 1]),
         "green cold": from_anchors([0, 0, 0], [0, 1, 0], [0, 1, 1], [1, 1, 1]),
+        # Exact usercolormap definition from SMAP's shared/mymakelut.m.
+        "KGY": from_anchors([0, 0, 0], [.5, .25, 0], [1, .5, 0], [1, 1, 0], [1, 1, 1]),
         # inferno, closed to white so that it is a black-to-white ramp like the
         # rest (white paper draws those backwards, `intensity_table`)
         "purple fire": from_anchors(*_INFERNO_ANCHORS, [1, 1, 1]),

@@ -32,6 +32,18 @@ def group(heading):
     return dict(luts.groups())[heading]
 
 
+def test_kgy_matches_all_256_entries_of_smaps_usercolormap():
+    # The RGB channels of mymakelut.m's KGY, on usercolormap.m's uniform grid.
+    x = np.arange(256) / 255
+    reference = np.column_stack((np.minimum(2 * x, 1),
+                                 np.clip(np.maximum(x, 2 * x - 0.5), 0, 1),
+                                 np.maximum(4 * x - 3, 0)))
+    table = luts.get("KGY")
+    assert "KGY" in group("several colours")
+    assert table.dtype == np.float32
+    np.testing.assert_array_equal(table, reference.astype(np.float32))
+
+
 def test_every_lut_is_in_one_group_and_the_defaults_are_in_theirs():
     listed = [name for _, names in luts.groups(ids=True) for name in names]
     assert sorted(listed) == sorted(luts.names()) and len(set(listed)) == len(listed)
