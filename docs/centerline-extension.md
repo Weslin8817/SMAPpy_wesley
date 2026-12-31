@@ -90,7 +90,13 @@ ROI 坐标和统计函数的 AST 及全部参数默认值。改变这些定义�
 - grouped event 不等于 independent labeling site。没有独立位点校准时，
   independent-label 密度与 Nyquist 保持不可用；不把探索性输出表述为真实标记密度。
 - 每次一个 ROI，结果只在该插件实例内累计；选择、删除、清空不改变数据。
-  编号不复用。保留三张联动表、详情、2D/3D 拟合图、径向分布和密度分段图。
+  删除后按剩余行顺序从 ROI_001 连续编号，清空后重新计数。导出使用当前编号。
+  Labeling Density 的 Min. groups 默认为 12。
+  新 ROI 与已有 ROI 的中心坐标在 X、Y 两个方向上的绝对差均小于 500 nm 时，
+  弹窗列出所有可能重复的 ROI 编号。新结果仍计入统计。缺少物理 XY 坐标时跳过比较。
+- 在操作按钮上方勾选 **Show analyzed ROI centers in Render**，可用带深色描边的红色空心圆
+  标出当前数据表中已统计的 ROI 中心。分屏按图层显示，叠加视图显示可见图层的中心。
+  非 XY 坐标视图不显示标记。删除或清空结果后同步更新，取消勾选即可隐藏。
 - 使用官方 `Result` / `Plot` / ResultWindow 绘图；只有累计表格使用专用组件。
 
 CSV 文件名、顺序、字段、单位、BOM 编码、空值语义及版本保持原版：
@@ -98,6 +104,16 @@ CSV 文件名、顺序、字段、单位、BOM 编码、空值语义及版本保
 `centerline_density_segments.csv`、`centerline_density_2d_distances.csv`、
 `centerline_density_3d_distances.csv`、`centerline_summary_fields.csv`。
 与原版一样，按存在的密度维度和分段结果写出相应文件，空/旧文件处理由原导出器负责。
+
+每次 **Export CSV** 选择目录后须填写一个 Cell ID（如 `Cell02`），取消或留空不会写入文件。
+每个细胞请使用单独的目录，文件名固定，确认覆盖后会替换同名结果并移除不再适用的旧分位数宽表。
+Cell ID 仅用于新宽表的列名，原有 CSV 的 ROI 编号不变。
+
+- 单一径向维度生成 `centerline_radial_quantile_wide.csv`。同时含有效的 2D、3D 结果时，
+  分别生成 `centerline_radial_quantile_wide_2d.csv` 和 `centerline_radial_quantile_wide_3d.csv`。
+- 首列 `Percentile` 为整数 1 至 100。其余列按当前 ROI 顺序命名，如 `Cell02_ROI_001`。
+  每列直接对 `entry.distances` 使用与 R30 等指标相同的 NumPy 百分位算法，单位为 nm。
+- 仅包含已完成且距离数据有效的 Radial Distance 结果。没有符合条件的 ROI 时只导出原有文件。
 
 ## 启动和使用
 

@@ -140,20 +140,42 @@ def test_accumulation_delete_and_both_csvs(tmp_path):
     plugin.run(context(cloud(3, True)), Settings(dimension="3D"))
     plugin.run(ctx, Settings())
     assert list(plugin.results.entries) == ["ROI_001", "ROI_002", "ROI_003"]
-    paths = plugin.results.export(tmp_path)
+    with pytest.raises(ValueError, match="Cell ID"):
+        plugin.results.export(tmp_path, "   ")
+    assert not list(tmp_path.iterdir())
+    paths = plugin.results.export(tmp_path, "Cell02")
+    wide = tmp_path / "centerline_radial_quantile_wide.csv"
+    assert not wide.exists()
+    for dim, ids in [("2d", ["ROI_001", "ROI_003"]), ("3d", ["ROI_002"])]:
+        path = tmp_path / f"centerline_radial_quantile_wide_{dim}.csv"
+        assert path in paths
+        with path.open(encoding="utf-8-sig") as handle:
+            reader = csv.DictReader(handle)
+            assert reader.fieldnames == ["Percentile", *["Cell02_" + roi for roi in ids]]
+            rows = list(reader)
+        assert [int(row["Percentile"]) for row in rows] == list(range(1, 101))
+        for roi in ids:
+            entry = plugin.results.entries[roi]
+            values = [float(row["Cell02_" + roi]) for row in rows]
+            np.testing.assert_allclose(values, np.percentile(entry.distances, np.arange(1, 101)))
+            for p in (30, 50, 70, 90, 95, 100):
+                assert values[p-1] == entry.summary[f"R{p}_nm"]
     with paths[1].open(encoding="utf-8-sig") as handle:
         all_rows = list(csv.DictReader(handle))
     assert len(all_rows) == 479*2+480
     assert len([r for r in all_rows if r["dimension"] == "3D" and r["nearest_centerline_z_nm"]]) == 480
     plugin.results.delete(["ROI_002"])
-    paths = plugin.results.export(tmp_path)
+    paths = plugin.results.export(tmp_path, " Cell03 ")
+    assert list(tmp_path.glob("*quantile*.csv")) == [wide]
+    with wide.open(encoding="utf-8-sig") as handle:
+        assert next(csv.reader(handle)) == ["Percentile", "Cell03_ROI_001", "Cell03_ROI_002"]
     with paths[0].open(encoding="utf-8-sig") as handle:
         summaries = list(csv.DictReader(handle))
     with paths[1].open(encoding="utf-8-sig") as handle:
         distances = list(csv.DictReader(handle))
     assert len(summaries) == 2
     assert list(distances[0])[:2] == ["ROI", "distance_nm"]
-    assert {r["ROI"] for r in summaries} == {r["ROI"] for r in distances} == {"ROI_001", "ROI_003"}
+    assert {r["ROI"] for r in summaries} == {r["ROI"] for r in distances} == {"ROI_001", "ROI_002"}
     for row in summaries:
         values = [float(r["distance_nm"]) for r in distances if r["ROI"] == row["ROI"]]
         assert len(values) == int(row["radial_groups"])
@@ -167,10 +189,16 @@ def test_accumulation_delete_and_both_csvs(tmp_path):
             assert float(row[f"radial_r{percentile}_nm"]) == shown[key]
         assert float(row["radial_r100_nm"]) == max(values)
     np.testing.assert_array_equal(ctx.locs["x_nm"], cloud()[:, 0])
+    survivor = plugin.results.entries["ROI_002"]
+    plugin.run(ctx, Settings())
+    plugin.results.delete(["ROI_001", "ROI_003"])
+    assert list(plugin.results.entries) == ["ROI_001"]
+    assert plugin.results.entries["ROI_001"] is survivor
+    assert survivor.summary["ROI"] == "ROI_001"
     plugin.results.clear()
     assert not plugin.results.entries
     plugin.run(ctx, Settings())
-    assert list(plugin.results.entries) == ["ROI_004"]
+    assert list(plugin.results.entries) == ["ROI_001"]
 
 
 def test_failures_never_add_rows(monkeypatch):
@@ -224,9 +252,34 @@ def test_snapshot_current_layer_roi_filter_grouping(grouped):
     np.testing.assert_array_equal(entry.indices, selection.indices)
 
 
+def test_quantiles_skip_invalid_and_remove_stale_curves(tmp_path):
+    from smappy_centerline.centerline import CenterlineResult
+
+    store = ROIResults()
+    for distances, flags in [
+        ([2., 7.], dict(radial_enabled=False)),
+        ([1., 4.], dict(distance_status="unavailable")),
+        ([], {}), ([np.nan], {}), ([1., 11.], dict(distance_status="complete")),
+    ]:
+        n = len(distances)
+        xy = np.zeros((n, 2))
+        store.add(CenterlineResult(xy, np.arange(n), xy, np.array(distances), np.zeros(n),
+                                   xy, dict(dimension="2D", N=n, **flags)))
+    store.export(tmp_path, "Cell02")
+    wide = tmp_path / "centerline_radial_quantile_wide.csv"
+    with wide.open(encoding="utf-8-sig") as handle:
+        reader = csv.reader(handle)
+        assert next(reader) == ["Percentile", "Cell02_ROI_005"]
+        assert next(reader) == ["1", "1.1"]
+    store.delete(["ROI_005"])
+    store.export(tmp_path, "Cell02")
+    assert not wide.exists()
+    assert (tmp_path / "centerline_radial_summary.csv").exists()
+
+
 def test_empty_export(tmp_path):
     with pytest.raises(ValueError, match="no accumulated"):
-        ROIResults().export(tmp_path)
+        ROIResults().export(tmp_path, "Cell02")
 
 
 @pytest.mark.parametrize("fields", [("x_err_nm", "y_err_nm"), ("xy_err_nm",)])

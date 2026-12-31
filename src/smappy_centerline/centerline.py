@@ -279,15 +279,51 @@ def fit_centerline(points, precision=None, *, bins=16, smoothing=1.0):
     return CenterlineResult(points, indices, curve, distances, arc, nearest+origin, summary)
 
 
+QUANTILE_FILES = {
+    "single": "centerline_radial_quantile_wide.csv",
+    "2D": "centerline_radial_quantile_wide_2d.csv",
+    "3D": "centerline_radial_quantile_wide_3d.csv",
+}
+
+
+def _export_quantiles(directory, entries, cell_id):
+    percentiles = range(1, 101)
+    groups = {}
+    for entry in entries:
+        summary = entry.summary
+        dimension = summary.get("dimension")
+        distances = entry.distances
+        if (not summary.get("radial_enabled", True)
+                or summary.get("distance_status", "complete") != "complete"
+                or dimension not in ("2D", "3D") or not len(distances)
+                or not np.isfinite(distances).all() or np.any(distances < 0)):
+            continue
+        columns = groups.setdefault(dimension, {})
+        columns[f"{cell_id}_{summary['ROI']}"] = np.percentile(distances, percentiles)
+
+    paths = []
+    for dimension, columns in groups.items():
+        path = directory / QUANTILE_FILES["single" if len(groups) == 1 else dimension]
+        with path.open("w", newline="", encoding="utf-8-sig") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["Percentile", *columns])
+            writer.writerows(zip(percentiles, *columns.values()))
+        paths.append(path)
+    # A deletion can change a split export to a single file or leave no curves.
+    for name in QUANTILE_FILES.values():
+        path = directory / name
+        if path not in paths:
+            path.unlink(missing_ok=True)
+    return paths
+
+
 class ROIResults:
-    """Plugin-owned snapshots. Identifiers never get reused after deletion."""
+    """Plugin-owned snapshots. ROI numbers follow the current row order."""
     def __init__(self):
         self.entries = {}
-        self._next = 1
 
     def add(self, result, **provenance):
-        identifier = f"ROI_{self._next:03d}"
-        self._next += 1
+        identifier = f"ROI_{len(self.entries) + 1:03d}"
         result.summary = dict(ROI=identifier, **result.summary, **provenance)
         self.entries[identifier] = result
         return identifier
@@ -295,14 +331,23 @@ class ROIResults:
     def delete(self, identifiers):
         for identifier in identifiers:
             self.entries.pop(identifier, None)
+        remaining = list(self.entries.values())
+        self.entries.clear()
+        for number, entry in enumerate(remaining, 1):
+            identifier = f"ROI_{number:03d}"
+            entry.summary["ROI"] = identifier
+            self.entries[identifier] = entry
 
     def clear(self):
         self.entries.clear()
 
-    def export(self, directory):
+    def export(self, directory, cell_id):
         entries = list(self.entries.values())
         if not entries:
             raise ValueError("no accumulated ROI results to export")
+        if not isinstance(cell_id, str) or not cell_id.strip():
+            raise ValueError("Cell ID is required")
+        cell_id = cell_id.strip()
         directory = Path(directory)
         summary_path = directory / "centerline_radial_summary.csv"
         distance_path = directory / "centerline_radial_all_distances.csv"
@@ -359,4 +404,5 @@ class ROIResults:
         dictionary_path = directory / "centerline_summary_fields.csv"
         write_dictionary(dictionary_path)
         paths.append(dictionary_path)
+        paths.extend(_export_quantiles(directory, entries, cell_id))
         return tuple(paths)

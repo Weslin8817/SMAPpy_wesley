@@ -2,6 +2,7 @@
 from copy import copy, deepcopy
 from dataclasses import asdict, dataclass
 import json
+from weakref import ref
 
 import numpy as np
 
@@ -45,7 +46,7 @@ class Settings:
                                     help="Curvature penalty for the density centerline.")
     segment_length_nm: float = param(200., label="Segment length", unit="nm", min=1.,
                                     help="Maximum segment length. Each segment has its own apparent strip half-width (2D) or tube radius (3D); no precision correction.")
-    min_segment_events: int = param(30, label="Min. groups", min=12,
+    min_segment_events: int = param(12, label="Min. groups", min=12,
                                     help="Minimum grouped centroids per segment. Sparse segments invalidate total area/volume.")
     density_sensitivity: float = param(.25, label="Sensitivity", min=.01, max=1.,
                                        help="Maximum relative area/volume change across segment scales or squared transverse-size change when omitting the farthest centroid (diagnostic only).")
@@ -154,6 +155,9 @@ class CenterlineRadial(Plugin):
         if ctx.session is None:
             return ctx
         source = ctx.session
+        # A panel runs one snapshot at a time. Keep only a weak identity for
+        # its overlay in case another table is loaded while the worker runs.
+        self.center_source = ref(source.locs)
         index = source.render_layer_index
         if source.roi is None:
             raise ValueError("Draw a current ROI in Render before analysis")

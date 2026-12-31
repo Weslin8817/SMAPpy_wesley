@@ -17,7 +17,7 @@ from typing import List, Optional, Type
 
 from PySide6.QtCore import QElapsedTimer, QObject, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut, QTextCursor
-from PySide6.QtWidgets import (QCheckBox, QHBoxLayout, QLabel, QMainWindow,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QHBoxLayout, QLabel, QMainWindow,
                                QMessageBox, QPlainTextEdit, QPushButton,
                                QSizePolicy, QSpinBox, QToolButton, QVBoxLayout,
                                QWidget)
@@ -83,7 +83,6 @@ class _Worker(QObject):
 def reveal(widget: QWidget) -> None:
     """``widget`` brought forward wherever it is: the control window's tab
     that holds it (`ControlWindow.reveal`), else its own window raised."""
-    from PySide6.QtWidgets import QApplication
     for top in QApplication.topLevelWidgets():
         found = getattr(top, "reveal", None)
         if callable(found) and found(widget):
@@ -114,6 +113,7 @@ class PluginPanel(QWidget):
     # work is "done", its result saying `Result.stopped`.
     ended = Signal(str, object)
     result_updated = Signal(object)
+    released = Signal()
 
     def __init__(self, plugin_cls: Type[Plugin], session: Session, parent=None):
         super().__init__(parent)
@@ -399,6 +399,9 @@ class PluginPanel(QWidget):
         """Stop listening to the session, for a panel about to be replaced
         (a chain rebuilt after its steps were edited)."""
         self.session.off_change(self._on_session)
+        from shiboken6 import isValid
+        if isValid(self):
+            self.released.emit()
 
     def _on_session(self, what: str) -> None:
         from shiboken6 import isValid
@@ -1427,10 +1430,18 @@ class PluginPanel(QWidget):
         from .figures import ResultWindow
         if self._window is None:
             self._window = ResultWindow(self.plugin.name, self)
+        if raise_window and self._window.isMinimized():
+            # show() alone leaves a reused result window minimized.
+            self._window.setWindowState(self._window.windowState() & ~Qt.WindowMinimized)
         self._window.show()
         self._window.show_plots(self.result.figures(), self.result.title)
         if raise_window:
+            frame = self._window.frameGeometry()
+            if not any(screen.availableGeometry().intersects(frame) for screen in QApplication.screens()):
+                frame.moveCenter(self.screen().availableGeometry().center())
+                self._window.move(frame.topLeft())
             self._window.raise_()
+            self._window.activateWindow()
 
 
     def show_help(self) -> None:

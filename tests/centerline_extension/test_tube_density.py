@@ -135,7 +135,7 @@ def test_independent_modules_share_xyz_rejection(radial_dim, density_dim, tmp_pa
     only_density = plugin.run(ctx, settings)
     assert only_density.data["distance_status"] == "disabled"
     assert len(only_density.figures()) == 1
-    paths = plugin.results.export(tmp_path)
+    paths = plugin.results.export(tmp_path, "Cell02")
     path = next(p for p in paths if p.name == f"centerline_density_{density_dim.lower()}_distances.csv")
     with path.open(encoding="utf-8-sig") as handle:
         rows = list(csv.DictReader(handle))
@@ -243,7 +243,7 @@ def test_density_is_always_grouped_3d_independent_of_distance_dimension(tmp_path
         assert result.data["density_noise_excluded"] == 1
         assert "localization_density" not in result.data
         assert "effective_labeling_density" not in result.data
-        paths = plugin.results.export(tmp_path)
+        paths = plugin.results.export(tmp_path, "Cell02")
         with (tmp_path/"centerline_density_3d_distances.csv").open(encoding="utf-8-sig") as handle:
             rows = list(csv.DictReader(handle))
         assert len(rows) == result.data["N_grouped"]
@@ -279,7 +279,7 @@ def test_failed_xy_centerline_does_not_block_density_along_z(tmp_path):
     assert result.data["N"] == 0
     for plot in result.figures():
         plot.draw_into(Figure())
-    paths = plugin.results.export(tmp_path)
+    paths = plugin.results.export(tmp_path, "Cell02")
     with (tmp_path/"centerline_density_3d_distances.csv").open(encoding="utf-8-sig") as handle:
         assert len(list(csv.DictReader(handle))) == result.data["N_grouped"]
 
@@ -308,8 +308,8 @@ def test_plugin_snapshot_rejection_counts_and_csv(tmp_path):
     assert result.data["N_grouped"] == len(np.unique(expected[stored.indices]))
     assert result.data["Volume_um3"] is not None, result.text
     assert result.data["N_grouped_in_geometry"] == len(np.unique(expected[stored.indices][stored.density_support]))
-    paths = plugin.results.export(tmp_path)
-    assert len(paths) == 5
+    paths = plugin.results.export(tmp_path, "Cell02")
+    assert len(paths) == 6
     with paths[2].open(encoding="utf-8-sig") as handle:
         rows = list(csv.DictReader(handle))
     assert len(rows) > 1
@@ -327,7 +327,7 @@ def test_plugin_snapshot_rejection_counts_and_csv(tmp_path):
     # Exporting an entry without density into the same folder clears the old
     # segment rows rather than leaving a contradictory result beside it.
     del stored.density_segments
-    plugin.results.export(tmp_path)
+    plugin.results.export(tmp_path, "Cell02")
     with paths[2].open(encoding="utf-8-sig") as handle:
         assert list(csv.DictReader(handle)) == []
 

@@ -1,12 +1,77 @@
 """Accumulated ROI measurements, displayed in three linked tables."""
-from PySide6.QtCore import QItemSelectionModel
+from math import isfinite
+from weakref import ref
+
+import pyqtgraph as pg
+from shiboken6 import isValid
+from PySide6.QtCore import QItemSelectionModel, Qt
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import (QAbstractItemView, QFileDialog, QHBoxLayout,
-                              QLabel, QMessageBox, QPlainTextEdit, QPushButton,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QFileDialog, QHBoxLayout,
+                              QInputDialog, QLabel, QMessageBox, QPlainTextEdit, QPushButton,
                               QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from smappy.plugins import Result
+from .centerline import QUANTILE_FILES
 from .plugin import display_statistics, plots
+
+
+class _CenterRings(pg.ScatterPlotItem):
+    """Let clicks through to the Render ROI tools, including pyqtgraph events."""
+    def mouseClickEvent(self, event):
+        event.ignore()
+
+
+def _remove_rings(items):
+    for view, item in items:
+        if isValid(view) and isValid(item):
+            view.removeItem(item)
+    items.clear()
+
+
+def _center_points(session, entries):
+    locs = session.locs
+    if not len(locs):
+        return
+    for entry in entries:
+        values = entry.summary
+        layer = values.get("layer", 0)
+        if (not 0 <= layer < len(session.layers) or not session.layers[layer].visible
+                or session.layers[layer].is_image
+                or values.get("source_path", "") != str(session.path or "")
+                or (hasattr(entry, "center_source") and entry.center_source() is not locs)):
+            continue
+        axes = session.axes(layer)
+        try:
+            names = axes.names(locs)
+        except KeyError:
+            continue
+        if set(names) != {"x_nm", "y_nm"} or not axes.x_scale or not axes.y_scale:
+            continue
+        x, y = (values.get("roi_center_" + name) for name in names)
+        if all(isinstance(v, (int, float)) and isfinite(v) for v in (x, y)):
+            yield layer, x / axes.x_scale, y / axes.y_scale
+
+
+def _nearby_rois(entries, identifier):
+    """Compare physical ROI centers with earlier rows, independently per axis."""
+    def center(entry):
+        x = entry.summary.get("roi_center_x_nm")
+        y = entry.summary.get("roi_center_y_nm")
+        if isinstance(x, (int, float)) and isinstance(y, (int, float)):
+            return x, y
+
+    current = center(entries[identifier])
+    if current is None:
+        return []
+    x, y = current
+    matches = []
+    for previous, entry in entries.items():
+        if previous == identifier:
+            break
+        xy = center(entry)
+        if xy and abs(x - xy[0]) < 500 and abs(y - xy[1]) < 500:
+            matches.append(previous)
+    return matches
 
 
 class CenterlineResultsWidget(QWidget):
@@ -66,6 +131,13 @@ class CenterlineResultsWidget(QWidget):
         self.details.setReadOnly(True)
         self.details.setFixedHeight(110)
         layout.addWidget(self.details)
+        self.show_centers = QCheckBox("Show analyzed ROI centers in Render")
+        layout.addWidget(self.show_centers)
+        self._rings = []
+        self._render = None
+        self.show_centers.toggled.connect(self._toggle_centers)
+        panel.released.connect(self._release_centers)
+        self.destroyed.connect(lambda *_, items=self._rings: _remove_rings(items))
         actions = QHBoxLayout()
         for label, callback in [("Delete selected", self.delete_selected),
                                 ("Clear all", self.clear), ("Export CSV", self.export)]:
@@ -74,8 +146,61 @@ class CenterlineResultsWidget(QWidget):
             actions.addWidget(button)
         layout.addLayout(actions)
 
+    def _release_centers(self):
+        self.show_centers.setChecked(False)
+
+    def _toggle_centers(self, checked):
+        from smappy.gui.render_view import RenderView
+        if checked:
+            self._render = next((w for w in QApplication.allWidgets()
+                                 if isinstance(w, RenderView) and w.session is self.panel.session), None)
+            if self._render is None:
+                self.panel.status.setText("Render view is unavailable")
+                self.show_centers.setChecked(False)
+                return
+            self._render.panels_changed.connect(self._update_centers)
+            self._render.destroyed.connect(self._release_centers)
+        else:
+            if self._render is not None and isValid(self._render):
+                self._render.panels_changed.disconnect(self._update_centers)
+                self._render.destroyed.disconnect(self._release_centers)
+            self._render = None
+        self._update_centers()
+
+    def _update_centers(self):
+        _remove_rings(self._rings)
+        render = self._render
+        if render is None:
+            return
+        points = list(_center_points(self.panel.session, self.store.entries.values()))
+        views = [render.view, *(mirror.view for mirror in render.mirrors)]
+        for spec, view in zip(render.panels, views):
+            xy = [(x, y) for layer, x, y in points if spec == "overlay" or spec == layer]
+            if not xy:
+                continue
+            xs, ys = zip(*xy)
+            for z, (color, width) in enumerate((("#260910", 4), ("#ff4055", 2)), start=20):
+                item = _CenterRings(x=xs, y=ys, symbol="o", size=12, pxMode=True,
+                                    pen=pg.mkPen(color, width=width), brush=None)
+                item.setAcceptedMouseButtons(Qt.NoButton)
+                item.setZValue(z)
+                view.addItem(item, ignoreBounds=True)
+                self._rings.append((view, item))
+
     def set_result(self, result):
-        self.refresh(result.data.get("centerline_roi"))
+        identifier = result.data.get("centerline_roi")
+        if identifier in self.store.entries:
+            self.store.entries[identifier].center_source = getattr(
+                self.panel.plugin, "center_source", ref(self.panel.session.locs))
+        self.refresh(identifier)
+        if identifier in self.store.entries:
+            matches = _nearby_rois(self.store.entries, identifier)
+            if matches:
+                QMessageBox.information(
+                    self, "Possible duplicate ROI",
+                    f"{identifier} may show the same structure as {', '.join(matches)}.\n"
+                    "The ROI centers differ by less than 500 nm along both X and Y.\n\n"
+                    f"{identifier} has been included in the statistics.")
 
     @staticmethod
     def _text(value):
@@ -96,6 +221,7 @@ class CenterlineResultsWidget(QWidget):
         return values
 
     def refresh(self, selected=None):
+        self._update_centers()
         for table in self.tables:
             table.blockSignals(True)
             table.clearSelection()
@@ -181,17 +307,24 @@ class CenterlineResultsWidget(QWidget):
         directory = QFileDialog.getExistingDirectory(self, "Export centerline and density CSV files")
         if not directory:
             return
+        cell_id, accepted = QInputDialog.getText(self, "Export CSV", "Cell ID (required, e.g. Cell02)")
+        if not accepted:
+            return
+        if not cell_id.strip():
+            self.panel.status.setText("Cell ID is required. No files were exported.")
+            return
         from pathlib import Path
         names = ("centerline_radial_summary.csv", "centerline_radial_all_distances.csv", "centerline_density_segments.csv",
                  "centerline_density_2d_distances.csv", "centerline_density_3d_distances.csv",
-                 "centerline_summary_fields.csv")
+                 "centerline_summary_fields.csv", *QUANTILE_FILES.values())
         if any((Path(directory)/name).exists() for name in names):
-            if QMessageBox.question(self, "Replace CSV files?", "Replace existing centerline CSV files?"
+            if QMessageBox.question(self, "Replace CSV files?",
+                                    "Replace existing centerline CSV files and remove obsolete quantile files?"
                                     ) != QMessageBox.Yes:
                 return
         try:
-            self.store.export(directory)
-            self.panel.status.setText("Exported summary, distances and available density segments")
+            paths = self.store.export(directory, cell_id)
+            self.panel.status.setText(f"Exported {len(paths)} CSV files for {cell_id.strip()}")
         except (OSError, ValueError) as error:
             self.panel.status.setText(str(error))
 

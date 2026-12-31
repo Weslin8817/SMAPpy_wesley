@@ -193,6 +193,7 @@ class PanelJob:
 
 
 class RenderView(QWidget):
+    panels_changed = Signal()  # panel layout, layer visibility or render axes changed
     render_requested = Signal(object, int)  # a `PanelJob`, generation
     render_failed = Signal(str)             # shown by the window, not swallowed
     roi_dragged = Signal(object)            # the ROI as it is dragged, a `Region`
@@ -493,6 +494,7 @@ class RenderView(QWidget):
         stacked = self._stack(len(specs)) if len(specs) > 1 else False
         if not force and specs == self.panels and stacked == self.stacked:
             self._name_panels()
+            self.panels_changed.emit()
             return
         for mirror in self.mirrors:
             mirror.remove(self.graphics)
@@ -509,6 +511,7 @@ class RenderView(QWidget):
         self._name_panels()
         self._mirror_roi()
         self.refresh_frame()
+        self.panels_changed.emit()
 
     def _name_panels(self) -> None:
         names = [self._panel_name(spec) for spec in self.panels]
